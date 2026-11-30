@@ -174,10 +174,10 @@ function MenuSettingsPreview() {
 
 export function QrDiningFeature() {
   return (
-    <section className="border-t border-zinc-200/80 bg-[linear-gradient(180deg,#fff_0%,#f8fafc_100%)] px-4 py-[60px] sm:px-6 sm:py-20">
+    <section id="qr-menu" className="scroll-mt-20 border-t border-zinc-200/80 bg-[linear-gradient(180deg,#fff_0%,#f8fafc_100%)] px-4 py-[60px] sm:px-6 sm:py-20">
       <div className="mx-auto grid max-w-6xl items-center gap-x-12 gap-y-12 lg:grid-cols-12">
         <div className="lg:col-span-6">
-          <p className="mb-4 text-[10px] font-semibold tracking-[0.18em] text-[#CC1118]">QR MENU, YOUR WAY</p>
+          <p className="mb-4 text-[10px] font-semibold tracking-[0.18em] text-[#E46254]">QR MENU, YOUR WAY</p>
           <h2 className="max-w-[560px] text-4xl font-semibold leading-[1.1] tracking-[-0.045em] text-[#09090b] lg:text-[44px]">
             A digital menu that feels like <span className="text-[#C86256]">your restaurant.</span>
           </h2>
