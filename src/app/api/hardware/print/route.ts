@@ -4,70 +4,192 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+const CACHED_RAW_PRINT_EXE = path.join(os.tmpdir(), 'tabletapy_rawprint_v1.exe');
+let compileExePromise: Promise<string | null> | null = null;
+
+async function ensureCompiledRawPrinterExe(): Promise<string | null> {
+  if (fs.existsSync(CACHED_RAW_PRINT_EXE)) {
+    return CACHED_RAW_PRINT_EXE;
+  }
+  if (compileExePromise) {
+    return compileExePromise;
+  }
+  compileExePromise = (async () => {
+    try {
+      const csCode = `
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public class TableTapyRawPrinterCli {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public class DOCINFOA {
+        [MarshalAs(UnmanagedType.LPWStr)] public string pDocName;
+        [MarshalAs(UnmanagedType.LPWStr)] public string pOutputFile;
+        [MarshalAs(UnmanagedType.LPWStr)] public string pDataType;
+    }
+
+    [DllImport("winspool.Drv", EntryPoint = "OpenPrinterW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool OpenPrinter(string src, out IntPtr hPrinter, IntPtr pd);
+
+    [DllImport("winspool.Drv", EntryPoint = "ClosePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool ClosePrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.Drv", EntryPoint = "StartDocPrinterW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool StartDocPrinter(IntPtr hPrinter, Int32 level, [In, MarshalAs(UnmanagedType.LPStruct)] DOCINFOA di);
+
+    [DllImport("winspool.Drv", EntryPoint = "EndDocPrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool EndDocPrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.Drv", EntryPoint = "StartPagePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool StartPagePrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.Drv", EntryPoint = "EndPagePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool EndPagePrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.Drv", EntryPoint = "WritePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, Int32 dwCount, out Int32 dwWritten);
+
+    [DllImport("winspool.Drv", EntryPoint = "GetDefaultPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool GetDefaultPrinter(System.Text.StringBuilder pszBuffer, ref int pcchBuffer);
+
+    public static int Main(string[] args) {
+        if (args.Length < 2) return 1;
+        string printerName = args[0];
+        string filePath = args[1];
+        if (string.IsNullOrWhiteSpace(printerName)) {
+            int pcch = 0;
+            GetDefaultPrinter(null, ref pcch);
+            if (pcch > 0) {
+                var sb = new System.Text.StringBuilder(pcch);
+                if (GetDefaultPrinter(sb, ref pcch)) printerName = sb.ToString();
+            }
+        }
+        if (string.IsNullOrWhiteSpace(printerName) || !File.Exists(filePath)) return 2;
+        byte[] pBytes = File.ReadAllBytes(filePath);
+        IntPtr pUnmanagedBytes = Marshal.AllocCoTaskMem(pBytes.Length);
+        Marshal.Copy(pBytes, 0, pUnmanagedBytes, pBytes.Length);
+        IntPtr hPrinter;
+        DOCINFOA di = new DOCINFOA { pDocName = "TableTapy Chit", pDataType = "RAW" };
+        bool success = false;
+        if (OpenPrinter(printerName, out hPrinter, IntPtr.Zero)) {
+            if (StartDocPrinter(hPrinter, 1, di)) {
+                if (StartPagePrinter(hPrinter)) {
+                    int dwWritten = 0;
+                    success = WritePrinter(hPrinter, pUnmanagedBytes, pBytes.Length, out dwWritten);
+                    EndPagePrinter(hPrinter);
+                }
+                EndDocPrinter(hPrinter);
+            }
+            ClosePrinter(hPrinter);
+        }
+        Marshal.FreeCoTaskMem(pUnmanagedBytes);
+        return success ? 0 : 3;
+    }
+}`;
+      const csPath = path.join(os.tmpdir(), `tabletapy_rawprint_${Date.now()}.cs`);
+      fs.writeFileSync(csPath, csCode, 'utf8');
+      const compileCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$src = Get-Content -Raw '${csPath.replace(/'/g, "''")}'; Add-Type -TypeDefinition $src -OutputAssembly '${CACHED_RAW_PRINT_EXE.replace(/'/g, "''")}' -OutputType ConsoleApplication"`;
+      await execAsync(compileCmd, { timeout: 10000 });
+      try { fs.unlinkSync(csPath); } catch {}
+      if (fs.existsSync(CACHED_RAW_PRINT_EXE)) {
+        return CACHED_RAW_PRINT_EXE;
+      }
+    } catch (compileErr) {
+      console.warn('[API Print] Fast native helper compile skipped, using PowerShell fallback:', compileErr);
+    } finally {
+      compileExePromise = null;
+    }
+    return null;
+  })();
+  return compileExePromise;
+}
 
 export async function POST(req: Request) {
   try {
-    const { chit, printerName, network } = await req.json();
+    const { chit, rawBytes, printerName, network, copies } = await req.json();
 
-    if (!chit) {
+    if (!chit && (!Array.isArray(rawBytes) || rawBytes.length === 0)) {
       return NextResponse.json({ success: false, error: 'Chit payload missing' }, { status: 400 });
     }
 
-    const binaryBuffer = buildEscposBinaryBuffer(chit);
+    const singleBuffer = Array.isArray(rawBytes) && rawBytes.length > 0
+      ? Buffer.from(rawBytes)
+      : buildEscposBinaryBuffer(chit);
+    const copyCount = Math.min(5, Math.max(1, Number(copies) || 1));
+    const binaryBuffer = copyCount > 1
+      ? Buffer.concat(Array.from({ length: copyCount }, () => singleBuffer))
+      : singleBuffer;
 
-    // 1. Network IP Printer (Kitchen KOT Ethernet / Wi-Fi)
+    // 1. Network IP Printer (Kitchen KOT Ethernet / Wi-Fi or Emulator)
     if (network && network.ip) {
       const ip = network.ip.trim();
       const port = Number(network.port) || 9100;
 
-      const success = await new Promise<boolean>((resolve) => {
-        const socket = new net.Socket();
-        socket.setTimeout(4000);
-
-        socket.connect(port, ip, () => {
+      const result = await new Promise<{ ok: boolean; reason?: string }>((resolve) => {
+        let finished = false;
+        const socket = net.createConnection({ host: ip, port: port, timeout: 2500 }, () => {
           socket.write(binaryBuffer, () => {
-            socket.end(() => resolve(true));
+            if (!finished) {
+              finished = true;
+              socket.end(() => socket.destroy());
+              resolve({ ok: true });
+            }
           });
         });
 
         socket.on('error', (err) => {
           console.error('[API Print] Network socket error:', err);
-          socket.destroy();
-          resolve(false);
+          if (!finished) {
+            finished = true;
+            socket.destroy();
+            resolve({ ok: false, reason: err.message });
+          }
         });
 
         socket.on('timeout', () => {
           console.error('[API Print] Network socket timed out');
-          socket.destroy();
-          resolve(false);
+          if (!finished) {
+            finished = true;
+            socket.destroy();
+            resolve({ ok: false, reason: 'Connection timed out (2.5s)' });
+          }
         });
       });
 
-      if (success) {
+      if (result.ok) {
         return NextResponse.json({ success: true, method: 'network_socket' });
       } else {
         return NextResponse.json({
           success: false,
-          error: `Could not connect to kitchen printer at ${ip}:${port}`
+          error: `Could not reach printer at ${ip}:${port}${result.reason ? ` (${result.reason})` : ''}`
         }, { status: 500 });
       }
     }
 
-    // 2. Windows Spooler Thermal Printer
+    // 2. Windows Spooler Thermal Printer (Precompiled Win32 Helper < 30ms)
     if (process.platform === 'win32') {
       const tempPath = path.join(os.tmpdir(), `chit_escpos_${Date.now()}_${Math.random().toString(36).substring(7)}.bin`);
       fs.writeFileSync(tempPath, binaryBuffer);
-
-      const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'raw_print_helper.ps1');
-      const targetPrinter = printerName || '';
+      const targetPrinter = (printerName || '').trim();
 
       try {
+        const cachedExe = await ensureCompiledRawPrinterExe();
+        if (cachedExe) {
+          await execFileAsync(cachedExe, [targetPrinter, tempPath], { timeout: 3500 });
+          try { fs.unlinkSync(tempPath); } catch {}
+          return NextResponse.json({ success: true, method: 'winspool_native_exe' });
+        }
+
+        const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'raw_print_helper.ps1');
         const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" -PrinterName "${targetPrinter.replace(/"/g, '`"')}" -FilePath "${tempPath.replace(/"/g, '`"')}"`;
-        const { stdout, stderr } = await execAsync(cmd);
+        const { stdout, stderr } = await execAsync(cmd, { timeout: 6000 });
 
         try { fs.unlinkSync(tempPath); } catch {}
 
@@ -78,13 +200,23 @@ export async function POST(req: Request) {
         return NextResponse.json({ success: true, method: 'winspool_helper' });
       } catch (err: any) {
         try { fs.unlinkSync(tempPath); } catch {}
+        const code = err?.code;
+        const label = targetPrinter || 'Default Windows Printer';
+        const friendly = code === 2
+          ? `Windows printer "${label}" was not found. Re-scan USB printers in Settings.`
+          : code === 3
+            ? `Windows spooler could not write RAW ESC/POS to "${label}". Check USB cable, power, and paper.`
+            : (err?.message || 'USB printing failed');
         console.error('[API Print] WinSpool execution error:', err);
-        return NextResponse.json({ success: false, error: err.message || 'Printing failed' }, { status: 500 });
+        return NextResponse.json({ success: false, error: friendly }, { status: 500 });
       }
     }
 
-    // Unix / Other
-    return NextResponse.json({ success: true, method: 'unsupported_platform' });
+    // Unix / Hosted Cloud Environment without local Windows spooler
+    return NextResponse.json({
+      success: false,
+      error: 'Direct USB/Windows spooler printing requires running locally on Windows. For remote cloud access, connect an Ethernet/Wi-Fi network printer or use the TableTapy Desktop app.'
+    }, { status: 400 });
   } catch (err: any) {
     console.error('[API Print] General error:', err);
     return NextResponse.json({ success: false, error: err?.message || 'Print dispatch failed' }, { status: 500 });

@@ -13,25 +13,31 @@ export async function POST(req: Request) {
     const portNum = Number(port) || 9100;
 
     const reachable = await new Promise<boolean>((resolve) => {
-      const socket = new net.Socket();
-      socket.setTimeout(3000);
-
-      socket.on('connect', () => {
-        socket.destroy();
-        resolve(true);
+      let finished = false;
+      const socket = net.createConnection({ host: cleanIp, port: portNum, timeout: 2500 }, () => {
+        if (!finished) {
+          finished = true;
+          socket.destroy();
+          resolve(true);
+        }
       });
 
       socket.on('timeout', () => {
-        socket.destroy();
-        resolve(false);
+        if (!finished) {
+          finished = true;
+          socket.destroy();
+          resolve(false);
+        }
       });
 
-      socket.on('error', () => {
-        socket.destroy();
-        resolve(false);
+      socket.on('error', (err) => {
+        console.error('[API Ping] Socket error:', err);
+        if (!finished) {
+          finished = true;
+          socket.destroy();
+          resolve(false);
+        }
       });
-
-      socket.connect(portNum, cleanIp);
     });
 
     if (reachable) {

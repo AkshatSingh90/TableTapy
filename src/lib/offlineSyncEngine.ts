@@ -37,6 +37,8 @@ class OfflineSyncManager {
   private isSyncing = false;
   private isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
   private lastSyncedAt: string | null = null;
+  private lastSyncCompletedMs = 0;
+  private triggerDebounceTimer: any = null;
   private heartbeatTimer: any = null;
   private listenersAttached = false;
   private pendingSyncRequested = false;
@@ -59,12 +61,12 @@ class OfflineSyncManager {
     // 2. Tab/App focus recovery listener
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
 
-    // 3. Heartbeat pulse (checks every 25 seconds if online)
+    // 3. Heartbeat pulse (checks every 45 seconds if online and tab is active)
     this.heartbeatTimer = setInterval(() => {
-      if (this.isOnline && !this.isSyncing) {
+      if (this.isOnline && !this.isSyncing && document.visibilityState === "visible") {
         this.triggerSync();
       }
-    }, 25000);
+    }, 45000);
 
     // Initial trigger if online
     if (this.isOnline) {
@@ -85,6 +87,10 @@ class OfflineSyncManager {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.triggerDebounceTimer) {
+      clearTimeout(this.triggerDebounceTimer);
+      this.triggerDebounceTimer = null;
     }
     this.listenersAttached = false;
   }
@@ -108,15 +114,27 @@ class OfflineSyncManager {
   };
 
   /**
-   * Programmatic one-line sync trigger.
-   * Can be safely called after placing an order or adding a dish/table.
+   * Programmatic one-line sync trigger (debounced to prevent rapid sync storms).
    */
   public triggerSync(): void {
     if (this.isSyncing) {
       this.pendingSyncRequested = true;
       return;
     }
-    this.syncNow();
+    const elapsedSinceLast = Date.now() - this.lastSyncCompletedMs;
+    if (elapsedSinceLast < 2500) {
+      if (this.triggerDebounceTimer) clearTimeout(this.triggerDebounceTimer);
+      this.triggerDebounceTimer = setTimeout(() => {
+        this.triggerDebounceTimer = null;
+        this.syncNow();
+      }, 2500 - elapsedSinceLast);
+      return;
+    }
+    if (this.triggerDebounceTimer) clearTimeout(this.triggerDebounceTimer);
+    this.triggerDebounceTimer = setTimeout(() => {
+      this.triggerDebounceTimer = null;
+      this.syncNow();
+    }, 350);
   }
 
   /**
@@ -181,12 +199,13 @@ class OfflineSyncManager {
       console.warn("[Offline Sync Engine] Error during sync pass (deferred):", err);
     } finally {
       this.isSyncing = false;
+      this.lastSyncCompletedMs = Date.now();
       this.emitStatus();
 
-      // If another sync was requested while this pass was running, dispatch it
+      // If another sync was requested while this pass was running, dispatch it after brief cooldown
       if (this.pendingSyncRequested) {
         this.pendingSyncRequested = false;
-        setTimeout(() => this.triggerSync(), 500);
+        setTimeout(() => this.triggerSync(), 1500);
       }
     }
   }

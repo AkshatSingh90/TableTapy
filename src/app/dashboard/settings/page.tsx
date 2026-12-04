@@ -25,7 +25,15 @@ import {
   AlertCircle,
   ChefHat,
   CheckCircle,
-  Radio
+  Radio,
+  Plus,
+  Trash2,
+  Edit3,
+  Cable,
+  Tag,
+  X,
+  Sliders,
+  Layers
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { LocalSqliteStore } from "@/lib/localSqliteStore";
@@ -36,7 +44,13 @@ import {
   isTauriEnvironment, 
   testNetworkPrinter, 
   testPrintBillingPrinter, 
-  testPrintKitchenPrinter 
+  testPrintKitchenPrinter,
+  PrinterDevice,
+  getStoredPrinterDevices,
+  saveStoredPrinterDevices,
+  testPrintSpecificDevice,
+  testPingSpecificDevice,
+  isVirtualWindowsPrinter
 } from "@/lib/thermalPrinterBridge";
 import { 
   TaxSettings, 
@@ -86,6 +100,47 @@ export default function SettingsPage() {
   const [testingPing, setTestingPing] = useState(false);
   const [printerFeedback, setPrinterFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isDesktopApp, setIsDesktopApp] = useState(false);
+
+  // Multi-Printer Station Manager State
+  const [printerDevices, setPrinterDevices] = useState<PrinterDevice[]>([]);
+  const [isPrinterModalOpen, setIsPrinterModalOpen] = useState(false);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [deviceTestingId, setDeviceTestingId] = useState<string | null>(null);
+  const [devicePingingId, setDevicePingingId] = useState<string | null>(null);
+  const [modalPingResult, setModalPingResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [availableCategories, setAvailableCategories] = useState<string[]>([
+    'Starters', 'Main Course', 'Beverages', 'Bar', 'Drinks', 'Desserts', 'Breads & Tandoor', 'Chinese', 'Continental', 'Snacks'
+  ]);
+  const [customCategoryInput, setCustomCategoryInput] = useState('');
+  const [modalForm, setModalForm] = useState<{
+    id: string;
+    name: string;
+    type: 'USB' | 'NETWORK';
+    windowsPrinterName: string;
+    ip: string;
+    port: number;
+    roles: Array<'BILL' | 'KOT' | 'TOKEN'>;
+    routeAllCategories: boolean;
+    categories: string[];
+    paperWidth: '80MM' | '58MM';
+    enabled: boolean;
+    isDefaultBill: boolean;
+    isDefaultKot: boolean;
+  }>({
+    id: '',
+    name: '',
+    type: 'NETWORK',
+    windowsPrinterName: '',
+    ip: '127.0.0.1',
+    port: 9100,
+    roles: ['KOT'],
+    routeAllCategories: true,
+    categories: [],
+    paperWidth: '80MM',
+    enabled: true,
+    isDefaultBill: false,
+    isDefaultKot: true,
+  });
 
   // Tax & Receipt Settings
   const [taxSettings, setTaxSettings] = useState<TaxSettings>(DEFAULT_TAX_SETTINGS);
@@ -154,6 +209,14 @@ export default function SettingsPage() {
                   if (ps.kotPrinterIp) setKotPrinterIp(ps.kotPrinterIp);
                   if (ps.kotPrinterPort) setKotPrinterPort(ps.kotPrinterPort);
                   if (typeof ps.autoKotPrint === 'boolean') setAutoKotPrint(ps.autoKotPrint);
+                  if (
+                    typeof window !== 'undefined' &&
+                    !localStorage.getItem('tabletapy_printer_devices') &&
+                    Array.isArray(ps.printerDevices) &&
+                    ps.printerDevices.length > 0
+                  ) {
+                    saveStoredPrinterDevices(ps.printerDevices);
+                  }
                 }
               }
             }
@@ -194,7 +257,27 @@ export default function SettingsPage() {
           if (localKotPort) setKotPrinterPort(localKotPort);
           const localAutoKot = localStorage.getItem('tabletapy_auto_kot_print');
           if (localAutoKot !== null) setAutoKotPrint(localAutoKot !== 'false');
+
+          // Multi-printer stations
+          const devices = getStoredPrinterDevices();
+          setPrinterDevices(devices);
         }
+
+        // Fetch menu categories for KOT station routing
+        try {
+          const { data: menuCats } = await supabase.from('menu_items').select('category');
+          if (menuCats && menuCats.length > 0) {
+            const set = new Set<string>();
+            menuCats.forEach((m: any) => {
+              if (m.category && typeof m.category === 'string' && m.category.trim()) {
+                set.add(m.category.trim());
+              }
+            });
+            if (set.size > 0) {
+              setAvailableCategories(prev => Array.from(new Set([...prev, ...Array.from(set)])));
+            }
+          }
+        } catch {}
 
         // Query installed Windows printers from desktop bridge
         try {
@@ -246,9 +329,17 @@ export default function SettingsPage() {
     setTestingBill(true);
     setPrinterFeedback(null);
     try {
+      if (typeof window !== "undefined") {
+        localStorage.setItem('tabletapy_selected_printer', selectedPrinter);
+        localStorage.setItem('tabletapy_kot_printer_type', kotPrinterType);
+        localStorage.setItem('tabletapy_kot_printer_name', kotPrinterName);
+        localStorage.setItem('tabletapy_kot_printer_ip', kotPrinterIp);
+        localStorage.setItem('tabletapy_kot_printer_port', kotPrinterPort.toString());
+      }
       const res = await testPrintBillingPrinter();
       if (res.success) {
-        setPrinterFeedback({ type: 'success', message: `Test receipt printed to "${selectedPrinter || 'Windows Default Printer'}"!` });
+        const dest = !selectedPrinter && kotPrinterType === 'network' ? `Virtual Network Printer (${kotPrinterIp}:${kotPrinterPort})` : `"${selectedPrinter || 'Windows Default Printer'}"`;
+        setPrinterFeedback({ type: 'success', message: `Test receipt printed to ${dest}!` });
       } else {
         setPrinterFeedback({ type: 'error', message: res.error || 'Failed to print test receipt. Check printer power & connection.' });
       }
@@ -264,6 +355,12 @@ export default function SettingsPage() {
     setTestingKot(true);
     setPrinterFeedback(null);
     try {
+      if (typeof window !== "undefined") {
+        localStorage.setItem('tabletapy_kot_printer_type', kotPrinterType);
+        localStorage.setItem('tabletapy_kot_printer_name', kotPrinterName);
+        localStorage.setItem('tabletapy_kot_printer_ip', kotPrinterIp);
+        localStorage.setItem('tabletapy_kot_printer_port', kotPrinterPort.toString());
+      }
       const res = await testPrintKitchenPrinter();
       if (res.success) {
         const dest = kotPrinterType === 'network' ? `${kotPrinterIp}:${kotPrinterPort}` : (kotPrinterName || selectedPrinter || 'Counter Printer');
@@ -297,11 +394,281 @@ export default function SettingsPage() {
     }
   };
 
+  // ── Multi-Printer Station Handlers ──
+  const pickFirstPhysicalPrinter = () =>
+    installedPrinters.find((p) => !isVirtualWindowsPrinter(p)) || installedPrinters[0] || '';
+
+  const handleOpenAddModal = () => {
+    setEditingDeviceId(null);
+    setModalPingResult(null);
+    setModalForm({
+      id: `printer_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      name: '',
+      type: 'NETWORK',
+      windowsPrinterName: pickFirstPhysicalPrinter(),
+      ip: '127.0.0.1',
+      port: 9100,
+      roles: ['KOT'],
+      routeAllCategories: true,
+      categories: [],
+      paperWidth: paperWidth || '80MM',
+      enabled: true,
+      isDefaultBill: printerDevices.filter(d => d.roles.includes('BILL')).length === 0,
+      isDefaultKot: printerDevices.filter(d => d.roles.includes('KOT')).length === 0,
+    });
+    setCustomCategoryInput('');
+    setIsPrinterModalOpen(true);
+  };
+
+  const handleApplyPreset = (presetType: 'BILLING' | 'KITCHEN' | 'BAR' | 'DESSERT') => {
+    setEditingDeviceId(null);
+    setModalPingResult(null);
+    const defaultUsb = pickFirstPhysicalPrinter();
+    if (presetType === 'BILLING') {
+      setModalForm({
+        id: `printer_${Date.now()}_bill`,
+        name: 'Counter Billing',
+        type: 'USB',
+        windowsPrinterName: defaultUsb,
+        ip: '127.0.0.1',
+        port: 9100,
+        roles: ['BILL', 'TOKEN'],
+        routeAllCategories: true,
+        categories: ['ALL'],
+        paperWidth: '80MM',
+        enabled: true,
+        isDefaultBill: true,
+        isDefaultKot: false,
+      });
+    } else if (presetType === 'KITCHEN') {
+      setModalForm({
+        id: `printer_${Date.now()}_kot`,
+        name: 'Hot Kitchen KOT',
+        type: 'NETWORK',
+        windowsPrinterName: defaultUsb,
+        ip: '192.168.1.201',
+        port: 9100,
+        roles: ['KOT'],
+        routeAllCategories: false,
+        categories: ['Starters', 'Main Course', 'Breads & Tandoor', 'Chinese'],
+        paperWidth: '80MM',
+        enabled: true,
+        isDefaultBill: false,
+        isDefaultKot: true,
+      });
+    } else if (presetType === 'BAR') {
+      setModalForm({
+        id: `printer_${Date.now()}_bar`,
+        name: 'Bar KOT',
+        type: 'NETWORK',
+        windowsPrinterName: defaultUsb,
+        ip: '192.168.1.202',
+        port: 9100,
+        roles: ['KOT'],
+        routeAllCategories: false,
+        categories: ['Drinks', 'Beverages', 'Bar', 'Cocktails', 'Coffee'],
+        paperWidth: '80MM',
+        enabled: true,
+        isDefaultBill: false,
+        isDefaultKot: false,
+      });
+    } else if (presetType === 'DESSERT') {
+      setModalForm({
+        id: `printer_${Date.now()}_dessert`,
+        name: 'Dessert Station',
+        type: 'NETWORK',
+        windowsPrinterName: defaultUsb,
+        ip: '192.168.1.203',
+        port: 9100,
+        roles: ['KOT'],
+        routeAllCategories: false,
+        categories: ['Desserts', 'Ice Creams', 'Bakery'],
+        paperWidth: '80MM',
+        enabled: true,
+        isDefaultBill: false,
+        isDefaultKot: false,
+      });
+    }
+    setCustomCategoryInput('');
+    setIsPrinterModalOpen(true);
+  };
+
+  const handleOpenEditModal = (dev: PrinterDevice) => {
+    setEditingDeviceId(dev.id);
+    setModalPingResult(null);
+    const isAll = !dev.categories || dev.categories.length === 0 || dev.categories.includes('ALL');
+    setModalForm({
+      id: dev.id,
+      name: dev.name,
+      type: dev.type,
+      windowsPrinterName: dev.windowsPrinterName || pickFirstPhysicalPrinter(),
+      ip: dev.ip || '127.0.0.1',
+      port: dev.port || 9100,
+      roles: dev.roles.length > 0 ? dev.roles : ['KOT'],
+      routeAllCategories: isAll,
+      categories: isAll ? [] : (dev.categories || []),
+      paperWidth: dev.paperWidth || '80MM',
+      enabled: dev.enabled !== false,
+      isDefaultBill: !!dev.isDefaultBill,
+      isDefaultKot: !!dev.isDefaultKot,
+    });
+    setCustomCategoryInput('');
+    setIsPrinterModalOpen(true);
+  };
+
+  const handleSaveModalPrinter = () => {
+    if (!modalForm.name.trim()) {
+      alert("Please provide a name for this printer station (e.g. 'Bar Counter' or 'Kitchen Line').");
+      return;
+    }
+    if (modalForm.type === 'NETWORK' && !modalForm.ip.trim()) {
+      alert("Please provide a valid IP address for this network printer.");
+      return;
+    }
+    if (modalForm.roles.length === 0) {
+      alert("Please assign at least one job role (BILL, KOT, or TOKEN) to this printer.");
+      return;
+    }
+
+    const deviceToSave: PrinterDevice = {
+      id: modalForm.id,
+      name: modalForm.name.trim(),
+      type: modalForm.type,
+      windowsPrinterName: modalForm.type === 'USB' ? modalForm.windowsPrinterName : undefined,
+      ip: modalForm.type === 'NETWORK' ? modalForm.ip.trim() : undefined,
+      port: modalForm.type === 'NETWORK' ? (modalForm.port || 9100) : undefined,
+      roles: modalForm.roles,
+      categories: modalForm.routeAllCategories || modalForm.categories.length === 0 ? ['ALL'] : modalForm.categories,
+      paperWidth: modalForm.paperWidth,
+      enabled: modalForm.enabled,
+      isDefaultBill: modalForm.isDefaultBill,
+      isDefaultKot: modalForm.isDefaultKot,
+    };
+
+    let updated: PrinterDevice[];
+    if (editingDeviceId) {
+      updated = printerDevices.map(d => d.id === editingDeviceId ? deviceToSave : d);
+    } else {
+      updated = [...printerDevices, deviceToSave];
+    }
+
+    if (deviceToSave.isDefaultBill) {
+      updated = updated.map(d => d.id === deviceToSave.id ? d : { ...d, isDefaultBill: false });
+    }
+    if (deviceToSave.isDefaultKot) {
+      updated = updated.map(d => d.id === deviceToSave.id ? d : { ...d, isDefaultKot: false });
+    }
+
+    setPrinterDevices(updated);
+    saveStoredPrinterDevices(updated);
+    setIsPrinterModalOpen(false);
+    setPrinterFeedback({
+      type: 'success',
+      message: `Station "${deviceToSave.name}" configured and saved successfully.`
+    });
+    setTimeout(() => setPrinterFeedback(null), 4000);
+  };
+
+  const handleDeleteDevice = (id: string, name: string) => {
+    if (confirm(`Remove station "${name}" from printer routing?`)) {
+      const updated = printerDevices.filter(d => d.id !== id);
+      setPrinterDevices(updated);
+      saveStoredPrinterDevices(updated);
+      setPrinterFeedback({
+        type: 'success',
+        message: `Station "${name}" removed.`
+      });
+      setTimeout(() => setPrinterFeedback(null), 4000);
+    }
+  };
+
+  const handleToggleDeviceEnabled = (id: string) => {
+    const updated = printerDevices.map(d => d.id === id ? { ...d, enabled: !d.enabled } : d);
+    setPrinterDevices(updated);
+    saveStoredPrinterDevices(updated);
+  };
+
+  const handleTestDevicePrint = async (device: PrinterDevice) => {
+    setDeviceTestingId(device.id);
+    setPrinterFeedback(null);
+    try {
+      const res = await testPrintSpecificDevice(device, restaurantName || "TableTapy");
+      if (res.success) {
+        setPrinterFeedback({
+          type: 'success',
+          message: `Test ticket dispatched successfully to "${device.name}"!`
+        });
+      } else {
+        setPrinterFeedback({
+          type: 'error',
+          message: res.error || `Failed to print to "${device.name}". Check connection & paper.`
+        });
+      }
+    } catch (err: any) {
+      setPrinterFeedback({
+        type: 'error',
+        message: err.message || `Error testing "${device.name}"`
+      });
+    } finally {
+      setDeviceTestingId(null);
+      setTimeout(() => setPrinterFeedback(null), 6000);
+    }
+  };
+
+  const handleTestDevicePing = async (device: PrinterDevice) => {
+    if (device.type !== 'NETWORK' || !device.ip) return;
+    setDevicePingingId(device.id);
+    setPrinterFeedback(null);
+    try {
+      const res = await testPingSpecificDevice(device);
+      if (res.success) {
+        setPrinterFeedback({
+          type: 'success',
+          message: `Reachable: ${device.name} (${device.ip}:${device.port || 9100}) responded!`
+        });
+      } else {
+        setPrinterFeedback({
+          type: 'error',
+          message: res.message || `Cannot connect to ${device.name} on ${device.ip}:${device.port || 9100}`
+        });
+      }
+    } catch (err: any) {
+      setPrinterFeedback({
+        type: 'error',
+        message: err.message || `Ping failed for "${device.name}"`
+      });
+    } finally {
+      setDevicePingingId(null);
+      setTimeout(() => setPrinterFeedback(null), 6000);
+    }
+  };
+
+  const handleModalPing = async () => {
+    if (!modalForm.ip) return;
+    setTestingPing(true);
+    setModalPingResult(null);
+    try {
+      const res = await testNetworkPrinter(modalForm.ip.trim(), modalForm.port || 9100);
+      setModalPingResult({
+        type: res.success ? 'success' : 'error',
+        message: res.message
+      });
+    } catch (err: any) {
+      setModalPingResult({
+        type: 'error',
+        message: err.message || 'Ping failed'
+      });
+    } finally {
+      setTestingPing(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
       // Persist local thermal hardware preferences
       if (typeof window !== "undefined") {
+        saveStoredPrinterDevices(printerDevices);
         localStorage.setItem('tabletapy_selected_printer', selectedPrinter);
         localStorage.setItem('tabletapy_kot_printer_type', kotPrinterType);
         localStorage.setItem('tabletapy_kot_printer_name', kotPrinterName);
@@ -367,7 +734,8 @@ export default function SettingsPage() {
             autoKotPrint,
             paperWidth,
             printCopies,
-            autoPrintOnSettle
+            autoPrintOnSettle,
+            printerDevices
           },
           taxSettings: {
             ...DEFAULT_TAX_SETTINGS,
@@ -1205,166 +1573,294 @@ export default function SettingsPage() {
         )}
 
         {/* ══════════════════════════════════════════════════════════════════════ */}
-        {/* ── TAB 3: POS & HARDWARE (THERMAL PRINTERS & KOT ENGINE) ── */}
+        {/* ── TAB 3: POS & HARDWARE (PRINTERS & RECEIPT SETUP) ── */}
         {/* ══════════════════════════════════════════════════════════════════════ */}
         {activeTab === 'HARDWARE' && (
-          <div className="max-w-4xl space-y-6">
+          <div className="max-w-5xl space-y-6">
 
             {/* Notification / Feedback Banner */}
             {printerFeedback && (
-              <div className={`p-4 rounded-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-2 duration-200 border ${
+              <div className={`px-4 py-3 rounded-xl flex items-center gap-2.5 border text-xs font-medium animate-in fade-in duration-150 ${
                 printerFeedback.type === 'success'
-                  ? 'bg-emerald-50/80 border-emerald-200 text-emerald-800'
-                  : 'bg-rose-50/80 border-rose-200 text-rose-800'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
               }`}>
                 {printerFeedback.type === 'success' ? (
-                  <CheckCircle size={18} className="shrink-0 text-emerald-600" />
+                  <CheckCircle size={15} className="shrink-0 text-emerald-600" />
                 ) : (
-                  <AlertCircle size={18} className="shrink-0 text-rose-600" />
+                  <AlertCircle size={15} className="shrink-0 text-rose-600" />
                 )}
-                <span className="text-xs font-semibold">{printerFeedback.message}</span>
+                <span>{printerFeedback.message}</span>
               </div>
             )}
 
-            {/* 1. Desktop ESC/POS Hardware Bridge Status */}
-            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 shadow-xs space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-                    <Printer size={20} strokeWidth={2} />
+            {/* 1. Printers Table */}
+            <section className="bg-white rounded-2xl border border-zinc-200/80 shadow-xs overflow-hidden">
+              <div className="px-6 py-5 border-b border-zinc-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                      Printers
+                    </h2>
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      {isDesktopApp ? 'Windows Spooler Ready' : 'Local Bridge Ready'}
+                    </span>
                   </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h2 className="text-base font-bold text-zinc-900 tracking-tight">
-                        Thermal Hardware Bridge
-                      </h2>
-                      <span className="text-[10.5px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-200 flex items-center gap-1.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                        {isDesktopApp ? 'Native Win32 Spooler Active' : 'Localhost Hardware Bridge Connected'}
-                      </span>
-                    </div>
-                    <p className="text-zinc-500 text-xs mt-0.5">
-                      Direct binary ESC/POS communication via Windows Spooler (winspool.drv RAW) & Network TCP Socket (Port 9100). Zero browser print dialogs, automatic paper cuts, and instant sub-100ms output.
-                    </p>
-                  </div>
+                  <p className="text-xs text-zinc-500 mt-1">
+                    Add your counter and kitchen thermal printers. Bills and KOTs automatically go to the assigned station.
+                  </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={refreshPrinters}
-                  disabled={loadingPrinters}
-                  className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer self-start sm:self-auto shrink-0"
-                >
-                  <RefreshCw size={13} className={loadingPrinters ? 'animate-spin' : ''} />
-                  <span>Scan Printers</span>
-                </button>
+                <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                  <button
+                    type="button"
+                    onClick={refreshPrinters}
+                    disabled={loadingPrinters}
+                    className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-medium rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw size={13} className={loadingPrinters ? 'animate-spin' : ''} />
+                    <span>Scan USB</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleOpenAddModal}
+                    className="px-4 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all shadow-xs cursor-pointer active:scale-95"
+                  >
+                    <Plus size={14} strokeWidth={2.5} />
+                    <span>Add Printer</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-zinc-50/70 border-b border-zinc-100 text-[11px] font-semibold text-zinc-500">
+                      <th className="py-3 px-6">Printer Name</th>
+                      <th className="py-3 px-4">Connection</th>
+                      <th className="py-3 px-4">IP / Port / Driver</th>
+                      <th className="py-3 px-4">Assigned Job</th>
+                      <th className="py-3 px-4">Categories</th>
+                      <th className="py-3 px-6 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 text-xs">
+                    {printerDevices.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-12 px-6 text-center">
+                          <Printer size={24} className="mx-auto text-zinc-300 mb-2" />
+                          <p className="text-sm font-semibold text-zinc-800">No printers added yet</p>
+                          <p className="text-xs text-zinc-500 mt-1 mb-4">
+                            Add your counter printer for bills or a kitchen LAN printer for KOT tickets.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={handleOpenAddModal}
+                            className="px-4 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-all shadow-xs cursor-pointer"
+                          >
+                            <Plus size={14} strokeWidth={2.5} />
+                            <span>Add First Printer</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ) : (
+                      printerDevices.map((dev) => {
+                        const isAllCats = !dev.categories || dev.categories.length === 0 || dev.categories.includes('ALL');
+                        const isTestingThis = deviceTestingId === dev.id;
+                        const isPingingThis = devicePingingId === dev.id;
+
+                        const jobLabels: string[] = [];
+                        if (dev.roles.includes('BILL') && dev.roles.includes('TOKEN')) {
+                          jobLabels.push('Guest Bill & Tokens');
+                        } else if (dev.roles.includes('BILL')) {
+                          jobLabels.push('Guest Bill');
+                        } else if (dev.roles.includes('TOKEN')) {
+                          jobLabels.push('Takeaway Token');
+                        }
+                        if (dev.roles.includes('KOT')) {
+                          jobLabels.push('Kitchen Ticket (KOT)');
+                        }
+
+                        return (
+                          <tr
+                            key={dev.id}
+                            className={`transition-colors hover:bg-zinc-50/70 ${
+                              dev.enabled === false ? 'opacity-50' : ''
+                            }`}
+                          >
+                            {/* Printer Name */}
+                            <td className="py-3.5 px-6">
+                              <div className="font-semibold text-zinc-900">
+                                {dev.name}
+                              </div>
+                              <div className="text-[11px] text-zinc-400 mt-0.5">
+                                {dev.paperWidth === '58MM' ? '58mm roll' : '80mm roll'}
+                                {dev.enabled === false ? ' · Paused' : ''}
+                              </div>
+                            </td>
+
+                            {/* Connection */}
+                            <td className="py-3.5 px-4 whitespace-nowrap text-zinc-700 font-medium">
+                              <span className="inline-flex items-center gap-1.5">
+                                {dev.type === 'USB' ? (
+                                  <>
+                                    <Cable size={13} className="text-zinc-400" />
+                                    <span>USB (WinSpool)</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Wifi size={13} className="text-[#E46254]" />
+                                    <span>Network IP (LAN)</span>
+                                  </>
+                                )}
+                              </span>
+                            </td>
+
+                            {/* IP / Port / Driver */}
+                            <td className="py-3.5 px-4">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs text-zinc-800">
+                                  {dev.type === 'NETWORK'
+                                    ? `${dev.ip || '127.0.0.1'}:${dev.port || 9100}`
+                                    : (dev.windowsPrinterName || 'Default Windows Printer')}
+                                </span>
+                                {dev.type === 'NETWORK' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleTestDevicePing(dev)}
+                                    disabled={isPingingThis}
+                                    className="text-[11px] font-medium text-[#E46254] hover:underline cursor-pointer disabled:opacity-50"
+                                  >
+                                    {isPingingThis ? 'Pinging...' : 'Ping'}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+
+                            {/* Assigned Job */}
+                            <td className="py-3.5 px-4 text-zinc-800 font-medium">
+                              {jobLabels.join(', ') || 'Unassigned'}
+                            </td>
+
+                            {/* Categories */}
+                            <td className="py-3.5 px-4 text-zinc-600">
+                              {dev.roles.includes('KOT')
+                                ? (isAllCats ? 'All Kitchen Items' : dev.categories?.join(', '))
+                                : 'All (Final Receipt)'}
+                            </td>
+
+                            {/* Actions */}
+                            <td className="py-3.5 px-6 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleTestDevicePrint(dev)}
+                                  disabled={isTestingThis}
+                                  className="px-2.5 py-1.5 bg-white hover:bg-zinc-50 border border-zinc-200 text-zinc-800 text-[11px] font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs disabled:opacity-50"
+                                >
+                                  {isTestingThis ? <Loader2 size={11} className="animate-spin" /> : <Printer size={11} />}
+                                  <span>Test Print</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditModal(dev)}
+                                  title="Edit Printer"
+                                  className="p-1.5 text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <Edit3 size={14} />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteDevice(dev.id, dev.name)}
+                                  title="Remove Printer"
+                                  className="p-1.5 text-zinc-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleDeviceEnabled(dev.id)}
+                                  title={dev.enabled !== false ? 'Enabled (Click to pause)' : 'Paused (Click to enable)'}
+                                  className={`w-9 h-5 rounded-full transition-colors cursor-pointer relative p-0.5 shrink-0 ${
+                                    dev.enabled !== false ? 'bg-[#E46254]' : 'bg-zinc-200'
+                                  }`}
+                                >
+                                  <div className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                    dev.enabled !== false ? 'translate-x-4' : 'translate-x-0'
+                                  }`} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
             </section>
 
-            {/* 2. Counter Billing Thermal Printer */}
+            {/* 2. Printing Preferences */}
             <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 shadow-xs space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Receipt size={17} className="text-[#E46254]" />
-                    <h2 className="text-base font-bold text-zinc-900 tracking-tight">
-                      Counter Billing Thermal Printer
-                    </h2>
-                  </div>
-                  <p className="text-zinc-500 text-xs mt-0.5">
-                    Used for customer tax invoices, takeaway order tokens, and receipt copies.
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleTestBillPrint}
-                  disabled={testingBill}
-                  className="px-4 py-2 bg-zinc-900 hover:bg-black text-white text-xs font-semibold rounded-xl flex items-center gap-2 transition-all cursor-pointer self-start sm:self-auto shrink-0 active:scale-95 disabled:opacity-60 shadow-xs"
-                >
-                  {testingBill ? <Loader2 size={13} className="animate-spin" /> : <Printer size={13} />}
-                  <span>Test Print Bill</span>
-                </button>
+              <div>
+                <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                  Receipt &amp; KOT Preferences
+                </h2>
+                <p className="text-zinc-500 text-xs mt-0.5">
+                  Default paper roll size, copies, and automatic printing behavior in the POS.
+                </p>
               </div>
 
-              {/* Printer Selection Dropdown */}
-              <div className="pt-2">
-                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                  Select Windows Billing Printer
-                </label>
-                <div className="relative">
-                  <select
-                    value={selectedPrinter}
-                    onChange={(e) => setSelectedPrinter(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs sm:text-sm font-medium text-zinc-900 outline-none focus:bg-white focus:border-zinc-900 transition-all cursor-pointer"
+              {/* Default Paper Width */}
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-zinc-800 block">Default Roll Width</label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div
+                    onClick={() => setPaperWidth('80MM')}
+                    className={`p-3.5 rounded-xl border-2 transition-all cursor-pointer flex items-center justify-between ${
+                      paperWidth === '80MM' ? 'border-[#E46254] bg-[#E46254]/5' : 'border-zinc-200 bg-white hover:border-zinc-300'
+                    }`}
                   >
-                    <option value="">(Default Windows Printer)</option>
-                    {installedPrinters.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                {installedPrinters.length === 0 && (
-                  <p className="text-[11px] text-zinc-400 mt-1 italic">
-                    Click "Scan Printers" above to detect installed USB and networked Windows thermal printers.
-                  </p>
-                )}
-              </div>
-
-              {/* Paper Roll Width & Copies */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-zinc-100">
-                {/* 80mm */}
-                <div
-                  onClick={() => setPaperWidth('80MM')}
-                  className={`p-4 rounded-xl border-2 transition-all cursor-pointer flex flex-col justify-between ${
-                    paperWidth === '80MM'
-                      ? 'border-[#E46254] bg-[#E46254]/5'
-                      : 'border-zinc-200 bg-white hover:border-zinc-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-zinc-900">80mm (3-Inch Standard)</span>
+                    <div>
+                      <span className="text-xs font-bold text-zinc-900 block">80mm (3-Inch Standard)</span>
+                      <span className="text-[11px] text-zinc-500">Standard desktop receipt printers (Epson TM-T82, TVS, Rugtek)</span>
+                    </div>
                     {paperWidth === '80MM' && (
-                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center">
+                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
                         <Check size={10} className="text-white" strokeWidth={3} />
                       </div>
                     )}
                   </div>
-                  <p className="text-[11px] text-zinc-500 mt-1.5">
-                    Recommended for high-speed counter printers (Epson TM-T82, TVS RP-3200, Rugtek).
-                  </p>
-                </div>
 
-                {/* 58mm */}
-                <div
-                  onClick={() => setPaperWidth('58MM')}
-                  className={`p-4 rounded-xl border-2 transition-all cursor-pointer flex flex-col justify-between ${
-                    paperWidth === '58MM'
-                      ? 'border-[#E46254] bg-[#E46254]/5'
-                      : 'border-zinc-200 bg-white hover:border-zinc-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-zinc-900">58mm (2-Inch Compact)</span>
+                  <div
+                    onClick={() => setPaperWidth('58MM')}
+                    className={`p-3.5 rounded-xl border-2 transition-all cursor-pointer flex items-center justify-between ${
+                      paperWidth === '58MM' ? 'border-[#E46254] bg-[#E46254]/5' : 'border-zinc-200 bg-white hover:border-zinc-300'
+                    }`}
+                  >
+                    <div>
+                      <span className="text-xs font-bold text-zinc-900 block">58mm (2-Inch Compact)</span>
+                      <span className="text-[11px] text-zinc-500">Compact portable or small desktop thermal printers</span>
+                    </div>
                     {paperWidth === '58MM' && (
-                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center">
+                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
                         <Check size={10} className="text-white" strokeWidth={3} />
                       </div>
                     )}
                   </div>
-                  <p className="text-[11px] text-zinc-500 mt-1.5">
-                    Compact portable Bluetooth or small desktop receipt printers.
-                  </p>
                 </div>
               </div>
 
-              {/* Print Copies & Auto-Print Toggle */}
+              {/* Print Copies */}
               <div className="pt-3 border-t border-zinc-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 <div>
-                  <span className="text-xs font-semibold text-zinc-800 block">Print Copies</span>
-                  <span className="text-[11px] text-zinc-500">Number of receipts printed per table settlement</span>
+                  <span className="text-xs font-semibold text-zinc-800 block">Bill Print Copies</span>
+                  <span className="text-[11px] text-zinc-500">Number of receipt copies printed per table settlement</span>
                 </div>
 
                 <div className="flex items-center gap-1.5 bg-zinc-100 p-1 rounded-xl self-start sm:self-auto">
@@ -1372,9 +1868,7 @@ export default function SettingsPage() {
                     type="button"
                     onClick={() => setPrintCopies(1)}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                      printCopies === 1
-                        ? 'bg-white text-[#E46254] shadow-xs'
-                        : 'text-zinc-600 hover:text-zinc-900'
+                      printCopies === 1 ? 'bg-white text-[#E46254] shadow-xs' : 'text-zinc-600 hover:text-zinc-900'
                     }`}
                   >
                     1 Copy (Guest Bill)
@@ -1383,9 +1877,7 @@ export default function SettingsPage() {
                     type="button"
                     onClick={() => setPrintCopies(2)}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                      printCopies === 2
-                        ? 'bg-white text-[#E46254] shadow-xs'
-                        : 'text-zinc-600 hover:text-zinc-900'
+                      printCopies === 2 ? 'bg-white text-[#E46254] shadow-xs' : 'text-zinc-600 hover:text-zinc-900'
                     }`}
                   >
                     2 Copies (Guest + Store)
@@ -1393,6 +1885,7 @@ export default function SettingsPage() {
                 </div>
               </div>
 
+              {/* Auto-print Bill Toggle */}
               <div className="pt-3 border-t border-zinc-100 flex items-center justify-between">
                 <div>
                   <span className="text-xs font-semibold text-zinc-800 block">Auto-Print Bill on Settle</span>
@@ -1411,179 +1904,13 @@ export default function SettingsPage() {
                   }`} />
                 </button>
               </div>
-            </section>
 
-            {/* 3. Kitchen KOT Thermal Printer Routing */}
-            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 shadow-xs space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <ChefHat size={18} className="text-[#E46254]" />
-                    <h2 className="text-base font-bold text-zinc-900 tracking-tight">
-                      Kitchen Order Ticket (KOT) Printer
-                    </h2>
-                  </div>
-                  <p className="text-zinc-500 text-xs mt-0.5">
-                    Direct thermal chit output to the kitchen cook line (supports Ethernet LAN, Wi-Fi, or USB).
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleTestKotPrint}
-                  disabled={testingKot}
-                  className="px-4 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-xs font-semibold rounded-xl flex items-center gap-2 transition-all cursor-pointer self-start sm:self-auto shrink-0 active:scale-95 disabled:opacity-60 shadow-xs"
-                >
-                  {testingKot ? <Loader2 size={13} className="animate-spin" /> : <ChefHat size={13} />}
-                  <span>Test Print Kitchen KOT</span>
-                </button>
-              </div>
-
-              {/* 3-Way Mode Selector */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                {/* Mode 1: Same as Counter */}
-                <div
-                  onClick={() => setKotPrinterType('same')}
-                  className={`p-4 rounded-xl border-2 transition-all cursor-pointer flex flex-col justify-between ${
-                    kotPrinterType === 'same'
-                      ? 'border-[#E46254] bg-[#E46254]/5'
-                      : 'border-zinc-200 bg-white hover:border-zinc-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-zinc-900">Same as Counter</span>
-                    {kotPrinterType === 'same' && (
-                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center">
-                        <Check size={10} className="text-white" strokeWidth={3} />
-                      </div>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-zinc-500 mt-2">
-                    Single thermal printer prints both customer bills and kitchen KOT chits.
-                  </p>
-                </div>
-
-                {/* Mode 2: Separate Windows Printer */}
-                <div
-                  onClick={() => setKotPrinterType('windows')}
-                  className={`p-4 rounded-xl border-2 transition-all cursor-pointer flex flex-col justify-between ${
-                    kotPrinterType === 'windows'
-                      ? 'border-[#E46254] bg-[#E46254]/5'
-                      : 'border-zinc-200 bg-white hover:border-zinc-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-zinc-900">USB / Windows Spooler</span>
-                    {kotPrinterType === 'windows' && (
-                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center">
-                        <Check size={10} className="text-white" strokeWidth={3} />
-                      </div>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-zinc-500 mt-2">
-                    Dedicated USB kitchen printer with Windows driver installed.
-                  </p>
-                </div>
-
-                {/* Mode 3: Network IP (Ethernet / LAN) */}
-                <div
-                  onClick={() => setKotPrinterType('network')}
-                  className={`p-4 rounded-xl border-2 transition-all cursor-pointer flex flex-col justify-between ${
-                    kotPrinterType === 'network'
-                      ? 'border-[#E46254] bg-[#E46254]/5'
-                      : 'border-zinc-200 bg-white hover:border-zinc-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-zinc-900">Network IP (LAN / Wi-Fi)</span>
-                    {kotPrinterType === 'network' && (
-                      <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center">
-                        <Check size={10} className="text-white" strokeWidth={3} />
-                      </div>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-zinc-500 mt-2">
-                    Commercial kitchen Ethernet LAN printer (ESC/POS Raw Port 9100).
-                  </p>
-                </div>
-              </div>
-
-              {/* Sub-config: Windows Printer Selector */}
-              {kotPrinterType === 'windows' && (
-                <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-2 animate-in fade-in">
-                  <label className="block text-xs font-medium text-zinc-700">
-                    Select Kitchen Windows Printer
-                  </label>
-                  <select
-                    value={kotPrinterName}
-                    onChange={(e) => setKotPrinterName(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs sm:text-sm font-medium text-zinc-900 outline-none focus:border-zinc-900 transition-all cursor-pointer"
-                  >
-                    <option value="">-- Choose Installed Kitchen Printer --</option>
-                    {installedPrinters.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {/* Sub-config: Network IP & Port */}
-              {kotPrinterType === 'network' && (
-                <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3 animate-in fade-in">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-zinc-800 flex items-center gap-1.5">
-                      <Wifi size={14} className="text-emerald-600" />
-                      Kitchen Printer Network Settings
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handlePingNetworkPrinter}
-                      disabled={testingPing}
-                      className="px-3 py-1.5 bg-white hover:bg-zinc-100 border border-zinc-200 text-zinc-800 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
-                    >
-                      {testingPing ? <Loader2 size={12} className="animate-spin" /> : <Radio size={12} />}
-                      <span>Ping Port 9100</span>
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="sm:col-span-2">
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">
-                        Printer IP Address (LAN)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. 192.168.1.200"
-                        value={kotPrinterIp}
-                        onChange={(e) => setKotPrinterIp(e.target.value.trim())}
-                        className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:border-zinc-900 transition-all placeholder:text-zinc-400"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">
-                        RAW Port (Default: 9100)
-                      </label>
-                      <input
-                        type="number"
-                        placeholder="9100"
-                        value={kotPrinterPort}
-                        onChange={(e) => setKotPrinterPort(parseInt(e.target.value, 10) || 9100)}
-                        className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:border-zinc-900 transition-all"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Auto-print KOT toggle */}
+              {/* Auto-print KOT Toggle */}
               <div className="pt-3 border-t border-zinc-100 flex items-center justify-between">
                 <div>
-                  <span className="text-xs font-semibold text-zinc-800 block">Auto-Print KOT on Punch</span>
+                  <span className="text-xs font-semibold text-zinc-800 block">Auto-Print KOT on Punch / Fire</span>
                   <span className="text-[11px] text-zinc-500">
-                    Immediately print KOT ticket to kitchen printer when order is placed or fired
+                    Immediately print KOT ticket to kitchen and station printers when order is placed or fired
                   </span>
                 </div>
 
@@ -1623,7 +1950,6 @@ export default function SettingsPage() {
                 </div>
               </div>
 
-              {/* Realistic Touchscreen Numpad Preview (Apple-style clean mockup) */}
               <div className="bg-zinc-50 border border-zinc-200/80 rounded-2xl p-5 flex flex-col sm:flex-row items-center justify-between gap-6">
                 <div className="space-y-2 text-left">
                   <div className="text-xs font-semibold text-zinc-800">
@@ -1638,7 +1964,6 @@ export default function SettingsPage() {
                   </div>
                 </div>
 
-                {/* The Dummy Touch Numpad */}
                 <div className="bg-white border border-zinc-200 rounded-2xl p-3 shadow-xs shrink-0 w-48 space-y-2 select-none pointer-events-none opacity-85">
                   <div className="bg-zinc-50 border border-zinc-100 rounded-lg px-2.5 py-1.5 text-right font-mono font-bold text-xs text-zinc-800">
                     Qty: 2
@@ -1763,6 +2088,385 @@ export default function SettingsPage() {
         )}
 
       </main>
+
+      {/* ── ADD / EDIT PRINTER MODAL ── */}
+      {isPrinterModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl border border-zinc-200/90 shadow-2xl max-w-lg w-full p-6 space-y-5 animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto">
+            
+            {/* Modal Header */}
+            <div className="flex items-start justify-between gap-4 pb-3 border-b border-zinc-100">
+              <div>
+                <h3 className="text-base font-bold text-zinc-900 tracking-tight">
+                  {editingDeviceId ? 'Edit Printer' : 'Add Printer'}
+                </h3>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Connect a USB or LAN thermal printer and choose what it prints.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsPrinterModalOpen(false)}
+                className="w-8 h-8 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-zinc-500 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {/* 1. Printer Name */}
+            <div>
+              <label className="block text-xs font-semibold text-zinc-800 mb-1.5">
+                Printer Name
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. Counter Billing, Hot Kitchen KOT, Bar KOT"
+                value={modalForm.name}
+                onChange={(e) => setModalForm(prev => ({ ...prev, name: e.target.value }))}
+                className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs sm:text-sm font-medium text-zinc-900 outline-none focus:bg-white focus:border-zinc-900 transition-all placeholder:text-zinc-400"
+              />
+              {!editingDeviceId && (
+                <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                  <span className="text-[11px] text-zinc-400 mr-0.5">Presets:</span>
+                  {[
+                    { key: 'BILLING' as const, label: 'Counter Billing' },
+                    { key: 'KITCHEN' as const, label: 'Hot Kitchen KOT' },
+                    { key: 'BAR' as const, label: 'Bar KOT' },
+                    { key: 'DESSERT' as const, label: 'Dessert Station' },
+                  ].map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => handleApplyPreset(item.key)}
+                      className="px-2 py-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-[11px] font-medium transition-colors cursor-pointer"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 2. Connection Type */}
+            <div>
+              <label className="block text-xs font-semibold text-zinc-800 mb-1.5">
+                Connection Type
+              </label>
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setModalForm(prev => ({ ...prev, type: 'USB' }))}
+                  className={`p-3 rounded-xl border-2 transition-all flex items-center justify-between text-left cursor-pointer ${
+                    modalForm.type === 'USB'
+                      ? 'border-[#E46254] bg-[#E46254]/5 text-zinc-900'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                  }`}
+                >
+                  <div>
+                    <span className="text-xs font-bold block text-zinc-900">USB Cable</span>
+                    <span className="text-[11px] text-zinc-500">Windows driver</span>
+                  </div>
+                  {modalForm.type === 'USB' && (
+                    <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
+                      <Check size={10} className="text-white" strokeWidth={3} />
+                    </div>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setModalForm(prev => ({ ...prev, type: 'NETWORK' }))}
+                  className={`p-3 rounded-xl border-2 transition-all flex items-center justify-between text-left cursor-pointer ${
+                    modalForm.type === 'NETWORK'
+                      ? 'border-[#E46254] bg-[#E46254]/5 text-zinc-900'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                  }`}
+                >
+                  <div>
+                    <span className="text-xs font-bold block text-zinc-900">Network IP (LAN)</span>
+                    <span className="text-[11px] text-zinc-500">Ethernet / Wi-Fi</span>
+                  </div>
+                  {modalForm.type === 'NETWORK' && (
+                    <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
+                      <Check size={10} className="text-white" strokeWidth={3} />
+                    </div>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* 3. Driver or IP & Port */}
+            {modalForm.type === 'NETWORK' ? (
+              <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-800">Network Address</span>
+                  <button
+                    type="button"
+                    onClick={handleModalPing}
+                    disabled={testingPing || !modalForm.ip}
+                    className="text-[11px] font-semibold text-[#E46254] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    {testingPing ? <Loader2 size={11} className="animate-spin" /> : <Radio size={11} />}
+                    <span>Test Ping</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      IP Address
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="192.168.1.201"
+                      value={modalForm.ip}
+                      onChange={(e) => setModalForm(prev => ({ ...prev, ip: e.target.value.trim() }))}
+                      className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:border-zinc-900 transition-all placeholder:text-zinc-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      Port
+                    </label>
+                    <input
+                      type="number"
+                      placeholder="9100"
+                      value={modalForm.port}
+                      onChange={(e) => setModalForm(prev => ({ ...prev, port: parseInt(e.target.value, 10) || 9100 }))}
+                      className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:border-zinc-900 transition-all"
+                    />
+                  </div>
+                </div>
+
+                {modalPingResult && (
+                  <p className={`text-[11px] font-medium flex items-center gap-1.5 pt-1 ${
+                    modalPingResult.type === 'success' ? 'text-emerald-700' : 'text-rose-600'
+                  }`}>
+                    {modalPingResult.type === 'success' ? <CheckCircle size={12} /> : <AlertCircle size={12} />}
+                    <span>{modalPingResult.message}</span>
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-zinc-800">
+                    Windows Printer
+                  </label>
+                  <button
+                    type="button"
+                    onClick={refreshPrinters}
+                    disabled={loadingPrinters}
+                    className="text-[11px] font-medium text-zinc-600 hover:text-zinc-900 flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw size={11} className={loadingPrinters ? 'animate-spin' : ''} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+                <select
+                  value={modalForm.windowsPrinterName}
+                  onChange={(e) => setModalForm(prev => ({ ...prev, windowsPrinterName: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 outline-none focus:border-zinc-900 transition-all cursor-pointer"
+                >
+                  <option value="">(Default Windows Printer)</option>
+                  {installedPrinters.map((p) => (
+                    <option key={p} value={p}>
+                      {p}{isVirtualWindowsPrinter(p) ? ' (Virtual / Non-Thermal)' : ''}
+                    </option>
+                  ))}
+                </select>
+                {isVirtualWindowsPrinter(modalForm.windowsPrinterName) && (
+                  <p className="text-[11px] text-amber-700 flex items-center gap-1.5 pt-0.5">
+                    <AlertCircle size={12} className="shrink-0" />
+                    <span>Virtual PDF/XPS printers cannot print thermal ESC/POS receipts. Pick your USB POS printer driver instead.</span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* 4. Assigned Job */}
+            <div>
+              <label className="block text-xs font-semibold text-zinc-800 mb-1.5">
+                What should this printer print?
+              </label>
+              <div className="grid grid-cols-3 gap-2.5">
+                {[
+                  { key: 'BILL' as const, label: 'Guest Bills' },
+                  { key: 'TOKEN' as const, label: 'Tokens' },
+                  { key: 'KOT' as const, label: 'Kitchen KOT' },
+                ].map((role) => {
+                  const isChecked = modalForm.roles.includes(role.key);
+                  return (
+                    <button
+                      key={role.key}
+                      type="button"
+                      onClick={() => {
+                        setModalForm(prev => {
+                          const exists = prev.roles.includes(role.key);
+                          const nextRoles = exists
+                            ? prev.roles.filter(r => r !== role.key)
+                            : [...prev.roles, role.key];
+                          return { ...prev, roles: nextRoles };
+                        });
+                      }}
+                      className={`px-3 py-2.5 rounded-xl border-2 text-xs font-semibold transition-all cursor-pointer flex items-center justify-between ${
+                        isChecked
+                          ? 'border-[#E46254] bg-[#E46254]/5 text-zinc-900'
+                          : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                      }`}
+                    >
+                      <span>{role.label}</span>
+                      {isChecked && <Check size={13} className="text-[#E46254]" strokeWidth={2.5} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 5. Categories (only for KOT) */}
+            {modalForm.roles.includes('KOT') && (
+              <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-800">Kitchen Categories</span>
+                  <div className="inline-flex bg-zinc-200/70 p-0.5 rounded-lg text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setModalForm(prev => ({ ...prev, routeAllCategories: true }))}
+                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                        modalForm.routeAllCategories ? 'bg-white text-zinc-900 shadow-2xs' : 'text-zinc-600'
+                      }`}
+                    >
+                      All Items
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setModalForm(prev => ({ ...prev, routeAllCategories: false }))}
+                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                        !modalForm.routeAllCategories ? 'bg-white text-zinc-900 shadow-2xs' : 'text-zinc-600'
+                      }`}
+                    >
+                      Specific
+                    </button>
+                  </div>
+                </div>
+
+                {!modalForm.routeAllCategories && (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap gap-1.5">
+                      {availableCategories.map((cat) => {
+                        const isCatSelected = modalForm.categories.some(c => c.toLowerCase() === cat.toLowerCase());
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => {
+                              setModalForm(prev => {
+                                const exists = prev.categories.some(c => c.toLowerCase() === cat.toLowerCase());
+                                const next = exists
+                                  ? prev.categories.filter(c => c.toLowerCase() !== cat.toLowerCase())
+                                  : [...prev.categories, cat];
+                                return { ...prev, categories: next };
+                              });
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer flex items-center gap-1 ${
+                              isCatSelected
+                                ? 'bg-[#E46254] text-white'
+                                : 'bg-white border border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                            }`}
+                          >
+                            {isCatSelected && <Check size={11} strokeWidth={2.5} />}
+                            <span>{cat}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Add custom category (e.g. Drinks, Bakery)"
+                        value={customCategoryInput}
+                        onChange={(e) => setCustomCategoryInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const val = customCategoryInput.trim();
+                            if (val && !modalForm.categories.some(c => c.toLowerCase() === val.toLowerCase())) {
+                              setModalForm(prev => ({ ...prev, categories: [...prev.categories, val] }));
+                              setAvailableCategories(prev => Array.from(new Set([...prev, val])));
+                              setCustomCategoryInput('');
+                            }
+                          }
+                        }}
+                        className="flex-1 px-3 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs text-zinc-900 outline-none focus:border-zinc-900 placeholder:text-zinc-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const val = customCategoryInput.trim();
+                          if (val && !modalForm.categories.some(c => c.toLowerCase() === val.toLowerCase())) {
+                            setModalForm(prev => ({ ...prev, categories: [...prev.categories, val] }));
+                            setAvailableCategories(prev => Array.from(new Set([...prev, val])));
+                            setCustomCategoryInput('');
+                          }
+                        }}
+                        className="px-3 py-1.5 bg-white border border-zinc-200 hover:bg-zinc-100 text-zinc-700 text-xs font-semibold rounded-lg cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 6. Paper Width */}
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-xs font-semibold text-zinc-800">Paper Roll Size</span>
+              <div className="inline-flex bg-zinc-100 p-1 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setModalForm(prev => ({ ...prev, paperWidth: '80MM' }))}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    modalForm.paperWidth === '80MM' ? 'bg-white text-[#E46254] shadow-xs' : 'text-zinc-600'
+                  }`}
+                >
+                  80mm (3-Inch)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModalForm(prev => ({ ...prev, paperWidth: '58MM' }))}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    modalForm.paperWidth === '58MM' ? 'bg-white text-[#E46254] shadow-xs' : 'text-zinc-600'
+                  }`}
+                >
+                  58mm (2-Inch)
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="pt-4 border-t border-zinc-100 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsPrinterModalOpen(false)}
+                className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveModalPrinter}
+                className="px-5 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-xs font-semibold rounded-xl transition-all shadow-xs cursor-pointer active:scale-95"
+              >
+                {editingDeviceId ? 'Save Changes' : 'Save Printer'}
+              </button>
+            </div>
+
+          </div>
+        </div>
+      )}
 
     </div>
   );

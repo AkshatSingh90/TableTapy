@@ -217,12 +217,13 @@ function KotModal({
           <button
             type="button"
             onClick={() => {
-              const kotItems: Array<{ name: string; quantity: number; notes?: string }> = [];
+              const kotItems: Array<{ name: string; quantity: number; notes?: string; category?: string }> = [];
               grouped.forEach(g => {
                 kotItems.push({
                   name: g.item?.name || 'Item',
                   quantity: g.count,
-                  notes: g.notes
+                  notes: g.notes,
+                  category: g.item?.category || 'General'
                 });
               });
               printThermalChit({
@@ -900,6 +901,7 @@ function BillModal({
                         discount: computedDiscount > 0 ? computedDiscount : undefined,
                         totalGst: gst,
                         grandTotal: finalGrandTotal,
+                        paymentMode: session.isPaid ? 'CASH' : 'PRE-BILL',
                         footerMessage: 'Thank you! Visit again.'
                       }, {
                         fallbackCallback: () => {
@@ -1703,6 +1705,19 @@ export default function LiveOrdersPage() {
     };
   }, [soundEnabled]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPrintFail = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const chitType = detail?.chit?.type || 'Print';
+      const errMsg = detail?.error || 'Printer offline or paper out';
+      setDashboardErrorToast(`${chitType} print warning: ${errMsg}`);
+      setTimeout(() => setDashboardErrorToast(null), 6000);
+    };
+    window.addEventListener('tabletapy_print_failed', onPrintFail);
+    return () => window.removeEventListener('tabletapy_print_failed', onPrintFail);
+  }, []);
+
   const handleRefresh = async () => {
     if (!restaurantId) return;
     setLoading(true);
@@ -1742,11 +1757,16 @@ export default function LiveOrdersPage() {
     // 2. Fire Kitchen KOT Thermal Chit if auto-print enabled
     const autoKot = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
     if (autoKot) {
-      const kotItems = (round.items_json || []).map(it => ({
-        name: it.item?.name || 'Item',
-        quantity: it.quantity || 1,
-        notes: it.notes || it.item?.notes
-      }));
+      const kotItems = (round.items_json || []).map(it => {
+        const itemName = it.item?.name || 'Item';
+        const fallbackCat = menuCatalog.find((m: any) => m.name === itemName)?.category;
+        return {
+          name: itemName,
+          quantity: it.quantity || 1,
+          notes: it.notes || it.item?.notes,
+          category: it.item?.category || fallbackCat || 'General'
+        };
+      });
       printThermalChit({
         restaurantName: (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_name') : null) || 'TableTapy',
         type: 'KOT',

@@ -2,33 +2,30 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Menu, MonitorDown, X } from "lucide-react";
+import { Menu, X } from "lucide-react";
+import { FounderDemoDialog } from "@/components/home/FounderDemoDialog";
 
 const links = [
-  ["Terminal", "#cockpit"], ["Floor Plan", "#cockpit"], ["Features", "#features"],
-  ["Hardware", "#hardware"], ["Pricing", "#pricing"], ["FAQ", "#faq"],
+  ["QR menu", "#qr-menu"], ["Rewards", "#loyalty"], ["Pricing", "#pricing"],
 ];
 
 export function HomeNavbar() {
   const [open, setOpen] = useState(false);
   return (
-    <header className="sticky top-4 z-50 mx-auto w-full max-w-6xl px-4 sm:px-6">
-      <nav className="relative flex min-h-14 items-center justify-between rounded-full border border-white/[0.08] bg-zinc-950/80 px-4 shadow-2xl shadow-black/30 backdrop-blur-2xl sm:px-5">
-        <Link href="/" className="flex min-h-11 items-center gap-2" aria-label="TableTapy home">
-          <img src="/logo-clean.png" alt="TableTapy" className="h-7 w-auto" />
-          <span className="hidden rounded-full border border-emerald-400/20 bg-emerald-400/10 px-2 py-1 font-mono text-[10px] text-emerald-300 sm:inline-flex"><span className="mr-1 text-emerald-400">●</span> POS v0.1</span>
+    <header className="sticky top-0 z-50 w-full px-3 pt-3 sm:px-6 sm:pt-4">
+      <nav className="relative mx-auto flex min-h-[58px] max-w-6xl items-center justify-between gap-3 rounded-[18px] border border-white/80 bg-white/[0.86] px-3 shadow-[0_10px_36px_-24px_rgba(40,30,27,0.4),inset_0_1px_0_rgba(255,255,255,0.95)] backdrop-blur-2xl before:pointer-events-none before:absolute before:inset-x-6 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white before:to-transparent sm:gap-4 sm:px-5">
+        <Link href="/" className="flex min-h-11 shrink-0 items-center" aria-label="TableTapy home">
+          <img src="/logo-header.png" alt="TableTapy" className="h-7 w-auto sm:h-8" />
         </Link>
-        <div className="hidden items-center gap-5 text-xs font-medium text-zinc-400 lg:flex">
-          {links.map(([label, href]) => <a key={label} href={href} className="hover:text-white">{label}</a>)}
+        <div className="hidden items-center gap-6 text-[13px] font-medium text-slate-600 lg:flex">
+          {links.map(([label, href]) => <a key={label} href={href} className="transition-colors hover:text-zinc-950">{label}</a>)}
         </div>
-        <div className="hidden items-center gap-3 sm:flex">
-          <Link href="/login" className="min-h-11 px-3 py-3 text-xs font-medium text-zinc-300 hover:text-white">Sign In</Link>
-          <Link href="/signup" className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#E46254] px-4 py-3 text-xs font-semibold text-white transition hover:bg-[#f27668]"><MonitorDown size={14} /> Download for Windows</Link>
-        </div>
-        <button onClick={() => setOpen(!open)} className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-full text-zinc-300 hover:bg-white/[0.06] sm:hidden" aria-label="Toggle menu">{open ? <X size={19} /> : <Menu size={19} />}</button>
-        {open && <div className="absolute top-[calc(100%+0.5rem)] right-0 left-0 rounded-3xl border border-white/[0.08] bg-zinc-950/95 p-3 shadow-2xl backdrop-blur-2xl sm:hidden">
-          {links.map(([label, href]) => <a key={label} href={href} onClick={() => setOpen(false)} className="flex min-h-11 items-center rounded-2xl px-3 text-sm text-zinc-300 hover:bg-white/[0.06] hover:text-white">{label}</a>)}
-          <div className="mt-2 grid grid-cols-2 gap-2 border-t border-white/[0.08] pt-3"><Link href="/login" className="flex min-h-11 items-center justify-center rounded-xl border border-white/[0.08] text-xs text-zinc-200">Sign In</Link><Link href="/signup" className="flex min-h-11 items-center justify-center rounded-xl bg-[#E46254] px-2 text-center text-xs font-semibold text-white">Download for Windows</Link></div>
+        <div className="ml-auto hidden lg:block"><FounderDemoDialog compact /></div>
+        <div className="ml-auto lg:hidden"><FounderDemoDialog compact /></div>
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} aria-label={open ? "Close navigation" : "Open navigation"} className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-zinc-700 transition hover:bg-zinc-100 lg:hidden">{open ? <X size={18} /> : <Menu size={18} />}</button>
+        {open && <div className="absolute top-[calc(100%+0.5rem)] right-0 left-0 rounded-[18px] border border-zinc-200/80 bg-white/95 p-2 shadow-[0_16px_40px_-24px_rgba(0,0,0,0.35)] backdrop-blur-2xl lg:hidden">
+          {links.map(([label, href]) => <a key={label} href={href} onClick={() => setOpen(false)} className="flex min-h-11 items-center rounded-xl px-3 text-sm font-medium text-zinc-700 hover:bg-zinc-50">{label}</a>)}
+          <Link href="/login" onClick={() => setOpen(false)} className="flex min-h-11 items-center rounded-xl px-3 text-sm font-medium text-zinc-700 hover:bg-zinc-50">Sign in</Link>
         </div>}
       </nav>
     </header>

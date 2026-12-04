@@ -51,6 +51,35 @@ import {
   calculateBillTaxes,
 
 } from "@/utils/tax";
+import { SyncBus } from "@/utils/syncBus";
+
+function readCookieValue(name: string): string | null {
+  if (typeof document === 'undefined') return null;
+  try {
+    const encodedName = encodeURIComponent(name) + '=';
+    const parts = document.cookie.split('; ');
+    for (const part of parts) {
+      if (part.startsWith(encodedName)) {
+        return decodeURIComponent(part.slice(encodedName.length));
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function writeSessionCookie(name: string, value: string, maxAgeSeconds = 12 * 60 * 60) {
+  if (typeof document === 'undefined') return;
+  try {
+    document.cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}; path=/; max-age=${maxAgeSeconds}; SameSite=Lax`;
+  } catch {}
+}
+
+function removeSessionCookie(name: string) {
+  if (typeof document === 'undefined') return;
+  try {
+    document.cookie = `${encodeURIComponent(name)}=; path=/; max-age=0; SameSite=Lax`;
+  } catch {}
+}
 
 
 
@@ -998,7 +1027,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   useEffect(() => {
 
-    // Generate or retrieve stable unique client session ID for this browser tab/device
+    // Generate or retrieve persistent unique client session ID for this device (survives refresh, tab close, and QR rescan)
 
     let clientSessionId = '';
 
@@ -1006,15 +1035,25 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       try {
 
-        clientSessionId = sessionStorage.getItem('tabletapy_client_session_id') || '';
+        clientSessionId =
+
+          localStorage.getItem('tabletapy_client_session_id') ||
+
+          sessionStorage.getItem('tabletapy_client_session_id') ||
+
+          readCookieValue('tabletapy_client_session_id') ||
+
+          '';
 
         if (!clientSessionId) {
 
           clientSessionId = 'cli_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now().toString(36);
 
-          sessionStorage.setItem('tabletapy_client_session_id', clientSessionId);
-
         }
+
+        localStorage.setItem('tabletapy_client_session_id', clientSessionId);
+
+        writeSessionCookie('tabletapy_client_session_id', clientSessionId, 30 * 24 * 60 * 60);
 
       } catch {
 
@@ -1215,7 +1254,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           .neq('status', 'CANCELLED')
 
-          .neq('payment_status', 'PAID')
+          .or('payment_status.is.null,payment_status.neq.PAID')
 
           .order('created_at', { ascending: true });
 
@@ -1245,7 +1284,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-        // 3b. Fetch latest settled order for seed & compute active Table PIN
+        // 3b. Fetch latest settled order specifically for this table & compute active Table PIN
 
         const { data: settledOrders } = await supabase
 
@@ -1257,9 +1296,11 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           .eq('payment_status', 'PAID')
 
+          .ilike('table_no', loc.name)
+
           .order('created_at', { ascending: false })
 
-          .limit(25);
+          .limit(5);
 
 
 
@@ -1277,6 +1318,84 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
 
+        const unlockStorageKey = `tabletapy_unlock_${rest.id}_${cleanTable}`;
+
+        const settlementStorageKey = `tabletapy_settlement_${rest.id}_${cleanTable}`;
+
+        const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+
+
+        const readPersistedUnlock = (): { name: string; phone: string; pin: string; unlockedAt?: number } | null => {
+
+          try {
+
+            const raw =
+
+              localStorage.getItem(unlockStorageKey) ||
+
+              sessionStorage.getItem(unlockStorageKey) ||
+
+              readCookieValue(unlockStorageKey);
+
+            if (!raw) return null;
+
+            const parsed = JSON.parse(raw);
+
+            if (!parsed || typeof parsed !== 'object') return null;
+
+            const ageOk = !parsed.unlockedAt || (Date.now() - Number(parsed.unlockedAt)) < SESSION_TTL_MS;
+
+            if (!ageOk || String(parsed.pin) !== String(expectedPin)) {
+
+              return null;
+
+            }
+
+            // Refresh localStorage + cookie copy cleanly across browser contexts
+
+            const refreshed = JSON.stringify({ ...parsed, unlockedAt: parsed.unlockedAt || Date.now() });
+
+            localStorage.setItem(unlockStorageKey, refreshed);
+
+            writeSessionCookie(unlockStorageKey, refreshed);
+
+            return parsed;
+
+          } catch {
+
+            return null;
+
+          }
+
+        };
+
+
+
+        const clearStaleTableSession = () => {
+
+          try {
+
+            localStorage.removeItem(unlockStorageKey);
+
+            sessionStorage.removeItem(unlockStorageKey);
+
+            removeSessionCookie(unlockStorageKey);
+
+            localStorage.removeItem(settlementStorageKey);
+
+            sessionStorage.removeItem(settlementStorageKey);
+
+            localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
+
+          } catch {}
+
+          setCart([]);
+
+          cartRef.current = [];
+
+        };
+
 
 
         if (validActive.length > 0) {
@@ -1289,47 +1408,29 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           try {
 
-            sessionStorage.removeItem(`tabletapy_settlement_${rest.id}_${cleanTable}`);
+            localStorage.removeItem(settlementStorageKey);
+
+            sessionStorage.removeItem(settlementStorageKey);
 
           } catch {}
 
 
 
-          // Check if customer on this device has already unlocked this running table
+          // Check if guest on this device already unlocked this active table session (survives refresh, tab close & QR rescan)
 
-          try {
+          const validUnlock = readPersistedUnlock();
 
-            const storedUnlock = sessionStorage.getItem(`tabletapy_unlock_${rest.id}_${cleanTable}`);
+          if (validUnlock) {
 
-            if (storedUnlock) {
+            if (validUnlock.name) setCustomerName(validUnlock.name);
 
-              const parsed = JSON.parse(storedUnlock);
+            if (validUnlock.phone) setCustomerPhone(validUnlock.phone);
 
-              // When table is actively running, keep customer unlocked with zero PIN prompts!
+            setIsTableUnlocked(true);
 
-              if (parsed.name && parsed.phone) {
+          } else {
 
-                setCustomerName(parsed.name);
-
-                setCustomerPhone(parsed.phone);
-
-                setIsTableUnlocked(true);
-
-              } else {
-
-                setIsTableUnlocked(true);
-
-              }
-
-            } else {
-
-              // Device never entered details on this table: ask for PIN
-
-              setIsTableUnlocked(false);
-
-            }
-
-          } catch {
+            clearStaleTableSession();
 
             setIsTableUnlocked(false);
 
@@ -1339,13 +1440,13 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           // ─── CASE B: TABLE IS SETTLED / VACANT ───
 
-          // Check if user was viewing the Thank You celebration page before refreshing
+          // Check if user was viewing the Thank You celebration page before refreshing / rescanning
 
           let wasViewingSettlement = false;
 
           try {
 
-            const savedSettlementRaw = sessionStorage.getItem(`tabletapy_settlement_${rest.id}_${cleanTable}`);
+            const savedSettlementRaw = localStorage.getItem(settlementStorageKey) || sessionStorage.getItem(settlementStorageKey);
 
             if (savedSettlementRaw) {
 
@@ -1357,11 +1458,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 // YES: The PIN changed! Session has reset for incoming guests.
 
-                // Ask them to enter the new PIN!
-
-                sessionStorage.removeItem(`tabletapy_settlement_${rest.id}_${cleanTable}`);
-
-                sessionStorage.removeItem(`tabletapy_unlock_${rest.id}_${cleanTable}`);
+                clearStaleTableSession();
 
                 setSettlementSnapshot(null);
 
@@ -1387,39 +1484,19 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           if (!wasViewingSettlement) {
 
-            // Check stored unlock against expectedPin
+            const validUnlock = readPersistedUnlock();
 
-            try {
+            if (validUnlock) {
 
-              const storedUnlock = sessionStorage.getItem(`tabletapy_unlock_${rest.id}_${cleanTable}`);
+              if (validUnlock.name) setCustomerName(validUnlock.name);
 
-              if (storedUnlock) {
+              if (validUnlock.phone) setCustomerPhone(validUnlock.phone);
 
-                const parsed = JSON.parse(storedUnlock);
+              setIsTableUnlocked(true);
 
-                if (parsed.pin === expectedPin && parsed.name && parsed.phone) {
+            } else {
 
-                  setCustomerName(parsed.name);
-
-                  setCustomerPhone(parsed.phone);
-
-                  setIsTableUnlocked(true);
-
-                } else {
-
-                  // PIN changed: ask to enter the PIN!
-
-                  setIsTableUnlocked(false);
-
-                }
-
-              } else {
-
-                setIsTableUnlocked(false);
-
-              }
-
-            } catch {
+              clearStaleTableSession();
 
               setIsTableUnlocked(false);
 
@@ -1471,11 +1548,21 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               bc.onmessage = (event) => {
 
-                if (event.data) {
+                if (!event.data) return;
 
-                  applyIncomingCart(event.data);
+                if (event.data.action === 'table_unlocked') {
+
+                  if (event.data.name) setCustomerName(event.data.name);
+
+                  if (event.data.phone) setCustomerPhone(event.data.phone);
+
+                  setIsTableUnlocked(true);
+
+                  return;
 
                 }
+
+                applyIncomingCart(event.data);
 
               };
 
@@ -1617,7 +1704,45 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                       setSettlementSnapshot(snapshot);
 
+                      try {
+
+                        const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+
+                        localStorage.setItem(
+
+                          `tabletapy_settlement_${rest.id}_${cleanTable}`,
+
+                          JSON.stringify({
+
+                            snapshot,
+
+                            sessionPin: tableSessionPin || expectedPin,
+
+                            settledAt: Date.now()
+
+                          })
+
+                        );
+
+                      } catch {}
+
                     }
+
+                    try {
+
+                      const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+
+                      const key = `tabletapy_unlock_${rest.id}_${cleanTable}`;
+
+                      localStorage.removeItem(key);
+
+                      sessionStorage.removeItem(key);
+
+                      removeSessionCookie(key);
+
+                      localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
+
+                    } catch {}
 
                     setActivePaymentLock(null);
 
@@ -1625,7 +1750,13 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                     setTableOrders([]);
 
+                    setCart([]);
+
+                    cartRef.current = [];
+
                     setIsBillModalOpen(false);
+
+                    setIsTableUnlocked(false);
 
                     return;
 
@@ -1849,7 +1980,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
 
-                  sessionStorage.setItem(
+                  localStorage.setItem(
 
                     `tabletapy_settlement_${rest.id}_${cleanTable}`,
 
@@ -1864,6 +1995,16 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                     })
 
                   );
+
+                  const key = `tabletapy_unlock_${rest.id}_${cleanTable}`;
+
+                  localStorage.removeItem(key);
+
+                  sessionStorage.removeItem(key);
+
+                  removeSessionCookie(key);
+
+                  localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
 
                 } catch {}
 
@@ -1995,7 +2136,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
 
-                  sessionStorage.setItem(
+                  localStorage.setItem(
 
                     `tabletapy_settlement_${rest.id}_${cleanTable}`,
 
@@ -2010,6 +2151,16 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                     })
 
                   );
+
+                  const key = `tabletapy_unlock_${rest.id}_${cleanTable}`;
+
+                  localStorage.removeItem(key);
+
+                  sessionStorage.removeItem(key);
+
+                  removeSessionCookie(key);
+
+                  localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
 
                 } catch {}
 
@@ -2031,18 +2182,15 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-              // Wipe table unlock from sessionStorage immediately so refreshing locks the table
-
+              // Wipe table unlock from storage immediately so next party must enter the new PIN
               const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-
               try {
-
-                sessionStorage.removeItem(`tabletapy_unlock_${rest.id}_${cleanTable}`);
-
+                const unlockKey = `tabletapy_unlock_${rest.id}_${cleanTable}`;
+                localStorage.removeItem(unlockKey);
+                sessionStorage.removeItem(unlockKey);
+                removeSessionCookie(unlockKey);
                 localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
-
               } catch {}
-
               setIsTableUnlocked(false);
 
 
@@ -2705,11 +2853,55 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   setSettlementSnapshot(snapshot);
 
+                  try {
+
+                    const cleanTable = (locationName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+
+                    localStorage.setItem(
+
+                      `tabletapy_settlement_${restData.id}_${cleanTable}`,
+
+                      JSON.stringify({
+
+                        snapshot,
+
+                        sessionPin: tableSessionPin,
+
+                        settledAt: Date.now(),
+
+                      })
+
+                    );
+
+                  } catch {}
+
                 }
+
+                try {
+
+                  const cleanTable = (locationName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+
+                  const unlockKey = `tabletapy_unlock_${restData.id}_${cleanTable}`;
+
+                  localStorage.removeItem(unlockKey);
+
+                  sessionStorage.removeItem(unlockKey);
+
+                  removeSessionCookie(unlockKey);
+
+                  localStorage.removeItem(`tabletapy_cart_${restData.id}_${locationName}`);
+
+                } catch {}
+
+                setCart([]);
+
+                cartRef.current = [];
 
                 setIsBillModalOpen(false);
 
                 setIsCartOpen(false);
+
+                setIsTableUnlocked(false);
 
                 setSyncToast('Payment verified & settled! Thank you for dining with us.');
 
@@ -3083,9 +3275,11 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
   const handlePlaceOrder = async (checkoutData: any) => {
 
-    if (!theme) {
+    const targetRestId = restData?.id || theme?.id;
 
-      setGuestAlertModal({ title: "Theme Error", message: "Restaurant configuration is missing or unavailable." });
+    if (!targetRestId) {
+
+      setGuestAlertModal({ title: "Configuration Error", message: "Restaurant configuration is missing or unavailable." });
 
       return false;
 
@@ -3173,7 +3367,7 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         .select('*')
 
-        .eq('restaurant_id', theme.id)
+        .eq('restaurant_id', targetRestId)
 
         .eq('table_no', locationName)
 
@@ -3309,7 +3503,7 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
       const payload = {
 
-        restaurant_id: theme.id,
+        restaurant_id: targetRestId,
 
         total: roundTotal,
 
@@ -3384,6 +3578,26 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
           cart: []
 
         }).catch(() => {});
+
+        // Notify live POS terminal immediately via broadcast + cross-tab SyncBus
+        try {
+          SyncBus.emit("ORDERS_UPDATED", targetRestId, { orderId: insertedOrder.id, tableNo: locationName });
+          const posNotifyCh = supabase.channel(`pos_live_orders_${targetRestId}`);
+          posNotifyCh.subscribe((status: string) => {
+            if (status === 'SUBSCRIBED') {
+              posNotifyCh
+                .send({
+                  type: 'broadcast',
+                  event: 'new_qr_order',
+                  payload: { orderId: insertedOrder.id, tableNo: locationName },
+                })
+                .catch(() => {})
+                .finally(() => {
+                  setTimeout(() => supabase.removeChannel(posNotifyCh).catch(() => {}), 800);
+                });
+            }
+          });
+        } catch {}
 
         
 
@@ -3640,6 +3854,10 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         primaryColor={templateProps.primaryColor}
 
+        initialName={customerName}
+
+        initialPhone={customerPhone}
+
         onUnlock={(details) => {
 
           setCustomerName(details.name);
@@ -3652,11 +3870,41 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
           try {
 
+            const targetRestId = restData?.id || theme.id;
+
             const cleanTable = (locationName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
 
-            sessionStorage.setItem(`tabletapy_unlock_${restData?.id || theme.id}_${cleanTable}`, JSON.stringify(details));
+            const unlockKey = `tabletapy_unlock_${targetRestId}_${cleanTable}`;
 
-            sessionStorage.removeItem(`tabletapy_settlement_${restData?.id || theme.id}_${cleanTable}`);
+            const unlockPayload = JSON.stringify({
+
+              ...details,
+
+              unlockedAt: Date.now(),
+
+            });
+
+            localStorage.setItem(unlockKey, unlockPayload);
+
+            writeSessionCookie(unlockKey, unlockPayload);
+
+            localStorage.removeItem(`tabletapy_settlement_${targetRestId}_${cleanTable}`);
+
+            sessionStorage.removeItem(`tabletapy_settlement_${targetRestId}_${cleanTable}`);
+
+            localStorage.setItem(
+
+              'tabletapy_guest_profile',
+
+              JSON.stringify({ name: details.name, phone: details.phone })
+
+            );
+
+            localBcRef.current?.postMessage({
+              action: 'table_unlocked',
+              name: details.name,
+              phone: details.phone,
+            });
 
           } catch {}
 
@@ -4176,11 +4424,57 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
           onPaymentSettled={(snapshot) => {
 
+            const targetRestId = restData?.id || theme?.id;
+
+            const cleanTable = (locationName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+
             if (snapshot) {
 
               setSettlementSnapshot(snapshot);
 
+              try {
+
+                if (targetRestId && cleanTable) {
+
+                  localStorage.setItem(
+
+                    `tabletapy_settlement_${targetRestId}_${cleanTable}`,
+
+                    JSON.stringify({
+
+                      snapshot,
+
+                      sessionPin: tableSessionPin,
+
+                      settledAt: Date.now(),
+
+                    })
+
+                  );
+
+                }
+
+              } catch {}
+
             }
+
+            try {
+
+              if (targetRestId && cleanTable) {
+
+                const unlockKey = `tabletapy_unlock_${targetRestId}_${cleanTable}`;
+
+                localStorage.removeItem(unlockKey);
+
+                sessionStorage.removeItem(unlockKey);
+
+                removeSessionCookie(unlockKey);
+
+                localStorage.removeItem(`tabletapy_cart_${targetRestId}_${locationName}`);
+
+              }
+
+            } catch {}
 
             setIsBillModalOpen(false);
 
@@ -4189,6 +4483,8 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
             setCart([]);
 
             cartRef.current = [];
+
+            setIsTableUnlocked(false);
 
           }} 
 

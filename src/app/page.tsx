@@ -1,8 +1,11 @@
 import Link from "next/link";
-import { Check, MonitorDown, Printer, Wifi, WifiOff } from "lucide-react";
+import { Space_Grotesk } from "next/font/google";
+import { Check, MonitorDown } from "lucide-react";
 import { FounderDemoDialog } from "@/components/home/FounderDemoDialog";
-import { RestaurantFlowIllustration } from "@/components/home/RestaurantFlowIllustration";
-import { RestaurantJourneyStage } from "@/components/home/RestaurantJourneyStage";
+import { HomeNavbar } from "@/components/home/HomeNavbar";
+import { ThermalTicketHero } from "@/components/home/ThermalTicketHero";
+
+const spaceGrotesk = Space_Grotesk({ subsets: ["latin"], display: "swap" });
 import { QrDiningFeature } from "@/components/home/QrDiningFeature";
 
 export const metadata = {
@@ -10,29 +13,6 @@ export const metadata = {
   description:
     "See how TableTapy connects guest QR ordering, the restaurant floor plan, counter billing, and kitchen printing.",
 };
-
-const hardware = [
-  {
-    title: "USB thermal printers",
-    detail: "For counter bills and kitchen tickets from a Windows POS.",
-    Icon: Printer,
-  },
-  {
-    title: "LAN printers",
-    detail: "Send print jobs over your restaurant’s local network.",
-    Icon: Wifi,
-  },
-  {
-    title: "Windows counter",
-    detail: "Run the POS on a Windows 10 or 11 desktop or laptop.",
-    Icon: MonitorDown,
-  },
-  {
-    title: "Internet interruptions",
-    detail: "Local POS data remains available while cloud sync is offline.",
-    Icon: WifiOff,
-  },
-];
 
 const plans = [
   {
@@ -83,77 +63,64 @@ const faqs = [
 export default function MarketingHomepage() {
   return (
     <main className="min-h-screen overflow-x-clip bg-white text-zinc-900">
-      <header className="sticky top-0 z-50 border-b border-zinc-200/80 bg-white/95 backdrop-blur-xl">
-        <div className="mx-auto flex min-h-[68px] max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-          <Link href="/" className="flex shrink-0 items-center" aria-label="TableTapy home">
-            <img src="/logo-header.png" alt="TableTapy" className="h-7 w-auto sm:h-8" />
-          </Link>
-          <nav aria-label="Main navigation" className="hidden items-center gap-6 text-[13px] font-medium text-slate-600 lg:flex">
-            <a href="#journey" className="transition hover:text-zinc-950">Product journey</a>
-            <a href="#qr-menu" className="transition hover:text-zinc-950">QR menu</a>
-            <a href="#hardware" className="transition hover:text-zinc-950">Hardware</a>
-            <a href="#pricing" className="transition hover:text-zinc-950">Pricing</a>
-            <Link href="/login" className="transition hover:text-zinc-950">Sign in</Link>
-          </nav>
-          <FounderDemoDialog compact />
-        </div>
-      </header>
+      <HomeNavbar />
 
-      <section className="relative overflow-hidden border-b border-zinc-200/70 bg-[#FCFBFA] px-4 py-10 sm:px-6 sm:py-14 lg:py-[76px]">
-        <div className="mx-auto grid max-w-6xl items-center gap-8 lg:grid-cols-[0.9fr_1.1fr] lg:gap-10">
-          <div className="relative z-10 text-center lg:text-left">
-            <p className="text-[10px] font-semibold tracking-[0.19em] text-[#C86256] sm:text-[11px]">TABLETAPY FOR RESTAURANTS</p>
-            <h1 className="mx-auto mt-4 max-w-[660px] text-[38px] font-semibold leading-[1.04] tracking-[-0.055em] text-zinc-950 sm:text-5xl lg:mx-0 lg:mt-5 lg:text-[58px]">
-              From the first scan to the <span className="text-[#C86256]">kitchen ticket.</span>
-            </h1>
-            <p className="mx-auto mt-4 max-w-[510px] text-[15px] leading-6 text-slate-600 sm:mt-5 sm:text-base sm:leading-7 lg:mx-0">
-              Guests order from their phone. Your team sees it on the floor plan, and the POS sends the ticket to your kitchen.
+      <section aria-labelledby="hero-title" className={`${spaceGrotesk.className} border-b border-zinc-200/70 bg-[#FCFBFA] px-4 py-10 sm:px-6 sm:py-14 lg:py-[68px]`}>
+        <div className="mx-auto grid max-w-6xl items-center gap-3 lg:grid-cols-[minmax(0,1.05fr)_minmax(360px,0.95fr)] lg:gap-8">
+          <div className="mx-0 max-w-[620px] text-left">
+            <p className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.18em] text-[#A95147] sm:text-[11px]">
+              <span aria-hidden="true" className="h-px w-7 bg-[#C86256]" />
+              TABLETAPY FOR RESTAURANTS
             </p>
-            <div className="mt-6 flex flex-col justify-center gap-3 sm:flex-row lg:justify-start">
-              <FounderDemoDialog />
-              <Link
-                href="/signup"
-                className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-zinc-300 bg-white px-5 text-sm font-semibold text-zinc-800 transition hover:border-zinc-400 hover:bg-zinc-50"
-              >
-                <MonitorDown size={16} strokeWidth={1.8} />
-                Download for Windows
-              </Link>
+            <h1 id="hero-title" className="mt-5 max-w-[560px] text-[42px] font-medium leading-[0.98] tracking-[-0.055em] text-zinc-950 sm:mt-6 sm:text-[54px] lg:text-[64px]">
+              Keep the rush<br /><span className="text-[#C86256]">in rhythm.</span>
+            </h1>
+            <p className="mt-5 max-w-[500px] text-[15px] leading-[1.75] text-slate-600 sm:text-base">
+              Branded QR ordering, dine-in, takeaway and billing—together in one Windows POS.
+            </p>
+            <div className="mt-7 space-y-3">
+              <div className="flex w-full flex-col items-start gap-3 sm:flex-row">
+                <FounderDemoDialog />
+                <Link href="/signup" className="group inline-flex min-h-[56px] w-full items-center justify-center gap-3 rounded-xl border border-[#E6D1CD] bg-white px-5 text-left text-zinc-900 shadow-[0_8px_22px_-16px_rgba(24,24,27,0.28)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#D9A59E] hover:shadow-[0_16px_28px_-18px_rgba(24,24,27,0.3)] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#E46254]/15 sm:w-auto">
+                  <MonitorDown size={19} strokeWidth={1.8} className="shrink-0 text-[#C86256] transition-transform duration-200 group-hover:-translate-y-0.5" aria-hidden="true" />
+                  <span className="flex flex-col leading-tight">
+                    <span className="text-sm font-semibold">Download for Windows</span>
+                    <span className="mt-1 text-[10px] font-medium tracking-[0.02em] text-slate-500">64-bit · Windows 10/11</span>
+                  </span>
+                </Link>
+              </div>
+              <span className="text-[11px] leading-5 text-slate-500">Windows POS for your team · QR menu in any phone browser</span>
             </div>
-            <p className="mt-3 text-[11px] leading-5 text-slate-500">The POS runs on Windows. Guests open the menu in their phone browser.</p>
           </div>
-          <div className="mx-auto w-full max-w-[670px] lg:max-w-none">
-            <RestaurantFlowIllustration />
-          </div>
-        </div>
-      </section>
-
-      <section id="journey" className="scroll-mt-20 bg-white px-4 py-10 sm:px-6 sm:py-16 lg:py-20">
-        <div className="mx-auto max-w-6xl">
-          <RestaurantJourneyStage />
+          <ThermalTicketHero />
         </div>
       </section>
 
       <QrDiningFeature />
 
-      <section id="hardware" className="scroll-mt-20 border-y border-zinc-200/80 bg-[#F8FAFC] px-4 py-14 sm:px-6 sm:py-20">
+      <section id="loyalty" className="scroll-mt-20 border-y border-zinc-200/80 bg-white px-4 py-10 sm:px-6 sm:py-12">
         <div className="mx-auto max-w-6xl">
-          <div className="grid gap-4 md:grid-cols-[0.8fr_1.2fr] md:items-end">
-            <div>
-              <p className="text-[10px] font-semibold tracking-[0.18em] text-[#C86256]">BUILT FOR THE COUNTER</p>
-              <h2 className="mt-3 max-w-lg text-3xl font-semibold leading-tight tracking-[-0.045em] text-zinc-950 sm:text-4xl">Fits the setup your team already uses.</h2>
+          <header className="mx-auto max-w-3xl text-center">
+            <p className="text-[10px] font-semibold tracking-[0.2em] text-[#A95147]">TABLETAPY <span className="text-[#D69A24]">STARS</span></p>
+            <h2 className={`${spaceGrotesk.className} mt-2 text-[32px] font-semibold leading-[1.04] tracking-[-0.055em] text-zinc-950 sm:text-[42px]`}>Give good visits a reason to repeat.</h2>
+            <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-600">You set the spend milestones; guests earn Stars and redeem them on a future visit.</p>
+          </header>
+
+          <div className="mx-auto mt-7 grid max-w-4xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-2 sm:mt-9 sm:gap-x-5">
+            <div className="min-w-0 text-center">
+              <p className="whitespace-nowrap text-[9px] font-semibold tracking-[0.08em] text-[#A95147] sm:text-[10px] sm:tracking-[0.16em]">YOU SET</p>
+              <p className={`${spaceGrotesk.className} mt-1 whitespace-nowrap text-[16px] font-semibold leading-none tracking-[-0.05em] text-zinc-950 sm:text-[25px]`}>SPEND</p>
             </div>
-            <p className="max-w-xl text-sm leading-6 text-slate-600 md:justify-self-end">A Windows POS with local operation and support for common thermal printer connections. Confirm your exact model before you buy.</p>
-          </div>
-          <div className="mt-8 grid border-y border-zinc-200/90 sm:grid-cols-2 lg:grid-cols-4">
-            {hardware.map(({ title, detail, Icon }, index) => (
-              <article key={title} className={`flex gap-3 py-5 sm:px-5 ${index % 2 === 1 ? "sm:border-l" : ""} ${index > 1 ? "sm:border-t lg:border-t-0" : ""} ${index > 0 ? "lg:border-l" : ""} border-zinc-200/90 first:sm:pl-0 last:sm:pr-0`}>
-                <Icon size={17} strokeWidth={1.7} className="mt-0.5 shrink-0 text-[#C86256]" aria-hidden="true" />
-                <div>
-                  <h3 className="text-[13px] font-semibold text-zinc-900">{title}</h3>
-                  <p className="mt-1.5 text-xs leading-5 text-slate-500">{detail}</p>
-                </div>
-              </article>
-            ))}
+            <span aria-hidden="true" className="pb-0.5 text-lg font-light text-[#D69A24] sm:text-2xl">→</span>
+            <div className="min-w-0 text-center">
+              <p className="whitespace-nowrap text-[9px] font-semibold tracking-[0.08em] text-[#A95147] sm:text-[10px] sm:tracking-[0.16em]">GUESTS EARN</p>
+              <p className={`${spaceGrotesk.className} mt-1 whitespace-nowrap text-[18px] font-semibold leading-none tracking-[-0.055em] text-[#C86256] sm:text-[30px]`}>STARS</p>
+            </div>
+            <span aria-hidden="true" className="pb-0.5 text-lg font-light text-[#D69A24] sm:text-2xl">→</span>
+            <div className="min-w-0 text-center">
+              <p className="whitespace-nowrap text-[9px] font-semibold tracking-[0.08em] text-[#A95147] sm:text-[10px] sm:tracking-[0.16em]">NEXT VISIT</p>
+              <p className={`${spaceGrotesk.className} mt-1 whitespace-nowrap text-[16px] font-semibold leading-none tracking-[-0.05em] text-zinc-950 sm:text-[25px]`}>REDEEM</p>
+            </div>
           </div>
         </div>
       </section>

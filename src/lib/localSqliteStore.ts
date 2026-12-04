@@ -166,16 +166,22 @@ const STORES = {
   MUTATIONS: "local_mutations_queue",
 } as const;
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 /**
  * Initialize / open the local persistent database.
- * Handles schema creation and seamless migrations.
+ * Reuses a singleton pooled IDBDatabase handle to prevent connection churn and UI freezes.
  */
 function openLocalDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof window === "undefined" || !window.indexedDB) {
-      return reject(new Error("IndexedDB not available in current environment"));
-    }
+  if (typeof window === "undefined" || !window.indexedDB) {
+    return Promise.reject(new Error("IndexedDB not available in current environment"));
+  }
 
+  if (cachedDbPromise) {
+    return cachedDbPromise;
+  }
+
+  cachedDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = (event: any) => {
@@ -240,9 +246,24 @@ function openLocalDb(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+        cachedDbPromise = null;
+      };
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      cachedDbPromise = null;
+      reject(request.error);
+    };
   });
+
+  return cachedDbPromise;
 }
 
 /* ─── Universal Canonical Restaurant ID Resolver ─────────────────────────────── */

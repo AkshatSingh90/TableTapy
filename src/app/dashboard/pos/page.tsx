@@ -24,7 +24,7 @@ import {
   BillTaxCalculation,
 } from "@/utils/tax";
 import { playNewOrderChime, playBillRequestChime } from "@/utils/audioAlerts";
-import { printThermalChit } from "@/lib/thermalPrinterBridge";
+import { printThermalChit, hasConfiguredKotPrinter } from "@/lib/thermalPrinterBridge";
 import { LocalSqliteStore, getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { LocalCache } from "@/utils/localCache";
@@ -191,12 +191,20 @@ export default function PosPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Live Clock Tick (30s interval for accurate table duration badges)
-  const [currentTimeTick, setCurrentTimeTick] = useState(Date.now());
+  // Live Clock Tick (60s interval for accurate table duration badges without hydration mismatch)
+  const [currentTimeTick, setCurrentTimeTick] = useState(0);
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTimeTick(Date.now()), 30000);
+    setCurrentTimeTick(Date.now());
+    const timer = setInterval(() => setCurrentTimeTick(Date.now()), 60000);
     return () => clearInterval(timer);
   }, []);
+
+  // Debounce & Concurrency guards to eliminate cascading sync storms
+  const isCloudSyncingRef = useRef(false);
+  const fetchOrdersDebounceRef = useRef<any>(null);
+  const lastPastFetchAtRef = useRef<number>(0);
+  const isFetchingActiveOrdersRef = useRef(false);
+  const knownActiveOrderIdsRef = useRef<Set<string> | null>(null);
 
   // Full-Screen Dine-In Modal: Active Table
   const [activeTableModal, setActiveTableModal] = useState<string | null>(null);
@@ -206,16 +214,16 @@ export default function PosPage() {
   const [tableZones, setTableZones] = useState<Record<string, string>>({});
   const [selectedZone, setSelectedZone] = useState<string>("ALL");
 
-  // Set of dismissed/acknowledged order IDs for floor card alert
-  const [acknowledgedOrderIds, setAcknowledgedOrderIds] = useState<Set<string>>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const saved = localStorage.getItem("tabletapy_pos_ack_orders");
-        return saved ? new Set(JSON.parse(saved)) : new Set();
-      } catch {}
-    }
-    return new Set();
-  });
+  // Set of dismissed/acknowledged order IDs for floor card alert (hydrated post-mount to avoid SSR mismatch)
+  const [acknowledgedOrderIds, setAcknowledgedOrderIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("tabletapy_pos_ack_orders");
+      if (saved) {
+        setAcknowledgedOrderIds(new Set(JSON.parse(saved)));
+      }
+    } catch {}
+  }, []);
 
   // Command Station Menu Catalog State
   const [dishSearchQuery, setDishSearchQuery] = useState("");
@@ -311,7 +319,10 @@ export default function PosPage() {
   const [showTakeawayBreakdown, setShowTakeawayBreakdown] = useState(false);
   // Function to generate unique 4-digit token (1000 - 9999)
   const generate4DigitToken = () => Math.floor(1000 + Math.random() * 9000);
-  const [randomToken, setRandomToken] = useState<number>(() => Math.floor(1000 + Math.random() * 9000));
+  const [randomToken, setRandomToken] = useState<number>(1000);
+  useEffect(() => {
+    setRandomToken(generate4DigitToken());
+  }, []);
   const [tokenOverride, setTokenOverride] = useState<number | null>(null);
   const [takeawayShowDiscount, setTakeawayShowDiscount] = useState(false);
   const [takeawayDiscountPercent, setTakeawayDiscountPercent] = useState<number>(0);
@@ -426,6 +437,8 @@ export default function PosPage() {
   };
 
   const syncFromCloudInBackground = async (restId: string, currentZones: Record<string, string>) => {
+    if (isCloudSyncingRef.current) return;
+    isCloudSyncingRef.current = true;
     try {
       // 1. Revalidate restaurant profile & settings
       const { data: restRec } = await supabase
@@ -571,27 +584,46 @@ export default function PosPage() {
       }
     } catch (syncErr) {
       console.warn("[POS] Background sync deferred:", syncErr);
+    } finally {
+      isCloudSyncingRef.current = false;
     }
   };
 
-  const fetchActiveOrders = async (restId: string) => {
+  const scheduleFetchOrders = (restId: string, includePast = false) => {
     if (!restId) return;
+    if (fetchOrdersDebounceRef.current) {
+      clearTimeout(fetchOrdersDebounceRef.current);
+    }
+    fetchOrdersDebounceRef.current = setTimeout(() => {
+      fetchOrdersDebounceRef.current = null;
+      fetchActiveOrders(restId);
+      const now = Date.now();
+      if (includePast || now - lastPastFetchAtRef.current > 45000) {
+        lastPastFetchAtRef.current = now;
+        fetchPastOrders(restId);
+      }
+    }, 300);
+  };
+
+  const fetchActiveOrders = async (restId: string) => {
+    if (!restId || isFetchingActiveOrdersRef.current) return;
+    isFetchingActiveOrdersRef.current = true;
     const isOnline = typeof navigator !== "undefined" && navigator.onLine;
 
-    // 1. If offline, load active orders directly from local SQLite
-    if (!isOnline) {
-      const localOrders = await LocalSqliteStore.getLocalOrders(restId);
-      if (localOrders && localOrders.length > 0) {
-        const active = localOrders.filter((o) => {
-          return ["NEW", "PREPARING", "SERVED"].includes(o.status) || o.payment_status === "UNPAID" || o.payment_status === "PENDING";
-        });
-        setActiveOrders(active as any);
-      }
-      return;
-    }
-
-    // 2. If online, fetch from Supabase and merge any unsynced offline mutations
     try {
+      // 1. If offline, load active orders directly from local SQLite
+      if (!isOnline) {
+        const localOrders = await LocalSqliteStore.getLocalOrders(restId);
+        if (localOrders && localOrders.length > 0) {
+          const active = localOrders.filter((o) => {
+            return ["NEW", "PREPARING", "SERVED"].includes(o.status) || o.payment_status === "UNPAID" || o.payment_status === "PENDING";
+          });
+          setActiveOrders(active as any);
+        }
+        return;
+      }
+
+      // 2. If online, fetch from Supabase and merge any unsynced offline mutations
       const { data: orderData, error } = await supabase
         .from("orders")
         .select("*")
@@ -614,10 +646,24 @@ export default function PosPage() {
           (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
         );
 
+        // Chime if a genuine new QR/incoming order just arrived via sync/poll
+        if (knownActiveOrderIdsRef.current !== null) {
+          const hasBrandNewExternalOrder = merged.some((o: any) => {
+            if (knownActiveOrderIdsRef.current!.has(o.id)) return false;
+            const noteLower = (o.note || "").toLowerCase();
+            const isSelfPos = noteLower.includes("pos fired round") || noteLower.includes("counter");
+            return o.status === "NEW" || !isSelfPos;
+          });
+          if (hasBrandNewExternalOrder) {
+            playNewOrderChime(true);
+          }
+        }
+        knownActiveOrderIdsRef.current = new Set(merged.map((o: any) => o.id));
+
         setActiveOrders(merged as OrderRecord[]);
 
         // Sync into SQLite in background (preserving unsynced offline records)
-        await LocalSqliteStore.syncActiveOrders(
+        LocalSqliteStore.syncActiveOrders(
           restId,
           orderData.map((ord: any) => ({
             id: ord.id,
@@ -635,10 +681,12 @@ export default function PosPage() {
             synced: 1,
           })),
           true // replaceAll = true to flush out old completed/ghost orders from SQLite!
-        );
+        ).catch(() => {});
       }
     } catch (err) {
       console.warn("[POS] fetchActiveOrders offline fallback:", err);
+    } finally {
+      isFetchingActiveOrdersRef.current = false;
     }
   };
 
@@ -699,9 +747,21 @@ export default function PosPage() {
     }
   }, [activeOrders]);
 
+  // Load floor, catalog, and settings ONCE on initial mount
   useEffect(() => {
     loadInitialData();
 
+    // Listen for hardware print failure and alert cashier immediately
+    const handlePrintFailed = (e: any) => {
+      const chitType = e.detail?.chit?.type === "KOT" ? "Kitchen KOT" : "Customer Bill";
+      showToast(`⚠️ ${chitType} print failed: ${e.detail?.error || "Check printer connection/paper"}`);
+    };
+    window.addEventListener("tabletapy_print_failed", handlePrintFailed);
+    return () => window.removeEventListener("tabletapy_print_failed", handlePrintFailed);
+  }, []);
+
+  // Global keyboard shortcuts (cleanly isolated so typing or toggling modals NEVER reloads the DB)
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (
         e.key === "/" &&
@@ -823,8 +883,7 @@ export default function PosPage() {
     };
     const handleSyncComplete = () => {
       if (restaurantId) {
-        fetchActiveOrders(restaurantId);
-        fetchPastOrders(restaurantId);
+        scheduleFetchOrders(restaurantId, false);
       }
     };
     // Cross-tab instant synchronization without Supabase egress
@@ -857,28 +916,40 @@ export default function PosPage() {
             setLocations(sorted);
           }
         });
+      } else if (msg.type === "ORDERS_UPDATED") {
+        scheduleFetchOrders(restaurantId, false);
       }
     });
 
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible" && restaurantId) {
+        scheduleFetchOrders(restaurantId, false);
+      }
+    };
+
     window.addEventListener("storage", handleStorage);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
     window.addEventListener("tabletapy_config_updated", handleConfigUpdated);
     window.addEventListener("tabletapy_locations_updated", handleLocationsUpdated);
     window.addEventListener("tabletapy_sync_completed", handleSyncComplete);
     return () => {
       unsubscribeSyncBus();
       window.removeEventListener("storage", handleStorage);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("tabletapy_config_updated", handleConfigUpdated);
       window.removeEventListener("tabletapy_locations_updated", handleLocationsUpdated);
       window.removeEventListener("tabletapy_sync_completed", handleSyncComplete);
     };
   }, [restaurantId]);
 
-  // Supabase Realtime Subscription (Orders + Config Broadcast + Restaurant Cloud Updates)
+  // Supabase Realtime Subscription (Orders + Broadcast + Polling Fallback + Config)
   useEffect(() => {
     if (!restaurantId) return;
 
     const channel = supabase
-      .channel(`pos_floor_sync_${restaurantId}`)
+      .channel(`pos_floor_sync_${restaurantId}_${Date.now()}`)
       .on(
         "postgres_changes",
         {
@@ -894,8 +965,8 @@ export default function PosPage() {
           if (payload.new && (payload.new.payment_status === "BILL_REQUESTED" || payload.new.payment_status === "CASH_REQUESTED")) {
             playBillRequestChime(true);
           }
-          fetchActiveOrders(restaurantId);
-          fetchPastOrders(restaurantId);
+          const isCompleted = payload.new && (payload.new.status === "COMPLETED" || payload.new.payment_status === "PAID");
+          scheduleFetchOrders(restaurantId, Boolean(isCompleted));
         }
       )
       .on(
@@ -931,6 +1002,31 @@ export default function PosPage() {
       })
       .subscribe();
 
+    // Direct restaurant-wide QR order broadcast channel (guarantees sub-second pickup even if postgres_changes lags)
+    const liveOrdersChannel = supabase
+      .channel(`pos_live_orders_${restaurantId}`)
+      .on("broadcast", { event: "new_qr_order" }, () => {
+        playNewOrderChime(true);
+        fetchActiveOrders(restaurantId);
+      })
+      .on("broadcast", { event: "bill_requested" }, () => {
+        playBillRequestChime(true);
+        fetchActiveOrders(restaurantId);
+      })
+      .subscribe();
+
+    // Lightweight polling safety net (4s when visible & online) in case WebSocket drops
+    const pollInterval = setInterval(() => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        typeof navigator !== "undefined" &&
+        navigator.onLine
+      ) {
+        fetchActiveOrders(restaurantId);
+      }
+    }, 4000);
+
     const configGlobalChannel = supabase
       .channel("restaurant_config_global")
       .on("broadcast", { event: "config_updated" }, (payload: any) => {
@@ -962,7 +1058,9 @@ export default function PosPage() {
       .subscribe();
 
     return () => {
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
+      supabase.removeChannel(liveOrdersChannel);
       supabase.removeChannel(configGlobalChannel);
       supabase.removeChannel(configScopedChannel);
     };
@@ -1846,19 +1944,13 @@ export default function PosPage() {
         created_at: new Date().toISOString(),
       };
 
-      // 1. Instant Local SQLite persistence (Guaranteed offline safety)
-      await LocalSqliteStore.saveOrderLocally({
-        ...newOrderRecord,
-        synced: 0,
-      }).catch(e => console.warn('Local SQLite write error:', e));
-
-      // 1b. OPTIMISTIC UPDATE: Add round immediately to activeOrders state so UI NEVER flashes or vanishes
+      // 1. OPTIMISTIC UPDATE (0ms instant UI response — never wait on disk or network)
       setActiveOrders((prev) => {
         if (prev.some((o) => o.id === localOrderId)) return prev;
         return [...prev, newOrderRecord];
       });
 
-      // 2. Print Thermal KOT Chit
+      // 2. Dispatch Print Thermal KOT Chit (Non-blocking)
       const kotData = {
         type: "KOT" as const,
         mode: "DINE_IN" as const,
@@ -1870,12 +1962,13 @@ export default function PosPage() {
           name: c.name,
           quantity: c.quantity,
           notes: c.notes,
+          category: c.category || 'General',
         })),
         time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       };
       setPrintChit(kotData);
 
-      printThermalChit({
+      void printThermalChit({
         restaurantName,
         restaurantAddress,
         type: 'KOT',
@@ -1883,7 +1976,12 @@ export default function PosPage() {
         orderType: 'DINE_IN',
         orderNumber: roundNum,
         timestamp: kotData.time,
-        items: kotData.items.map(it => ({ name: it.name, quantity: it.quantity, notes: it.notes })),
+        items: kotData.items.map(it => ({ 
+          name: it.name, 
+          quantity: it.quantity, 
+          notes: it.notes,
+          category: (it as any).category || 'General',
+        })),
       }, {
         fallbackCallback: () => {
           setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
@@ -1893,39 +1991,47 @@ export default function PosPage() {
       showToast(`${activeTableModal}: Round #${roundNum} fired to kitchen`);
       setManualCart([]);
       setBatchNote("");
+      setIsSubmitting(false);
 
-      // 3. Silent cloud push if online
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
-          const { error } = await supabase.from("orders").insert({
-            id: localOrderId,
-            restaurant_id: restaurantId,
-            table_no: activeTableModal,
-            total: newOrderRecord.total,
-            status: "PREPARING",
-            payment_status: "PENDING",
-            payment_method: "COUNTER",
-            customer_name: newOrderRecord.customer_name,
-            customer_phone: newOrderRecord.customer_phone || null,
-            items_json: itemsPayload,
-            note: fullNote,
-          });
-          if (!error) {
-            await LocalSqliteStore.markOrderSynced(localOrderId);
-            setActiveOrders((prev) =>
-              prev.map((o) => (o.id === localOrderId ? { ...o, synced: 1 } : o))
-            );
-          } else {
-            console.error("[POS] Supabase order insert error:", error);
+      // 3. Persist locally & sync to cloud silently in background
+      const currentTableSnapshot = activeTableModal;
+      void (async () => {
+        await LocalSqliteStore.saveOrderLocally({
+          ...newOrderRecord,
+          synced: 0,
+        }).catch(e => console.warn('Local SQLite write error:', e));
+
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          try {
+            const { error } = await supabase.from("orders").insert({
+              id: localOrderId,
+              restaurant_id: restaurantId,
+              table_no: currentTableSnapshot,
+              total: newOrderRecord.total,
+              status: "PREPARING",
+              payment_status: "PENDING",
+              payment_method: "COUNTER",
+              customer_name: newOrderRecord.customer_name,
+              customer_phone: newOrderRecord.customer_phone || null,
+              items_json: itemsPayload,
+              note: fullNote,
+            });
+            if (!error) {
+              await LocalSqliteStore.markOrderSynced(localOrderId);
+              setActiveOrders((prev) =>
+                prev.map((o) => (o.id === localOrderId ? { ...o, synced: 1 } : o))
+              );
+            } else {
+              console.error("[POS] Supabase order insert error:", error);
+            }
+          } catch (netErr) {
+            console.warn("[POS] Fired KOT offline, queued in SQLite:", netErr);
           }
-        } catch (netErr) {
-          console.warn("[POS] Fired KOT offline, queued in SQLite:", netErr);
         }
-      }
-      OfflineSyncEngine.triggerSync();
+        OfflineSyncEngine.triggerSync();
+      })();
     } catch (err: any) {
       showToast("Failed to fire KOT: " + (err.message || "Network Error"));
-    } finally {
       setIsSubmitting(false);
     }
   };
@@ -1938,184 +2044,233 @@ export default function PosPage() {
       return;
     }
 
-    setIsSubmitting(true);
-    try {
-      const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
-      const orderIds = nonCancelledOrders.map((o) => o.id);
+    const tableSnapshot = activeTableModal;
+    const tableIdSnapshot = activeTableId;
+    const pinSnapshot = currentTablePin;
+    const restIdSnapshot = restaurantId;
+    const custNameSnapshot = manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest";
+    const custPhoneSnapshot = manualCustomerPhone.trim() || activeSession?.customerPhone || "";
+    const stagedCartSnapshot = [...manualCart];
+    const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
+    const orderIds = nonCancelledOrders.map((o) => o.id);
+    const idSet = new Set(orderIds);
+    const allItemsForArchive = (activeSession?.orders || []).flatMap((o: any) => o.items_json || []);
 
-      // 1. Commit any currently staged manual cart items as PAID
-      if (manualCart.length > 0) {
-        const unsavedPayload = manualCart.map((c) => ({
-          item: { id: c.id, name: c.name, basePrice: c.price, category: c.category, isVeg: c.isVeg },
-          price: c.price,
-          quantity: c.quantity,
-          notes: c.notes || "",
-          isReady: true,
-        }));
-        const manualTotal = manualCart.reduce((s, it) => s + it.price * it.quantity, 0);
-        const localOrderId = generateUUID();
+    let localManualOrder: OrderRecord | null = null;
+    if (stagedCartSnapshot.length > 0) {
+      const unsavedPayload = stagedCartSnapshot.map((c) => ({
+        item: { id: c.id, name: c.name, basePrice: c.price, category: c.category, isVeg: c.isVeg },
+        price: c.price,
+        quantity: c.quantity,
+        notes: c.notes || "",
+        isReady: true,
+      }));
+      const manualTotal = stagedCartSnapshot.reduce((s, it) => s + it.price * it.quantity, 0);
+      localManualOrder = {
+        id: generateUUID(),
+        restaurant_id: restIdSnapshot || "",
+        table_no: tableSnapshot,
+        customer_name: custNameSnapshot,
+        customer_phone: custPhoneSnapshot || undefined,
+        total: manualTotal,
+        items_json: unsavedPayload,
+        status: "COMPLETED",
+        payment_status: "PAID",
+        payment_method: "COUNTER",
+        created_at: new Date().toISOString(),
+        note: `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]`,
+      };
+      allItemsForArchive.push(...unsavedPayload);
+    }
 
-        // 1a. Instant 0ms Local SQLite persistence
-        await LocalSqliteStore.saveOrderLocally({
-          id: localOrderId,
-          restaurant_id: restaurantId || '',
-          table_no: activeTableModal,
-          customer_name: manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest",
-          customer_phone: manualCustomerPhone.trim() || activeSession?.customerPhone || '',
-          total: manualTotal,
-          items_json: unsavedPayload,
-          status: "COMPLETED",
-          payment_status: "PAID",
-          payment_method: "COUNTER",
-          created_at: new Date().toISOString(),
-          synced: 0,
-        }).catch(e => console.warn('Local SQLite write error:', e));
+    // 1. Snapshot bill payload BEFORE clearing manualCart so auto-print includes any final staged items
+    const billSnapshotItems: Array<{ name: string; quantity: number; notes?: string; price?: number }> = [
+      ...(activeSession?.allItems || []).map((it) => ({
+        name: it.name,
+        quantity: it.quantity,
+        notes: it.notes,
+        price: it.price,
+      })),
+      ...stagedCartSnapshot.map((it) => ({
+        name: it.name,
+        quantity: it.quantity,
+        notes: it.notes,
+        price: it.price,
+      })),
+    ];
 
-        // 1b. Cloud push if online
-        if (typeof navigator === 'undefined' || navigator.onLine) {
-          try {
+    // 2. INSTANT 0ms OPTIMISTIC STATE UPDATE
+    setActiveOrders((prev) => {
+      const updated = prev.map((o) =>
+        idSet.has(o.id) ? { ...o, payment_status: "PAID" as const, payment_method: "COUNTER" } : o
+      );
+      if (localManualOrder && !updated.some((o) => o.id === localManualOrder!.id)) {
+        updated.push(localManualOrder);
+      }
+      return updated;
+    });
+    if (stagedCartSnapshot.length > 0) {
+      setManualCart([]);
+    }
+
+    showToast(`${tableSnapshot}: Payment collected! Thank you page shown on customer's phone.`);
+    if (autoPrintOnSettle) {
+      handlePrintGuestBill({
+        tableName: tableSnapshot,
+        items: billSnapshotItems,
+        paymentMode: "CASH",
+      });
+    }
+    setIsSubmitting(false);
+
+    // 2. Background SQLite + Cloud Sync (Non-blocking)
+    void (async () => {
+      try {
+        const sqlitePromises: Promise<any>[] = [];
+
+        if (localManualOrder) {
+          sqlitePromises.push(
+            LocalSqliteStore.saveOrderLocally({
+              ...localManualOrder,
+              customer_phone: localManualOrder.customer_phone || "",
+              synced: 0,
+            }).catch((e) => console.warn("Local SQLite write error:", e))
+          );
+        }
+
+        nonCancelledOrders.forEach((ord) => {
+          sqlitePromises.push(
+            LocalSqliteStore.saveOrderLocally({
+              id: ord.id,
+              restaurant_id: restIdSnapshot || "",
+              table_no: ord.table_no,
+              customer_name: ord.customer_name,
+              customer_phone: ord.customer_phone,
+              total: ord.total,
+              items_json: ord.items_json,
+              status: ord.status || "COMPLETED",
+              payment_status: "PAID",
+              payment_method: "COUNTER",
+              created_at: ord.created_at || new Date().toISOString(),
+              synced: 0,
+            }).catch(() => {})
+          );
+        });
+
+        sqlitePromises.push(
+          LocalSqliteStore.saveInvoice({
+            id: "inv_" + Date.now(),
+            restaurant_id: restIdSnapshot || "",
+            order_number: String(tableSnapshot),
+            table_name: String(tableSnapshot),
+            order_type: "DINE_IN",
+            customer_name: custNameSnapshot,
+            customer_phone: custPhoneSnapshot,
+            total_amount: subtotal || 0,
+            payment_mode: "COUNTER",
+            payment_status: "PAID",
+            items_json: allItemsForArchive,
+            created_at: new Date().toISOString(),
+            synced: 0,
+          }).catch((e) => console.warn("Local SQLite invoice error:", e))
+        );
+
+        await Promise.all(sqlitePromises);
+
+        if (typeof navigator === "undefined" || navigator.onLine) {
+          if (localManualOrder) {
             const { error: insErr } = await supabase.from("orders").insert({
-              id: localOrderId,
-              restaurant_id: restaurantId,
-              table_no: activeTableModal,
-              total: manualTotal,
+              id: localManualOrder.id,
+              restaurant_id: restIdSnapshot,
+              table_no: localManualOrder.table_no,
+              total: localManualOrder.total,
               status: "COMPLETED",
               payment_status: "PAID",
               payment_method: "COUNTER",
-              customer_name: manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest",
-              customer_phone: manualCustomerPhone.trim() || activeSession?.customerPhone || null,
-              items_json: unsavedPayload,
-              note: `[POS Final Round - PAID] ${activeTableId ? `[tid:${activeTableId}] ` : ''}[PIN:${currentTablePin}]`,
+              customer_name: localManualOrder.customer_name,
+              customer_phone: localManualOrder.customer_phone || null,
+              items_json: localManualOrder.items_json,
+              note: localManualOrder.note,
             });
-            if (!insErr) {
-              await LocalSqliteStore.markOrderSynced(localOrderId);
-            }
-          } catch (netErr) {
-            console.warn("[POS] Staged cart paid offline:", netErr);
+            if (!insErr) await LocalSqliteStore.markOrderSynced(localManualOrder.id);
           }
-        }
 
-        setManualCart([]);
-      }
-
-      // 2. Mark existing active orders as PAID locally in SQLite
-      if (orderIds.length > 0) {
-        for (const ord of nonCancelledOrders) {
-          await LocalSqliteStore.saveOrderLocally({
-            id: ord.id,
-            restaurant_id: restaurantId || '',
-            table_no: ord.table_no,
-            customer_name: ord.customer_name,
-            customer_phone: ord.customer_phone,
-            total: ord.total,
-            items_json: ord.items_json,
-            status: ord.status || "COMPLETED",
-            payment_status: "PAID",
-            payment_method: "COUNTER",
-            created_at: ord.created_at || new Date().toISOString(),
-            synced: 0,
-          }).catch(() => {});
-        }
-
-        if (typeof navigator === 'undefined' || navigator.onLine) {
-          try {
+          if (orderIds.length > 0) {
             const { error: updErr } = await supabase
               .from("orders")
-              .update({
-                payment_status: "PAID",
-                payment_method: "COUNTER",
-              })
+              .update({ payment_status: "PAID", payment_method: "COUNTER" })
               .in("id", orderIds);
             if (!updErr) {
-              for (const oId of orderIds) {
-                await LocalSqliteStore.markOrderSynced(oId);
-              }
+              await Promise.all(orderIds.map((oId) => LocalSqliteStore.markOrderSynced(oId)));
             }
-          } catch (netErr) {
-            console.warn("[POS] Mark paid offline:", netErr);
           }
         }
+      } catch (err) {
+        console.warn("[POS] Payment collected background sync error:", err);
+      } finally {
+        if (restIdSnapshot) {
+          scheduleFetchOrders(restIdSnapshot, true);
+        }
+        OfflineSyncEngine.triggerSync();
       }
-
-      // 3. Save to local permanent invoice archive
-      const localInvId = 'inv_' + Date.now();
-      await LocalSqliteStore.saveInvoice({
-        id: localInvId,
-        restaurant_id: restaurantId || '',
-        order_number: String(activeTableModal),
-        table_name: String(activeTableModal),
-        order_type: 'DINE_IN',
-        customer_name: manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest",
-        customer_phone: manualCustomerPhone.trim() || activeSession?.customerPhone || '',
-        total_amount: subtotal || 0,
-        payment_mode: 'COUNTER',
-        payment_status: 'PAID',
-        items_json: (activeSession?.orders || []).flatMap((o: any) => o.items_json || []),
-        created_at: new Date().toISOString(),
-        synced: 0,
-      }).catch(e => console.warn('Local SQLite invoice error:', e));
-
-      showToast(`${activeTableModal}: Payment collected! Thank you page shown on customer's phone.`);
-      if (autoPrintOnSettle) {
-        setTimeout(() => handlePrintGuestBill(), 120);
-      }
-      if (restaurantId) {
-        await fetchActiveOrders(restaurantId);
-        await fetchPastOrders(restaurantId);
-      }
-      OfflineSyncEngine.triggerSync();
-    } catch (err: any) {
-      showToast("Failed to mark payment: " + (err.message || "Error"));
-    } finally {
-      setIsSubmitting(false);
-    }
+    })();
   };
 
   // STEP 2: SETTLE (Guests have vacated table -> frees table & cycles PIN for next party)
   const handleSettleAndFreeTable = async () => {
     if (!activeTableModal) return;
 
-    setIsSubmitting(true);
-    try {
-      const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
-      const orderIds = nonCancelledOrders.map((o) => o.id);
+    const settledTableName = activeTableModal;
+    const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
+    const orderIds = nonCancelledOrders.map((o) => o.id);
+    const idSet = new Set(orderIds);
 
-      // Clean up acknowledged orders for settled orders
-      if (orderIds.length > 0) {
-        setAcknowledgedOrderIds((prev) => {
-          const next = new Set(prev);
-          orderIds.forEach((id) => next.delete(id));
-          if (typeof window !== "undefined") {
-            try {
-              localStorage.setItem("tabletapy_pos_ack_orders", JSON.stringify(Array.from(next)));
-            } catch {}
-          }
-          return next;
-        });
-      }
-
-      // 1. Mark orders as COMPLETED and PAID locally in SQLite
-      if (orderIds.length > 0) {
-        for (const ord of nonCancelledOrders) {
-          await LocalSqliteStore.saveOrderLocally({
-            id: ord.id,
-            restaurant_id: restaurantId || '',
-            table_no: ord.table_no,
-            customer_name: ord.customer_name,
-            customer_phone: ord.customer_phone,
-            total: ord.total,
-            items_json: ord.items_json,
-            status: "COMPLETED",
-            payment_status: "PAID",
-            payment_method: ord.payment_method || "COUNTER",
-            created_at: ord.created_at || new Date().toISOString(),
-            synced: 0,
-          }).catch(() => {});
-        }
-
-        // 2. Cloud update if online
-        if (typeof navigator === 'undefined' || navigator.onLine) {
+    // 1. Clean up acknowledged orders for settled orders
+    if (orderIds.length > 0) {
+      setAcknowledgedOrderIds((prev) => {
+        const next = new Set(prev);
+        orderIds.forEach((id) => next.delete(id));
+        if (typeof window !== "undefined") {
           try {
+            localStorage.setItem("tabletapy_pos_ack_orders", JSON.stringify(Array.from(next)));
+          } catch {}
+        }
+        return next;
+      });
+    }
+
+    // 2. INSTANT 0ms OPTIMISTIC UI CLEAR — Modal closes immediately, table returns to Vacant
+    setActiveOrders((prev) => prev.filter((o) => !idSet.has(o.id)));
+    showToast(`${settledTableName} has been settled and is now vacant. PIN cycled for next party.`);
+    setActiveTableModal(null);
+    setManualCart([]);
+    setBatchNote("");
+    setIsSubmitting(false);
+
+    // 3. Background SQLite + Cloud sync (Non-blocking)
+    if (orderIds.length > 0) {
+      void (async () => {
+        try {
+          await Promise.all(
+            nonCancelledOrders.map((ord) =>
+              LocalSqliteStore.saveOrderLocally({
+                id: ord.id,
+                restaurant_id: restaurantId || '',
+                table_no: ord.table_no,
+                customer_name: ord.customer_name,
+                customer_phone: ord.customer_phone,
+                total: ord.total,
+                items_json: ord.items_json,
+                status: "COMPLETED",
+                payment_status: "PAID",
+                payment_method: ord.payment_method || "COUNTER",
+                created_at: ord.created_at || new Date().toISOString(),
+                synced: 0,
+              }).catch(() => {})
+            )
+          );
+
+          if (typeof navigator === 'undefined' || navigator.onLine) {
             const { error } = await supabase
               .from("orders")
               .update({
@@ -2124,56 +2279,78 @@ export default function PosPage() {
               })
               .in("id", orderIds);
             if (!error) {
-              for (const oId of orderIds) {
-                await LocalSqliteStore.markOrderSynced(oId);
-              }
+              await Promise.all(orderIds.map((oId) => LocalSqliteStore.markOrderSynced(oId)));
             }
-          } catch (netErr) {
-            console.warn("[POS] Settle table offline:", netErr);
           }
+        } catch (netErr) {
+          console.warn("[POS] Settle table background sync deferred:", netErr);
+        } finally {
+          if (restaurantId) {
+            scheduleFetchOrders(restaurantId, true);
+          }
+          OfflineSyncEngine.triggerSync();
         }
-      }
-
-      showToast(`${activeTableModal} has been settled and is now vacant. PIN cycled for next party.`);
-      setActiveTableModal(null);
-      setManualCart([]);
-      setBatchNote("");
-
-      if (restaurantId) {
-        await fetchActiveOrders(restaurantId);
-        await fetchPastOrders(restaurantId);
-      }
-      OfflineSyncEngine.triggerSync();
-    } catch (err: any) {
-      showToast("Failed to settle table: " + (err.message || "Error"));
-    } finally {
-      setIsSubmitting(false);
+      })();
     }
   };
 
   const handleApproveOrder = async (orderId: string) => {
-    setIsSubmitting(true);
-    try {
-      const targetOrd = activeOrders.find((o) => o.id === orderId);
-      if (targetOrd && restaurantId) {
-        await LocalSqliteStore.saveOrderLocally({
-          id: targetOrd.id,
-          restaurant_id: restaurantId,
-          table_no: targetOrd.table_no,
-          customer_name: targetOrd.customer_name,
-          customer_phone: targetOrd.customer_phone,
-          total: targetOrd.total,
-          items_json: targetOrd.items_json,
-          status: "PREPARING",
-          payment_status: targetOrd.payment_status,
-          payment_method: targetOrd.payment_method,
-          created_at: targetOrd.created_at || new Date().toISOString(),
-          synced: 0,
-        }).catch(() => {});
-      }
+    const targetOrd = activeOrders.find((o) => o.id === orderId);
+    // 1. Instant 0ms optimistic update
+    setActiveOrders((prev) =>
+      prev.map((o) => (o.id === orderId ? { ...o, status: "PREPARING" } : o))
+    );
+    showToast("Order approved & fired to kitchen!");
 
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
+    // Auto-print Kitchen KOT when enabled
+    const autoKot = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
+    if (targetOrd && autoKot && hasConfiguredKotPrinter()) {
+      const kotItems = (targetOrd.items_json || []).map((it: any) => {
+        const itemName = it.item?.name || it.name || "Item";
+        const itemCat = it.item?.category || it.category || menuItems.find(m => m.name === itemName)?.category || "General";
+        return {
+          name: itemName,
+          quantity: it.quantity || 1,
+          notes: it.notes || it.item?.notes,
+          category: itemCat,
+        };
+      });
+      if (kotItems.length > 0) {
+        void printThermalChit({
+          restaurantName,
+          restaurantAddress,
+          type: 'KOT',
+          tableName: targetOrd.table_no,
+          orderType: 'DINE_IN',
+          orderNumber: targetOrd.id.slice(0, 6).toUpperCase(),
+          customerName: targetOrd.customer_name || undefined,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          items: kotItems,
+        });
+      }
+    }
+
+    // 2. Background SQLite + Supabase update
+    void (async () => {
+      try {
+        if (targetOrd && restaurantId) {
+          await LocalSqliteStore.saveOrderLocally({
+            id: targetOrd.id,
+            restaurant_id: restaurantId,
+            table_no: targetOrd.table_no,
+            customer_name: targetOrd.customer_name,
+            customer_phone: targetOrd.customer_phone,
+            total: targetOrd.total,
+            items_json: targetOrd.items_json,
+            status: "PREPARING",
+            payment_status: targetOrd.payment_status,
+            payment_method: targetOrd.payment_method,
+            created_at: targetOrd.created_at || new Date().toISOString(),
+            synced: 0,
+          }).catch(() => {});
+        }
+
+        if (typeof navigator === 'undefined' || navigator.onLine) {
           const { error } = await supabase
             .from("orders")
             .update({ status: "PREPARING" })
@@ -2181,46 +2358,42 @@ export default function PosPage() {
           if (!error) {
             await LocalSqliteStore.markOrderSynced(orderId);
           }
-        } catch (netErr) {
-          console.warn("[POS] Approve order offline:", netErr);
         }
+      } catch (netErr) {
+        console.warn("[POS] Approve order offline:", netErr);
+      } finally {
+        OfflineSyncEngine.triggerSync();
       }
-
-      showToast("Order approved & fired to kitchen!");
-      if (restaurantId) {
-        fetchActiveOrders(restaurantId);
-      }
-      OfflineSyncEngine.triggerSync();
-    } catch (err: any) {
-      showToast("Failed to approve order: " + (err.message || "Error"));
-    } finally {
-      setIsSubmitting(false);
-    }
+    })();
   };
 
   const handleRejectOrder = async (orderId: string) => {
-    setIsSubmitting(true);
-    try {
-      const targetOrd = activeOrders.find((o) => o.id === orderId);
-      if (targetOrd && restaurantId) {
-        await LocalSqliteStore.saveOrderLocally({
-          id: targetOrd.id,
-          restaurant_id: restaurantId,
-          table_no: targetOrd.table_no,
-          customer_name: targetOrd.customer_name,
-          customer_phone: targetOrd.customer_phone,
-          total: targetOrd.total,
-          items_json: targetOrd.items_json,
-          status: "CANCELLED",
-          payment_status: targetOrd.payment_status,
-          payment_method: targetOrd.payment_method,
-          created_at: targetOrd.created_at || new Date().toISOString(),
-          synced: 0,
-        }).catch(() => {});
-      }
+    const targetOrd = activeOrders.find((o) => o.id === orderId);
+    // 1. Instant 0ms optimistic removal from active floor
+    setActiveOrders((prev) => prev.filter((o) => o.id !== orderId));
+    showToast("Order rejected / voided.");
 
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
+    // 2. Background SQLite + Supabase update
+    void (async () => {
+      try {
+        if (targetOrd && restaurantId) {
+          await LocalSqliteStore.saveOrderLocally({
+            id: targetOrd.id,
+            restaurant_id: restaurantId,
+            table_no: targetOrd.table_no,
+            customer_name: targetOrd.customer_name,
+            customer_phone: targetOrd.customer_phone,
+            total: targetOrd.total,
+            items_json: targetOrd.items_json,
+            status: "CANCELLED",
+            payment_status: targetOrd.payment_status,
+            payment_method: targetOrd.payment_method,
+            created_at: targetOrd.created_at || new Date().toISOString(),
+            synced: 0,
+          }).catch(() => {});
+        }
+
+        if (typeof navigator === 'undefined' || navigator.onLine) {
           const { error } = await supabase
             .from("orders")
             .update({ status: "CANCELLED" })
@@ -2228,51 +2401,51 @@ export default function PosPage() {
           if (!error) {
             await LocalSqliteStore.markOrderSynced(orderId);
           }
-        } catch (netErr) {
-          console.warn("[POS] Reject order offline:", netErr);
         }
+      } catch (netErr) {
+        console.warn("[POS] Reject order offline:", netErr);
+      } finally {
+        OfflineSyncEngine.triggerSync();
       }
-
-      showToast("Order rejected / voided.");
-      if (restaurantId) {
-        fetchActiveOrders(restaurantId);
-      }
-      OfflineSyncEngine.triggerSync();
-    } catch (err: any) {
-      showToast("Failed to reject order: " + (err.message || "Error"));
-    } finally {
-      setIsSubmitting(false);
-    }
+    })();
   };
 
   /* ─── 9. Print Guest Bill & Reprint KOT ──────────────────────────── */
-  const handlePrintGuestBill = () => {
-    if (!activeTableModal) return;
+  const handlePrintGuestBill = (override?: {
+    tableName?: string;
+    items?: Array<{ name: string; quantity: number; notes?: string; price?: number }>;
+    paymentMode?: string;
+  }) => {
+    const targetTableName = override?.tableName || activeTableModal;
+    if (!targetTableName) return;
 
-    const allBillItems: Array<{ name: string; quantity: number; notes?: string; price?: number }> = [];
+    const allBillItems: Array<{ name: string; quantity: number; notes?: string; price?: number }> =
+      override?.items ? [...override.items] : [];
 
-    activeSession?.allItems.forEach((it) => {
-      allBillItems.push({
-        name: it.name,
-        quantity: it.quantity,
-        notes: it.notes,
-        price: it.price,
+    if (!override?.items) {
+      activeSession?.allItems.forEach((it) => {
+        allBillItems.push({
+          name: it.name,
+          quantity: it.quantity,
+          notes: it.notes,
+          price: it.price,
+        });
       });
-    });
 
-    manualCart.forEach((it) => {
-      allBillItems.push({
-        name: it.name,
-        quantity: it.quantity,
-        notes: it.notes,
-        price: it.price,
+      manualCart.forEach((it) => {
+        allBillItems.push({
+          name: it.name,
+          quantity: it.quantity,
+          notes: it.notes,
+          price: it.price,
+        });
       });
-    });
+    }
 
     const billChitData = {
       type: "BILL" as const,
       mode: "DINE_IN" as const,
-      tableOrToken: activeTableModal,
+      tableOrToken: targetTableName,
       customerName: manualCustomerName || activeSession?.customerName,
       customerPhone: manualCustomerPhone || activeSession?.customerPhone,
       items: allBillItems,
@@ -2293,13 +2466,15 @@ export default function PosPage() {
     };
     setPrintChit(billChitData);
 
+    const resolvedPaymentMode = override?.paymentMode || (activeSession?.isPaid ? "CASH" : "PRE-BILL");
+
     printThermalChit({
       restaurantName,
       restaurantAddress,
       gstin: taxSettings.gstin,
       fssai: taxSettings.fssai,
       type: 'BILL',
-      tableName: activeTableModal,
+      tableName: targetTableName,
       orderType: 'DINE_IN',
       timestamp: billChitData.time,
       items: allBillItems.map(it => ({ name: it.name, quantity: it.quantity, price: it.price, total: (it.price || 0) * (it.quantity || 1) })),
@@ -2310,6 +2485,7 @@ export default function PosPage() {
       sgst: sgstAmount,
       totalGst: gstAmount,
       grandTotal,
+      paymentMode: resolvedPaymentMode,
       footerMessage: "Thank you! Visit again.",
     }, {
       fallbackCallback: () => {
@@ -2326,11 +2502,15 @@ export default function PosPage() {
       kotNumber: round.roundNumber,
       customerName: activeSession?.customerName,
       customerPhone: activeSession?.customerPhone,
-      items: round.items.map((it) => ({
-        name: it.name,
-        quantity: it.quantity,
-        notes: it.notes,
-      })),
+      items: round.items.map((it) => {
+        const cat = (it as any).category || (it as any).rawItem?.category || menuItems.find(m => m.name === it.name)?.category || 'General';
+        return {
+          name: it.name,
+          quantity: it.quantity,
+          notes: it.notes,
+          category: cat,
+        };
+      }),
       time: new Date(round.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
     setPrintChit(reprintKotData);
@@ -2343,7 +2523,12 @@ export default function PosPage() {
       orderType: 'DINE_IN',
       orderNumber: round.roundNumber,
       timestamp: reprintKotData.time,
-      items: reprintKotData.items.map(it => ({ name: it.name, quantity: it.quantity, notes: it.notes })),
+      items: reprintKotData.items.map(it => ({ 
+        name: it.name, 
+        quantity: it.quantity, 
+        notes: it.notes,
+        category: (it as any).category || 'General',
+      })),
     }, {
       fallbackCallback: () => {
         setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
@@ -2549,97 +2734,67 @@ export default function PosPage() {
       if (takeawayBatchNote.trim()) noteParts.push(takeawayBatchNote.trim());
 
       const localTakeawayId = generateUUID();
+      const nowIso = new Date().toISOString();
+      const cartSnapshot = [...takeawayCart];
+      const custNameSnap = takeawayCustomerName.trim() || "Takeaway Guest";
+      const custPhoneSnap = takeawayCustomerPhone.trim() || "";
+      const totalSnap = takeawayTotal;
+      const subTotalSnap = takeawaySubtotal;
+      const packSnap = takeawayPackagingAmount;
+      const discSnap = takeawayDiscountAmount;
+      const payMethodSnap = takeawayPaymentMethod;
+      const tokenSnap = currentToken;
+      const noteJoined = noteParts.join(" ");
 
-      // 1. Instant Local SQLite persistence
-      await LocalSqliteStore.saveOrderLocally({
+      const newTakeawayOrder: OrderRecord = {
         id: localTakeawayId,
-        restaurant_id: restaurantId || '',
+        restaurant_id: restaurantId || "",
         table_no: tokenIdentifier,
-        customer_name: takeawayCustomerName || 'Takeaway Guest',
-        customer_phone: takeawayCustomerPhone || '',
-        total: takeawayTotal,
-        items_json: takeawayCart.map((c: any) => ({ name: c.item?.name || c.name || 'Item', quantity: c.quantity, price: c.price, notes: c.notes })),
-        status: 'COMPLETED',
-        payment_status: 'PAID',
-        payment_method: takeawayPaymentMethod,
-        created_at: new Date().toISOString(),
-        synced: 0,
-      }).catch(e => console.warn('Local SQLite write error:', e));
-
-      // Save to permanent local invoices archive
-      await LocalSqliteStore.saveInvoice({
-        id: 'inv_' + localTakeawayId,
-        restaurant_id: restaurantId || '',
-        order_number: tokenFormatted,
-        table_name: tokenFormatted,
-        order_type: 'TAKEAWAY',
-        customer_name: takeawayCustomerName || 'Takeaway Guest',
-        customer_phone: takeawayCustomerPhone || '',
-        total_amount: takeawayTotal,
-        payment_mode: takeawayPaymentMethod,
-        payment_status: 'PAID',
+        customer_name: custNameSnap,
+        customer_phone: custPhoneSnap || undefined,
+        total: totalSnap,
         items_json: itemsPayload,
-        created_at: new Date().toISOString(),
-        synced: 0,
-      }).catch(e => console.warn('Local SQLite invoice error:', e));
+        status: "PREPARING",
+        payment_status: "PAID",
+        payment_method: payMethodSnap,
+        created_at: nowIso,
+        note: noteJoined,
+      };
 
-      // 2. Silent cloud push if online
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
-          const { error } = await supabase.from("orders").insert({
-            id: localTakeawayId,
-            restaurant_id: restaurantId,
-            table_no: tokenIdentifier,
-            total: takeawayTotal,
-            status: "PREPARING",
-            payment_status: "PAID",
-            payment_method: takeawayPaymentMethod,
-            customer_name: takeawayCustomerName.trim() || "Takeaway Guest",
-            customer_phone: takeawayCustomerPhone.trim() || null,
-            items_json: itemsPayload,
-            note: noteParts.join(" "),
-          });
-          if (!error) {
-            await LocalSqliteStore.markOrderSynced(localTakeawayId);
-            await LocalSqliteStore.markInvoiceSynced('inv_' + localTakeawayId);
-          }
-        } catch (netErr) {
-          console.warn("[POS] Processed takeaway offline, queued in SQLite:", netErr);
-        }
-      }
+      // 1. INSTANT 0ms OPTIMISTIC UI + PRINT DISPATCH
+      setActiveOrders((prev) => [...prev, newTakeawayOrder]);
+      setPastOrdersHistory((prev) => [newTakeawayOrder, ...prev]);
 
-      OfflineSyncEngine.triggerSync();
-
-      // Set Thermal Print Chit
+      const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       setPrintChit({
         type: "BILL",
         mode: "TAKEAWAY",
         tableOrToken: tokenFormatted,
-        kotNumber: currentToken,
-        customerName: takeawayCustomerName.trim() || "Takeaway Guest",
-        customerPhone: takeawayCustomerPhone.trim() || undefined,
-        items: takeawayCart.map((c) => ({
+        kotNumber: tokenSnap,
+        customerName: custNameSnap,
+        customerPhone: custPhoneSnap || undefined,
+        items: cartSnapshot.map((c) => ({
           name: c.name,
           quantity: c.quantity,
           notes: c.notes,
           price: c.price,
         })),
-        subtotal: takeawaySubtotal,
-        packaging: takeawayPackagingAmount > 0 ? takeawayPackagingAmount : undefined,
-        discount: takeawayDiscountAmount > 0 ? takeawayDiscountAmount : undefined,
+        subtotal: subTotalSnap,
+        packaging: packSnap > 0 ? packSnap : undefined,
+        discount: discSnap > 0 ? discSnap : undefined,
         cgst: takeawayBillCalc.cgstAmount,
         sgst: takeawayBillCalc.sgstAmount,
         cgstRate: takeawayBillCalc.effectiveCgstRate,
         sgstRate: takeawayBillCalc.effectiveSgstRate,
         tax: takeawayBillCalc.totalGst,
         roundOff: takeawayBillCalc.roundOff,
-        grandTotal: takeawayTotal,
+        grandTotal: totalSnap,
         isInclusive: takeawayBillCalc.isInclusive,
         isComposition: takeawayBillCalc.isComposition,
-        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        time: timeStr,
       });
 
-      showToast(`${tokenFormatted} punched & paid (₹${takeawayTotal})`);
+      showToast(`${tokenFormatted} punched & paid (₹${totalSnap})`);
 
       setTakeawayCart([]);
       setTakeawayCustomerName("");
@@ -2654,13 +2809,9 @@ export default function PosPage() {
       setRandomToken(generate4DigitToken());
       setTokenOverride(null);
       setShowCashTenderModal(false);
+      setIsSubmitting(false);
 
-      if (restaurantId) {
-        fetchActiveOrders(restaurantId);
-        fetchPastOrders(restaurantId);
-      }
-
-      printThermalChit({
+      void printThermalChit({
         restaurantName,
         restaurantAddress,
         gstin: taxSettings.gstin,
@@ -2668,25 +2819,115 @@ export default function PosPage() {
         type: 'TOKEN',
         tableName: tokenFormatted,
         orderType: 'TAKEAWAY',
-        orderNumber: currentToken,
-        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        items: takeawayCart.map(c => ({ name: c.name, quantity: c.quantity, price: c.price, notes: c.notes })),
-        subtotal: takeawaySubtotal,
-        packagingCharge: takeawayPackagingAmount,
+        orderNumber: tokenSnap,
+        timestamp: timeStr,
+        items: cartSnapshot.map(c => ({ 
+          name: c.name, 
+          quantity: c.quantity, 
+          price: c.price, 
+          notes: c.notes,
+          category: c.category || 'General',
+        })),
+        subtotal: subTotalSnap,
+        packagingCharge: packSnap,
         cgst: takeawayBillCalc.cgstAmount,
         sgst: takeawayBillCalc.sgstAmount,
         totalGst: takeawayBillCalc.totalGst,
-        grandTotal: takeawayTotal,
-        paymentMode: takeawayPaymentMethod,
+        grandTotal: totalSnap,
+        paymentMode: payMethodSnap,
         footerMessage: "Thank you! Visit again.",
       }, {
         fallbackCallback: () => {
           setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
         }
       });
+
+      // Also dispatch Kitchen KOT (serialized safely if sharing the same counter printer)
+      const autoKotTakeaway = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
+      if (autoKotTakeaway && hasConfiguredKotPrinter()) {
+        void printThermalChit({
+          restaurantName,
+          restaurantAddress,
+          type: 'KOT',
+          tableName: tokenFormatted,
+          orderType: 'TAKEAWAY',
+          orderNumber: tokenSnap,
+          customerName: custNameSnap,
+          timestamp: timeStr,
+          items: cartSnapshot.map(c => ({
+            name: c.name,
+            quantity: c.quantity,
+            variant: c.portionName,
+            notes: c.notes,
+            category: c.category || 'General',
+          })),
+        });
+      }
+
+      // 2. Background SQLite persistence + Silent Cloud Push
+      void (async () => {
+        try {
+          await Promise.all([
+            LocalSqliteStore.saveOrderLocally({
+              id: localTakeawayId,
+              restaurant_id: restaurantId || '',
+              table_no: tokenIdentifier,
+              customer_name: custNameSnap,
+              customer_phone: custPhoneSnap,
+              total: totalSnap,
+              items_json: cartSnapshot.map((c: any) => ({ name: c.item?.name || c.name || 'Item', quantity: c.quantity, price: c.price, notes: c.notes })),
+              status: 'COMPLETED',
+              payment_status: 'PAID',
+              payment_method: payMethodSnap,
+              created_at: nowIso,
+              synced: 0,
+            }).catch(e => console.warn('Local SQLite write error:', e)),
+            LocalSqliteStore.saveInvoice({
+              id: 'inv_' + localTakeawayId,
+              restaurant_id: restaurantId || '',
+              order_number: tokenFormatted,
+              table_name: tokenFormatted,
+              order_type: 'TAKEAWAY',
+              customer_name: custNameSnap,
+              customer_phone: custPhoneSnap,
+              total_amount: totalSnap,
+              payment_mode: payMethodSnap,
+              payment_status: 'PAID',
+              items_json: itemsPayload,
+              created_at: nowIso,
+              synced: 0,
+            }).catch(e => console.warn('Local SQLite invoice error:', e))
+          ]);
+
+          if (typeof navigator === 'undefined' || navigator.onLine) {
+            const { error } = await supabase.from("orders").insert({
+              id: localTakeawayId,
+              restaurant_id: restaurantId,
+              table_no: tokenIdentifier,
+              total: totalSnap,
+              status: "PREPARING",
+              payment_status: "PAID",
+              payment_method: payMethodSnap,
+              customer_name: custNameSnap,
+              customer_phone: custPhoneSnap || null,
+              items_json: itemsPayload,
+              note: noteJoined,
+            });
+            if (!error) {
+              await Promise.all([
+                LocalSqliteStore.markOrderSynced(localTakeawayId),
+                LocalSqliteStore.markInvoiceSynced('inv_' + localTakeawayId),
+              ]);
+            }
+          }
+        } catch (netErr) {
+          console.warn("[POS] Processed takeaway offline, queued in SQLite:", netErr);
+        } finally {
+          OfflineSyncEngine.triggerSync();
+        }
+      })();
     } catch (err: any) {
       showToast("Failed to process token: " + (err.message || "Error"));
-    } finally {
       setIsSubmitting(false);
     }
   };
@@ -4819,7 +5060,7 @@ export default function PosPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
-                    onClick={handlePrintGuestBill}
+                    onClick={() => handlePrintGuestBill()}
                     className="py-3 px-3 rounded-xl border border-zinc-200/80 bg-white hover:bg-zinc-50 text-zinc-800 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
                   >
                     <Printer size={14} />

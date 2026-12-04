@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { X } from "lucide-react";
+import { ArrowRight, X } from "lucide-react";
 
 type FounderDemoDialogProps = { compact?: boolean };
 
@@ -33,9 +33,11 @@ export function FounderDemoDialog({ compact = false }: FounderDemoDialogProps) {
         aria-haspopup="dialog"
         className={compact
           ? "inline-flex min-h-10 shrink-0 items-center justify-center rounded-lg bg-[#E46254] px-3 text-[11px] font-semibold text-white transition hover:bg-[#d95749] sm:px-4 sm:text-xs"
-          : "inline-flex min-h-12 items-center justify-center rounded-xl bg-[#E46254] px-5 text-sm font-semibold text-white shadow-[0_8px_20px_-12px_rgba(150,60,50,0.5)] transition hover:bg-[#d95749]"}
+          : "group inline-flex min-h-[56px] w-full items-center justify-center gap-3 rounded-xl bg-[#E46254] px-6 text-sm font-semibold text-white shadow-[0_14px_28px_-16px_rgba(228,98,84,0.58)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#D95749] hover:shadow-[0_18px_34px_-16px_rgba(228,98,84,0.68)] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#E46254]/20 sm:w-auto"}
       >
-        {compact ? <><span className="hidden sm:inline">Book a Demo with the Founder</span><span className="sm:hidden">Founder demo</span></> : "Book a Demo with the Founder"}
+        {compact
+          ? <><span className="hidden sm:inline">Book a Demo with the Founder</span><span className="sm:hidden">Founder demo</span></>
+          : <><span>Book a demo with the founder</span><ArrowRight size={16} strokeWidth={2} className="transition-transform duration-200 group-hover:translate-x-1" /></>}
       </button>
 
       {isOpen && (

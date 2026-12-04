@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { KeyRound, User, Phone, Sparkles, ShieldCheck, AlertCircle } from 'lucide-react';
 
 interface TableUnlockModalProps {
@@ -9,6 +9,8 @@ interface TableUnlockModalProps {
   expectedPin: string;
   restaurantName?: string;
   primaryColor?: string;
+  initialName?: string;
+  initialPhone?: string;
   onUnlock: (details: { name: string; phone: string; pin: string }) => void;
 }
 
@@ -18,13 +20,47 @@ export function TableUnlockModal({
   expectedPin,
   restaurantName = "Restaurant",
   primaryColor = "#E46254",
+  initialName = '',
+  initialPhone = '',
   onUnlock
 }: TableUnlockModalProps) {
   const [pin, setPin] = useState('');
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
+  const [name, setName] = useState(initialName);
+  const [phone, setPhone] = useState(initialPhone);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const wasOpenRef = useRef(false);
+
+  // Reset lock submission state strictly when modal transitions closed -> open
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      setPin('');
+      setError(null);
+      setIsSubmitting(false);
+    }
+    wasOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  // Pre-fill saved guest name/phone when opened without clearing any typed PIN
+  useEffect(() => {
+    if (!isOpen) return;
+
+    let fallbackName = initialName;
+    let fallbackPhone = initialPhone;
+    if ((!fallbackName || !fallbackPhone) && typeof window !== 'undefined') {
+      try {
+        const rawProfile = localStorage.getItem('tabletapy_guest_profile');
+        if (rawProfile) {
+          const parsed = JSON.parse(rawProfile);
+          if (!fallbackName && parsed?.name) fallbackName = parsed.name;
+          if (!fallbackPhone && parsed?.phone) fallbackPhone = parsed.phone;
+        }
+      } catch {}
+    }
+
+    if (fallbackName) setName((prev) => prev || fallbackName);
+    if (fallbackPhone) setPhone((prev) => prev || fallbackPhone);
+  }, [isOpen, initialName, initialPhone]);
 
   if (!isOpen) return null;
 

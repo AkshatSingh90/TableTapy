@@ -1,4 +1,3 @@
-use std::process::Command;
 use serde_json::Value;
 
 #[cfg(target_os = "windows")]
@@ -13,6 +12,9 @@ mod winspool_raw {
     type LPWSTR = *mut u16;
     type LPBYTE = *const u8;
 
+    const PRINTER_ENUM_LOCAL: DWORD = 0x00000002;
+    const PRINTER_ENUM_CONNECTIONS: DWORD = 0x00000004;
+
     #[repr(C)]
     #[allow(non_snake_case)]
     struct DOC_INFO_1W {
@@ -21,8 +23,25 @@ mod winspool_raw {
         pDatatype: LPWSTR,
     }
 
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct PRINTER_INFO_4W {
+        pPrinterName: LPWSTR,
+        pServerName: LPWSTR,
+        Attributes: DWORD,
+    }
+
     #[link(name = "winspool")]
     extern "system" {
+        fn EnumPrintersW(
+            Flags: DWORD,
+            Name: LPCWSTR,
+            Level: DWORD,
+            pPrinterEnum: *mut u8,
+            cbBuf: DWORD,
+            pcbNeeded: *mut DWORD,
+            pcReturned: *mut DWORD,
+        ) -> BOOL;
         fn OpenPrinterW(
             pPrinterName: LPCWSTR,
             phPrinter: *mut HANDLE,
@@ -44,6 +63,57 @@ mod winspool_raw {
         fn EndDocPrinter(hPrinter: HANDLE) -> BOOL;
         fn ClosePrinter(hPrinter: HANDLE) -> BOOL;
         fn GetDefaultPrinterW(pszBuffer: LPWSTR, pcchBuffer: *mut DWORD) -> BOOL;
+    }
+
+    unsafe fn utf16_ptr_to_string(ptr: LPWSTR) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    pub fn enum_local_printers() -> Result<Vec<String>, String> {
+        unsafe {
+            let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+            let mut needed: DWORD = 0;
+            let mut returned: DWORD = 0;
+            let _ = EnumPrintersW(flags, null(), 4, null_mut(), 0, &mut needed, &mut returned);
+            if needed == 0 {
+                return Ok(Vec::new());
+            }
+
+            let mut buf: Vec<u8> = vec![0; needed as usize];
+            if EnumPrintersW(
+                flags,
+                null(),
+                4,
+                buf.as_mut_ptr(),
+                needed,
+                &mut needed,
+                &mut returned,
+            ) == 0
+            {
+                return Err("EnumPrintersW failed".to_string());
+            }
+
+            let infos = std::slice::from_raw_parts(
+                buf.as_ptr() as *const PRINTER_INFO_4W,
+                returned as usize,
+            );
+            let mut printers = Vec::with_capacity(infos.len());
+            for info in infos {
+                let name = utf16_ptr_to_string(info.pPrinterName);
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() && !printers.contains(&trimmed) {
+                    printers.push(trimmed);
+                }
+            }
+            Ok(printers)
+        }
     }
 
     pub fn print_raw_bytes(printer_name: &str, data: &[u8]) -> Result<(), String> {
@@ -68,7 +138,8 @@ mod winspool_raw {
             let mut h_printer: HANDLE = null_mut();
 
             if OpenPrinterW(printer_w.as_mut_ptr(), &mut h_printer, null()) == 0 {
-                return Err(format!("Could not open printer '{}' via winspool", target_printer));
+                let os_err = std::io::Error::last_os_error();
+                return Err(format!("Could not open Windows printer '{}': {}", target_printer, os_err));
             }
 
             let mut doc_name: Vec<u16> = "TableTapy Thermal Chit\0".encode_utf16().collect();
@@ -82,14 +153,16 @@ mod winspool_raw {
 
             let doc_id = StartDocPrinterW(h_printer, 1, &doc_info);
             if doc_id == 0 {
+                let os_err = std::io::Error::last_os_error();
                 ClosePrinter(h_printer);
-                return Err(format!("StartDocPrinterW failed for printer '{}'", target_printer));
+                return Err(format!("Windows spooler rejected RAW print job for '{}': {}", target_printer, os_err));
             }
 
             if StartPagePrinter(h_printer) == 0 {
+                let os_err = std::io::Error::last_os_error();
                 EndDocPrinter(h_printer);
                 ClosePrinter(h_printer);
-                return Err("StartPagePrinter failed".to_string());
+                return Err(format!("StartPagePrinter failed for '{}': {}", target_printer, os_err));
             }
 
             let mut written: DWORD = 0;
@@ -99,6 +172,11 @@ mod winspool_raw {
                 data.len() as DWORD,
                 &mut written,
             );
+            let write_err = if success == 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
 
             EndPagePrinter(h_printer);
             EndDocPrinter(h_printer);
@@ -106,9 +184,11 @@ mod winspool_raw {
 
             if success == 0 || written != data.len() as DWORD {
                 return Err(format!(
-                    "WritePrinter failed: wrote {} of {} bytes",
+                    "WritePrinter failed for '{}' (wrote {} of {} bytes){}",
+                    target_printer,
                     written,
-                    data.len()
+                    data.len(),
+                    write_err.map(|e| format!(": {}", e)).unwrap_or_default()
                 ));
             }
 
@@ -120,32 +200,26 @@ mod winspool_raw {
 pub mod commands {
     use super::*;
 
-    /// Enumerate installed Windows printers via PowerShell / WMI
+    fn repeat_escpos_copies(data: &[u8], copies: u32) -> Vec<u8> {
+        let count = copies.clamp(1, 5) as usize;
+        if count == 1 {
+            return data.to_vec();
+        }
+        let mut combined = Vec::with_capacity(data.len() * count);
+        for _ in 0..count {
+            combined.extend_from_slice(data);
+        }
+        combined
+    }
+
+    /// Enumerate installed Windows printers natively via Win32 WinSpool (< 2ms, zero PowerShell spawn)
     #[tauri::command]
-    pub fn list_printers() -> Result<Vec<String>, String> {
+    pub async fn list_printers() -> Result<Vec<String>, String> {
         #[cfg(target_os = "windows")]
         {
-            let output = Command::new("powershell")
-                .args(&[
-                    "-NoProfile",
-                    "-Command",
-                    "Get-Printer | Select-Object -ExpandProperty Name",
-                ])
-                .output()
-                .map_err(|e| format!("Failed to query printers: {}", e))?;
-
-            if !output.status.success() {
-                return Err("Failed to query printers via PowerShell".into());
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let printers: Vec<String> = stdout
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            Ok(printers)
+            tokio::task::spawn_blocking(|| winspool_raw::enum_local_printers())
+                .await
+                .map_err(|e| format!("Printer enumeration task failed: {}", e))?
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -154,108 +228,126 @@ pub mod commands {
         }
     }
 
-    /// Send raw ESC/POS byte array directly to a printer using Windows spooler winspool.drv API (Zero Dialogs, RAW binary)
+    /// Send raw ESC/POS byte array directly to a printer using Windows spooler winspool.drv API (Non-blocking, RAW binary)
     #[tauri::command]
-    pub fn print_raw_escpos(printer_name: String, data: Vec<u8>) -> Result<bool, String> {
+    pub async fn print_raw_escpos(
+        printer_name: String,
+        data: Vec<u8>,
+        copies: Option<u32>,
+    ) -> Result<bool, String> {
         #[cfg(target_os = "windows")]
         {
-            match winspool_raw::print_raw_bytes(&printer_name, &data) {
-                Ok(_) => Ok(true),
-                Err(err) => {
-                    log::warn!("WinSpool API direct write failed: {}. Attempting fallback...", err);
-                    use std::io::Write;
-                    let mut temp_path = std::env::temp_dir();
-                    let file_name = format!(
-                        "chit_escpos_{}.bin",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                    );
-                    temp_path.push(file_name);
-
-                    let mut file = std::fs::File::create(&temp_path).map_err(|e| e.to_string())?;
-                    file.write_all(&data).map_err(|e| e.to_string())?;
-                    file.flush().map_err(|e| e.to_string())?;
-
-                    let temp_str = temp_path.to_string_lossy();
-                    let target = if printer_name.trim().is_empty() {
-                        "(Get-CimInstance Win32_Printer | Where-Object Default -eq $true).Name".to_string()
-                    } else {
-                        format!("'{}'", printer_name.replace("'", "''"))
-                    };
-
-                    let cmd_script = format!(
-                        "$p = {}; [System.IO.File]::ReadAllBytes('{}') | Out-Printer -Name $p",
-                        target,
-                        temp_str.replace("'", "''")
-                    );
-
-                    let _ = Command::new("powershell")
-                        .args(&["-NoProfile", "-Command", &cmd_script])
-                        .output();
-
-                    let _ = std::fs::remove_file(temp_path);
-                    Ok(true)
-                }
-            }
+            let payload = repeat_escpos_copies(&data, copies.unwrap_or(1));
+            tokio::task::spawn_blocking(move || {
+                winspool_raw::print_raw_bytes(&printer_name, &payload).map(|_| true)
+            })
+            .await
+            .map_err(|e| format!("Print task failed: {}", e))?
         }
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (printer_name, data);
+            let _ = (printer_name, data, copies);
             Ok(true)
         }
     }
 
-    /// Send raw ESC/POS bytes over TCP Socket directly to a Kitchen KOT Network Ethernet/LAN printer (e.g. 192.168.1.200:9100)
+    /// Send raw ESC/POS bytes over TCP Socket directly to a Kitchen KOT Network Ethernet/LAN printer (Non-blocking)
     #[tauri::command]
-    pub fn print_network_escpos(ip: String, port: u16, data: Vec<u8>) -> Result<bool, String> {
-        use std::io::Write;
-        use std::net::{SocketAddr, TcpStream};
-        use std::time::Duration;
+    pub async fn print_network_escpos(
+        ip: String,
+        port: u16,
+        data: Vec<u8>,
+        copies: Option<u32>,
+    ) -> Result<bool, String> {
+        let payload = repeat_escpos_copies(&data, copies.unwrap_or(1));
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            use std::net::{TcpStream, ToSocketAddrs};
+            use std::time::Duration;
 
-        let port = if port == 0 { 9100 } else { port };
-        let addr_str = format!("{}:{}", ip.trim(), port);
-        let socket_addr: SocketAddr = addr_str
-            .parse()
-            .map_err(|e| format!("Invalid IP address or port ({}): {}", addr_str, e))?;
+            let port = if port == 0 { 9100 } else { port };
+            let addr_str = format!("{}:{}", ip.trim(), port);
+            let mut addrs = addr_str
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve printer address ({}): {}", addr_str, e))?;
+            let socket_addr = addrs
+                .next()
+                .ok_or_else(|| format!("No socket address resolved for {}", addr_str))?;
 
-        let timeout = Duration::from_secs(4);
-        let mut stream = TcpStream::connect_timeout(&socket_addr, timeout)
-            .map_err(|e| format!("Could not reach Kitchen KOT printer at {}: {}", addr_str, e))?;
+            let timeout = Duration::from_millis(2500);
+            let mut stream = TcpStream::connect_timeout(&socket_addr, timeout)
+                .map_err(|e| format!("Could not reach printer at {}: {}", addr_str, e))?;
 
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| format!("Failed to set socket timeout: {}", e))?;
+            stream
+                .set_write_timeout(Some(Duration::from_millis(2500)))
+                .map_err(|e| format!("Failed to set socket timeout: {}", e))?;
 
-        stream
-            .write_all(&data)
-            .map_err(|e| format!("Failed to send ESC/POS to printer: {}", e))?;
+            stream
+                .write_all(&payload)
+                .map_err(|e| format!("Failed to send ESC/POS to printer: {}", e))?;
 
-        stream
-            .flush()
-            .map_err(|e| format!("Failed to flush printer socket stream: {}", e))?;
+            stream
+                .flush()
+                .map_err(|e| format!("Failed to flush printer socket stream: {}", e))?;
 
-        Ok(true)
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+
+            Ok(true)
+        })
+        .await
+        .map_err(|e| format!("Network print task failed: {}", e))?
     }
 
-    /// Test / Ping network printer connectivity on Port 9100
+    /// Test / Ping network printer connectivity on Port 9100 (Non-blocking)
     #[tauri::command]
-    pub fn test_network_printer(ip: String, port: u16) -> Result<bool, String> {
-        use std::net::{SocketAddr, TcpStream};
-        use std::time::Duration;
+    pub async fn test_network_printer(ip: String, port: u16) -> Result<bool, String> {
+        tokio::task::spawn_blocking(move || {
+            use std::net::{TcpStream, ToSocketAddrs};
+            use std::time::Duration;
 
-        let port = if port == 0 { 9100 } else { port };
-        let addr_str = format!("{}:{}", ip.trim(), port);
-        let socket_addr: SocketAddr = addr_str
-            .parse()
-            .map_err(|e| format!("Invalid printer IP format: {}", e))?;
+            let port = if port == 0 { 9100 } else { port };
+            let addr_str = format!("{}:{}", ip.trim(), port);
+            let mut addrs = addr_str
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve printer address ({}): {}", addr_str, e))?;
+            let socket_addr = addrs
+                .next()
+                .ok_or_else(|| format!("No socket address resolved for {}", addr_str))?;
 
-        let timeout = Duration::from_millis(3000);
-        TcpStream::connect_timeout(&socket_addr, timeout)
-            .map(|_| true)
-            .map_err(|e| format!("Kitchen KOT printer at {} is unreachable: {}", addr_str, e))
+            let timeout = Duration::from_millis(2500);
+            TcpStream::connect_timeout(&socket_addr, timeout)
+                .map(|_| true)
+                .map_err(|e| format!("Printer at {} is unreachable: {}", addr_str, e))
+        })
+        .await
+        .map_err(|e| format!("Printer ping task failed: {}", e))?
+    }
+
+    /// Convert arbitrary UTF-8 string cleanly into ESC/POS-safe ASCII bytes (prevents garbled bytes or slice panics)
+    fn sanitize_escpos_text(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '₹' => out.push_str("Rs. "),
+                '—' | '–' | '−' => out.push('-'),
+                '•' | '·' => out.push('*'),
+                '×' => out.push('x'),
+                '’' | '‘' => out.push('\''),
+                '“' | '”' => out.push('"'),
+                '\n' | '\r' | '\t' => out.push(ch),
+                c if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E => out.push(c),
+                c if (c as u32) < 0x20 => {}
+                _ => out.push('?'),
+            }
+        }
+        out
+    }
+
+    /// Safely truncate text by character count without ever panicking on UTF-8 boundaries
+    fn truncate_escpos(input: &str, max_chars: usize) -> String {
+        let clean = sanitize_escpos_text(input);
+        clean.chars().take(max_chars).collect()
     }
 
     /// Build ESC/POS bytes from structured chit data
@@ -267,55 +359,78 @@ pub mod commands {
         buffer.extend_from_slice(&[0x1B, 0x40]);
 
         let chit_type = parsed["type"].as_str().unwrap_or("BILL").to_uppercase();
+        let is_58mm = parsed["paperWidth"].as_str().unwrap_or("80MM").eq_ignore_ascii_case("58MM");
+        let dash_line = if is_58mm {
+            "--------------------------------\n"
+        } else {
+            "------------------------------------------\n"
+        };
+        let eq_line = if is_58mm {
+            "================================\n"
+        } else {
+            "==========================================\n"
+        };
 
         if chit_type == "KOT" {
             // ─────────────────────────────────────────────────────────────
             // KITCHEN ORDER TICKET (KOT) LAYOUT (HIGH VISIBILITY FOR CHEF)
             // ─────────────────────────────────────────────────────────────
+            let kot_title = parsed["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("*** KITCHEN ORDER (KOT) ***");
+
             // Center Align (ESC a 1)
             buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
             buffer.extend_from_slice(&[0x1B, 0x45, 0x01]); // Bold ON
-            buffer.extend_from_slice(&[0x1D, 0x21, 0x11]); // Double width + Double height
-            buffer.extend_from_slice(b"*** KITCHEN ORDER (KOT) ***\n");
+            buffer.extend_from_slice(&[0x1D, 0x21, 0x01]); // Double height (fits cleanly on 80mm & 58mm)
+            buffer.extend_from_slice(format!("{}\n", sanitize_escpos_text(kot_title)).as_bytes());
             buffer.extend_from_slice(&[0x1D, 0x21, 0x00]); // Normal size
             buffer.extend_from_slice(&[0x1B, 0x45, 0x00]); // Bold OFF
 
             // Left Align (ESC a 0)
             buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
-            buffer.extend_from_slice(b"------------------------------------------\n");
+            buffer.extend_from_slice(dash_line.as_bytes());
 
             // Large Table Identifier (Chefs must see this across kitchen)
             if let Some(table) = parsed["tableName"].as_str() {
                 buffer.extend_from_slice(&[0x1B, 0x45, 0x01]); // Bold ON
                 buffer.extend_from_slice(&[0x1D, 0x21, 0x11]); // Double size
-                buffer.extend_from_slice(format!("TABLE: {}\n", table).as_bytes());
+                buffer.extend_from_slice(format!("TABLE: {}\n", sanitize_escpos_text(table)).as_bytes());
                 buffer.extend_from_slice(&[0x1D, 0x21, 0x00]);
                 buffer.extend_from_slice(&[0x1B, 0x45, 0x00]);
             }
 
             if let Some(order_num) = parsed["orderNumber"].as_str() {
-                buffer.extend_from_slice(format!("ROUND / TOKEN: #{}\n", order_num).as_bytes());
+                buffer.extend_from_slice(format!("ROUND / TOKEN: #{}\n", sanitize_escpos_text(order_num)).as_bytes());
             } else if let Some(order_num_int) = parsed["orderNumber"].as_i64() {
                 buffer.extend_from_slice(format!("ROUND / TOKEN: #{}\n", order_num_int).as_bytes());
             }
 
             if let Some(order_type) = parsed["orderType"].as_str() {
-                buffer.extend_from_slice(format!("TYPE: {}\n", order_type).as_bytes());
+                buffer.extend_from_slice(format!("TYPE: {}\n", sanitize_escpos_text(order_type)).as_bytes());
             }
 
             if let Some(server) = parsed["serverName"].as_str() {
                 if !server.is_empty() {
-                    buffer.extend_from_slice(format!("CAPTAIN: {}\n", server).as_bytes());
+                    buffer.extend_from_slice(format!("CAPTAIN: {}\n", sanitize_escpos_text(server)).as_bytes());
                 }
             }
 
             if let Some(time) = parsed["timestamp"].as_str() {
-                buffer.extend_from_slice(format!("TIME: {}\n", time).as_bytes());
+                buffer.extend_from_slice(format!("TIME: {}\n", sanitize_escpos_text(time)).as_bytes());
             }
 
-            buffer.extend_from_slice(b"==========================================\n");
-            buffer.extend_from_slice(format!("{:<32} {:>8}\n", "ITEM", "QTY").as_bytes());
-            buffer.extend_from_slice(b"==========================================\n");
+            buffer.extend_from_slice(eq_line.as_bytes());
+            if is_58mm {
+                buffer.extend_from_slice(format!("{:<24} {:>7}\n", "ITEM", "QTY").as_bytes());
+            } else {
+                buffer.extend_from_slice(format!("{:<32} {:>8}\n", "ITEM", "QTY").as_bytes());
+            }
+            buffer.extend_from_slice(eq_line.as_bytes());
+
+            let kot_name_width = if is_58mm { 24 } else { 32 };
+            let kot_qty_width = if is_58mm { 7 } else { 8 };
 
             if let Some(items) = parsed["items"].as_array() {
                 for item in items {
@@ -325,31 +440,31 @@ pub mod commands {
                     // Bold & Double Height Item Name + Large Quantity
                     buffer.extend_from_slice(&[0x1B, 0x45, 0x01]);
                     buffer.extend_from_slice(&[0x1D, 0x21, 0x01]); // Double height
-                    let truncated_name = if name.len() > 28 { &name[..28] } else { name };
-                    buffer.extend_from_slice(format!("{:<28} {:>6}\n", truncated_name, qty).as_bytes());
+                    let truncated_name = truncate_escpos(name, kot_name_width);
+                    buffer.extend_from_slice(format!("{:<width$} {:>qwidth$}\n", truncated_name, qty, width = kot_name_width, qwidth = kot_qty_width).as_bytes());
                     buffer.extend_from_slice(&[0x1D, 0x21, 0x00]);
                     buffer.extend_from_slice(&[0x1B, 0x45, 0x00]);
 
                     if let Some(variant) = item["variant"].as_str() {
                         if !variant.is_empty() {
-                            buffer.extend_from_slice(format!("   Variant: {}\n", variant).as_bytes());
+                            buffer.extend_from_slice(format!("   Variant: {}\n", sanitize_escpos_text(variant)).as_bytes());
                         }
                     }
 
                     if let Some(notes) = item["notes"].as_str() {
                         if !notes.is_empty() {
                             buffer.extend_from_slice(&[0x1B, 0x45, 0x01]);
-                            buffer.extend_from_slice(format!("   >> NOTE: {}\n", notes).as_bytes());
+                            buffer.extend_from_slice(format!("   >> NOTE: {}\n", sanitize_escpos_text(notes)).as_bytes());
                             buffer.extend_from_slice(&[0x1B, 0x45, 0x00]);
                         }
                     }
                 }
             }
 
-            buffer.extend_from_slice(b"------------------------------------------\n");
+            buffer.extend_from_slice(dash_line.as_bytes());
             if let Some(cust) = parsed["customerName"].as_str() {
                 if !cust.is_empty() {
-                    buffer.extend_from_slice(format!("Guest: {}\n", cust).as_bytes());
+                    buffer.extend_from_slice(format!("Guest: {}\n", sanitize_escpos_text(cust)).as_bytes());
                 }
             }
 
@@ -370,7 +485,7 @@ pub mod commands {
             buffer.extend_from_slice(&[0x1B, 0x45, 0x01]);
             buffer.extend_from_slice(&[0x1D, 0x21, 0x11]);
             let rest_name = parsed["restaurantName"].as_str().unwrap_or("TABLETAPY");
-            buffer.extend_from_slice(rest_name.as_bytes());
+            buffer.extend_from_slice(sanitize_escpos_text(rest_name).as_bytes());
             buffer.push(b'\n');
 
             // Normal size
@@ -379,34 +494,34 @@ pub mod commands {
 
             if let Some(addr) = parsed["restaurantAddress"].as_str() {
                 if !addr.is_empty() {
-                    buffer.extend_from_slice(addr.as_bytes());
+                    buffer.extend_from_slice(sanitize_escpos_text(addr).as_bytes());
                     buffer.push(b'\n');
                 }
             }
 
             if let Some(phone) = parsed["restaurantPhone"].as_str() {
                 if !phone.is_empty() {
-                    buffer.extend_from_slice(format!("Ph: {}\n", phone).as_bytes());
+                    buffer.extend_from_slice(format!("Ph: {}\n", sanitize_escpos_text(phone)).as_bytes());
                 }
             }
 
             if let Some(gstin) = parsed["gstin"].as_str() {
                 if !gstin.is_empty() {
-                    buffer.extend_from_slice(format!("GSTIN: {}\n", gstin).as_bytes());
+                    buffer.extend_from_slice(format!("GSTIN: {}\n", sanitize_escpos_text(gstin)).as_bytes());
                 }
             }
 
             if let Some(fssai) = parsed["fssai"].as_str() {
                 if !fssai.is_empty() {
-                    buffer.extend_from_slice(format!("FSSAI: {}\n", fssai).as_bytes());
+                    buffer.extend_from_slice(format!("FSSAI: {}\n", sanitize_escpos_text(fssai)).as_bytes());
                 }
             }
 
-            buffer.extend_from_slice(b"------------------------------------------\n");
+            buffer.extend_from_slice(dash_line.as_bytes());
 
             let title = parsed["title"].as_str().unwrap_or(if chit_type == "TOKEN" { "TOKEN RECEIPT" } else { "TAX INVOICE" });
             buffer.extend_from_slice(&[0x1B, 0x45, 0x01]);
-            buffer.extend_from_slice(format!("*** {} ***\n", title).as_bytes());
+            buffer.extend_from_slice(format!("*** {} ***\n", sanitize_escpos_text(title)).as_bytes());
             buffer.extend_from_slice(&[0x1B, 0x45, 0x00]);
 
             // Left Align
@@ -414,29 +529,34 @@ pub mod commands {
 
             if let Some(table) = parsed["tableName"].as_str() {
                 buffer.extend_from_slice(&[0x1B, 0x45, 0x01]);
-                buffer.extend_from_slice(format!("TABLE: {}\n", table).as_bytes());
+                buffer.extend_from_slice(format!("TABLE: {}\n", sanitize_escpos_text(table)).as_bytes());
                 buffer.extend_from_slice(&[0x1B, 0x45, 0x00]);
             }
 
             if let Some(order_num) = parsed["orderNumber"].as_str() {
-                buffer.extend_from_slice(format!("TOKEN / INVOICE: #{}\n", order_num).as_bytes());
+                buffer.extend_from_slice(format!("TOKEN / INVOICE: #{}\n", sanitize_escpos_text(order_num)).as_bytes());
             } else if let Some(order_num_int) = parsed["orderNumber"].as_i64() {
                 buffer.extend_from_slice(format!("TOKEN / INVOICE: #{}\n", order_num_int).as_bytes());
             }
 
             if let Some(server) = parsed["serverName"].as_str() {
                 if !server.is_empty() {
-                    buffer.extend_from_slice(format!("Server: {}\n", server).as_bytes());
+                    buffer.extend_from_slice(format!("Server: {}\n", sanitize_escpos_text(server)).as_bytes());
                 }
             }
 
             if let Some(time) = parsed["timestamp"].as_str() {
-                buffer.extend_from_slice(format!("Date & Time: {}\n", time).as_bytes());
+                buffer.extend_from_slice(format!("Date & Time: {}\n", sanitize_escpos_text(time)).as_bytes());
             }
 
-            buffer.extend_from_slice(b"------------------------------------------\n");
-            buffer.extend_from_slice(format!("{:<24} {:>4} {:>12}\n", "ITEM", "QTY", "AMOUNT").as_bytes());
-            buffer.extend_from_slice(b"------------------------------------------\n");
+            buffer.extend_from_slice(dash_line.as_bytes());
+            let bill_name_width = if is_58mm { 15 } else { 24 };
+            let bill_qty_width = 4;
+            let bill_amt_width = if is_58mm { 11 } else { 12 };
+            buffer.extend_from_slice(
+                format!("{:<nw$} {:>qw$} {:>aw$}\n", "ITEM", "QTY", "AMOUNT", nw = bill_name_width, qw = bill_qty_width, aw = bill_amt_width).as_bytes()
+            );
+            buffer.extend_from_slice(dash_line.as_bytes());
 
             if let Some(items) = parsed["items"].as_array() {
                 for item in items {
@@ -447,14 +567,14 @@ pub mod commands {
                         price * (qty as f64)
                     });
 
-                    let truncated_name = if name.len() > 24 { &name[..24] } else { name };
+                    let truncated_name = truncate_escpos(name, bill_name_width);
                     buffer.extend_from_slice(
-                        format!("{:<24} {:>4} {:>12.2}\n", truncated_name, qty, total).as_bytes(),
+                        format!("{:<nw$} {:>qw$} {:>aw$.2}\n", truncated_name, qty, total, nw = bill_name_width, qw = bill_qty_width, aw = bill_amt_width).as_bytes(),
                     );
                 }
             }
 
-            buffer.extend_from_slice(b"------------------------------------------\n");
+            buffer.extend_from_slice(dash_line.as_bytes());
 
             // Right Align for Subtotal / Taxes / Grand Total
             buffer.extend_from_slice(&[0x1B, 0x61, 0x02]);
@@ -508,7 +628,9 @@ pub mod commands {
             }
 
             if let Some(mode) = parsed["paymentMode"].as_str() {
-                buffer.extend_from_slice(format!("Payment Mode: {}\n", mode).as_bytes());
+                if !mode.is_empty() {
+                    buffer.extend_from_slice(format!("Payment Mode: {}\n", sanitize_escpos_text(mode)).as_bytes());
+                }
             }
 
             if let Some(received) = parsed["amountReceived"].as_f64() {
@@ -524,33 +646,47 @@ pub mod commands {
 
             // Center Align for Footer
             buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
-            buffer.extend_from_slice(b"------------------------------------------\n");
+            buffer.extend_from_slice(dash_line.as_bytes());
             let footer = parsed["footerMessage"].as_str().unwrap_or("Thank you! Visit again.");
-            buffer.extend_from_slice(format!("{}\n", footer).as_bytes());
+            buffer.extend_from_slice(format!("{}\n", sanitize_escpos_text(footer)).as_bytes());
             buffer.extend_from_slice(b"Powered by TableTapy\n\n\n\n");
 
             // Paper Cut (GS V 65 0)
             buffer.extend_from_slice(&[0x1D, 0x56, 0x41, 0x00]);
 
-            // Cash drawer kick pulse (ESC p 0 25 250)
-            buffer.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]);
+            // Conditional cash drawer kick pulse (ESC p 0 25 250) — only on CASH payments
+            let mode_upper = parsed["paymentMode"].as_str().unwrap_or("").to_uppercase();
+            let cash_received = parsed["amountReceived"].as_f64().unwrap_or(0.0);
+            let is_cash_payment = mode_upper.is_empty() || mode_upper.contains("CASH") || cash_received > 0.0;
+            if is_cash_payment {
+                buffer.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]);
+            }
         }
 
         Ok(buffer)
     }
 
-    /// Formats a complete ESC/POS thermal chit and prints silently via Windows Spooler
+    /// Formats a complete ESC/POS thermal chit and prints silently via Windows Spooler (Non-blocking)
     #[tauri::command]
-    pub fn print_receipt(printer_name: String, chit_json: String) -> Result<bool, String> {
+    pub async fn print_receipt(
+        printer_name: String,
+        chit_json: String,
+        copies: Option<u32>,
+    ) -> Result<bool, String> {
         let buffer = build_escpos_buffer(&chit_json)?;
-        print_raw_escpos(printer_name, buffer)
+        print_raw_escpos(printer_name, buffer, copies).await
     }
 
-    /// Formats a complete ESC/POS thermal chit and prints silently via Kitchen KOT Network IP Socket
+    /// Formats a complete ESC/POS thermal chit and prints silently via Kitchen KOT Network IP Socket (Non-blocking)
     #[tauri::command]
-    pub fn print_network_receipt(ip: String, port: u16, chit_json: String) -> Result<bool, String> {
+    pub async fn print_network_receipt(
+        ip: String,
+        port: u16,
+        chit_json: String,
+        copies: Option<u32>,
+    ) -> Result<bool, String> {
         let buffer = build_escpos_buffer(&chit_json)?;
-        print_network_escpos(ip, port, buffer)
+        print_network_escpos(ip, port, buffer, copies).await
     }
 }
 

@@ -10,9 +10,19 @@ function textBytes(str: string): number[] {
     if (code <= 127) {
       bytes.push(code);
     } else {
-      // Approximate unicode symbols to ASCII for thermal paper
-      if (str[i] === '₹') {
+      const ch = str[i];
+      if (ch === '₹') {
         bytes.push(0x52, 0x73, 0x2E, 0x20); // "Rs. "
+      } else if (ch === '—' || ch === '–' || ch === '−') {
+        bytes.push(0x2D); // '-'
+      } else if (ch === '•' || ch === '·') {
+        bytes.push(0x2A); // '*'
+      } else if (ch === '×') {
+        bytes.push(0x78); // 'x'
+      } else if (ch === '’' || ch === '‘') {
+        bytes.push(0x27); // '\''
+      } else if (ch === '“' || ch === '”') {
+        bytes.push(0x22); // '"'
       } else {
         bytes.push(0x3F); // '?'
       }
@@ -28,24 +38,33 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
   bytes.push(0x1B, 0x40);
 
   const isKot = chit.type === 'KOT';
+  const is58mm = (chit.paperWidth || '80MM').toUpperCase() === '58MM';
+  const dashLine = is58mm
+    ? "--------------------------------\n"
+    : "------------------------------------------\n";
+  const eqLine = is58mm
+    ? "================================\n"
+    : "==========================================\n";
 
   if (isKot) {
     // ─────────────────────────────────────────────────────────────
     // KITCHEN ORDER TICKET (KOT) LAYOUT (HIGH VISIBILITY FOR CHEF)
     // ─────────────────────────────────────────────────────────────
+    const kotTitle = (chit.title || '').trim() || '*** KITCHEN ORDER (KOT) ***';
+
     // Center Align (ESC a 1)
     bytes.push(0x1B, 0x61, 0x01);
     bytes.push(0x1B, 0x45, 0x01); // Bold ON
-    bytes.push(0x1D, 0x21, 0x11); // Double width + Double height
-    bytes.push(...textBytes("*** KITCHEN ORDER (KOT) ***\n"));
+    bytes.push(0x1D, 0x21, 0x01); // Double height (fits cleanly on 80mm & 58mm)
+    bytes.push(...textBytes(`${kotTitle}\n`));
     bytes.push(0x1D, 0x21, 0x00); // Normal size
     bytes.push(0x1B, 0x45, 0x00); // Bold OFF
 
     // Left Align (ESC a 0)
     bytes.push(0x1B, 0x61, 0x00);
-    bytes.push(...textBytes("------------------------------------------\n"));
+    bytes.push(...textBytes(dashLine));
 
-    // Table Name (Double Height + Bold)
+    // Table Name (Double Size + Bold)
     if (chit.tableName) {
       bytes.push(0x1B, 0x45, 0x01);
       bytes.push(0x1D, 0x21, 0x11);
@@ -70,14 +89,17 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
       bytes.push(...textBytes(`TIME: ${chit.timestamp}\n`));
     }
 
-    bytes.push(...textBytes("==========================================\n"));
-    bytes.push(...textBytes("ITEM                                QTY   \n"));
-    bytes.push(...textBytes("==========================================\n"));
+    bytes.push(...textBytes(eqLine));
+    bytes.push(...textBytes(is58mm ? "ITEM                     QTY   \n" : "ITEM                                QTY   \n"));
+    bytes.push(...textBytes(eqLine));
+
+    const kotNameWidth = is58mm ? 24 : 28;
+    const kotQtyWidth = is58mm ? 7 : 6;
 
     for (const item of chit.items || []) {
-      const name = (item.name || 'Item').slice(0, 28);
-      const paddedName = name.padEnd(28, ' ');
-      const qtyStr = String(item.quantity || 1).padStart(6, ' ');
+      const name = (item.name || 'Item').slice(0, kotNameWidth);
+      const paddedName = name.padEnd(kotNameWidth, ' ');
+      const qtyStr = String(item.quantity || 1).padStart(kotQtyWidth, ' ');
 
       bytes.push(0x1B, 0x45, 0x01); // Bold ON
       bytes.push(0x1D, 0x21, 0x01); // Double height
@@ -96,7 +118,7 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
       }
     }
 
-    bytes.push(...textBytes("------------------------------------------\n"));
+    bytes.push(...textBytes(dashLine));
     if (chit.customerName) {
       bytes.push(...textBytes(`Guest: ${chit.customerName}\n`));
     }
@@ -139,7 +161,7 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
       bytes.push(...textBytes(`FSSAI: ${chit.fssai}\n`));
     }
 
-    bytes.push(...textBytes("------------------------------------------\n"));
+    bytes.push(...textBytes(dashLine));
 
     const title = chit.title || (chit.type === 'TOKEN' ? 'TOKEN RECEIPT' : 'TAX INVOICE');
     bytes.push(0x1B, 0x45, 0x01);
@@ -167,20 +189,23 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
       bytes.push(...textBytes(`Date & Time: ${chit.timestamp}\n`));
     }
 
-    bytes.push(...textBytes("------------------------------------------\n"));
-    bytes.push(...textBytes("ITEM                     QTY        AMOUNT\n"));
-    bytes.push(...textBytes("------------------------------------------\n"));
+    bytes.push(...textBytes(dashLine));
+    bytes.push(...textBytes(is58mm ? "ITEM             QTY      AMOUNT\n" : "ITEM                     QTY        AMOUNT\n"));
+    bytes.push(...textBytes(dashLine));
+
+    const billNameWidth = is58mm ? 15 : 24;
+    const billAmtWidth = is58mm ? 11 : 12;
 
     for (const item of chit.items || []) {
-      const name = (item.name || 'Item').slice(0, 24);
-      const paddedName = name.padEnd(24, ' ');
+      const name = (item.name || 'Item').slice(0, billNameWidth);
+      const paddedName = name.padEnd(billNameWidth, ' ');
       const qtyStr = String(item.quantity || 1).padStart(4, ' ');
       const totalNum = item.total ?? ((item.price || 0) * (item.quantity || 1));
-      const amountStr = totalNum.toFixed(2).padStart(12, ' ');
+      const amountStr = totalNum.toFixed(2).padStart(billAmtWidth, ' ');
       bytes.push(...textBytes(`${paddedName} ${qtyStr} ${amountStr}\n`));
     }
 
-    bytes.push(...textBytes("------------------------------------------\n"));
+    bytes.push(...textBytes(dashLine));
 
     // Right Align for Subtotal / Taxes / Grand Total
     bytes.push(0x1B, 0x61, 0x02);
@@ -235,7 +260,7 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
 
     // Center Align for Footer
     bytes.push(0x1B, 0x61, 0x01);
-    bytes.push(...textBytes("------------------------------------------\n"));
+    bytes.push(...textBytes(dashLine));
     bytes.push(...textBytes(`${chit.footerMessage || 'Thank you! Visit again.'}\n`));
     bytes.push(...textBytes("Powered by TableTapy\n\n\n\n"));
 
@@ -243,7 +268,11 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
     bytes.push(0x1D, 0x56, 0x41, 0x00);
 
     // Cash drawer kick pulse (ESC p 0 25 250)
-    bytes.push(0x1B, 0x70, 0x00, 0x19, 0xFA);
+    // Only kick cash drawer open when payment was made in CASH or cash was tendered
+    const isCashPayment = !chit.paymentMode || chit.paymentMode.toUpperCase().includes('CASH') || Boolean(chit.amountReceived && chit.amountReceived > 0);
+    if (isCashPayment) {
+      bytes.push(0x1B, 0x70, 0x00, 0x19, 0xFA);
+    }
   }
 
   return Buffer.from(bytes);
