@@ -30,7 +30,9 @@ import { generateSessionId, extractSessionId, attachSessionToNote } from "@/util
 
 import { generateTablePin, getTableSessionSeed, normalizeTableIdentifier, resolveTablePinAndSeed } from "@/utils/tableSessionPin";
 
-import { extractVariantsFromDescription } from "@/utils/menuItemVariants";
+import { extractDishImageUrl, extractVariantsFromDescription } from "@/utils/menuItemVariants";
+
+import { evaluateRestaurantAccount } from "@/utils/accountGate";
 
 import {
 
@@ -52,6 +54,7 @@ import {
 
 } from "@/utils/tax";
 import { SyncBus } from "@/utils/syncBus";
+import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 
 function readCookieValue(name: string): string | null {
   if (typeof document === 'undefined') return null;
@@ -575,51 +578,169 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-  const handleCallWaiter = () => {
+  const handleCallWaiter = async () => {
 
     if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([40, 60, 40]);
 
     setIsWaiterCalled(true);
 
-    setOrderToast(`🛎️ Staff notified! A captain is heading to Table ${locationName}.`);
-
-    setTimeout(() => setOrderToast(null), 5000);
 
 
+    const targetRestId = restDataRef.current?.id;
+
+    const payload = {
+
+      tableNo: locationName,
+
+      tableName: locationName,
+
+      locationId: locationIdRef.current || locationId || '',
+
+      customerName: customerName || 'Table Guest',
+
+      customerPhone: customerPhone || '',
+
+      timestamp: Date.now()
+
+    };
+
+
+
+    let delivered = false;
+
+
+
+    // 1. Broadcast on per-table channel (if connected)
 
     if (channelRef.current) {
 
-      channelRef.current.send({
+      try {
 
-        type: 'broadcast',
+        const res = await channelRef.current.send({
 
-        event: 'call_waiter',
+          type: 'broadcast',
 
-        payload: {
+          event: 'call_waiter',
 
-          tableNo: locationName,
+          payload
 
-          tableName: locationName,
+        });
 
-          customerName: customerName || 'Table Guest',
+        if (res === 'ok') delivered = true;
 
-          customerPhone: customerPhone || '',
-
-          timestamp: Date.now()
-
-        }
-
-      }).catch(() => {});
+      } catch {}
 
     }
 
 
 
-    setTimeout(() => {
+    // 2. Broadcast directly to restaurant-wide Captain stream
+
+    if (targetRestId) {
+
+      try {
+
+        const capStreamTopic = `captain_stream_${targetRestId}`;
+
+        const capCh = supabase.channel(capStreamTopic, {
+
+          config: { broadcast: { ack: true, self: false } }
+
+        });
+
+        const capSent = await new Promise<boolean>((resolve) => {
+
+          const timeout = setTimeout(() => {
+
+            try { supabase.removeChannel(capCh); } catch {}
+
+            resolve(false);
+
+          }, 4000);
+
+          capCh.subscribe(async (status: string) => {
+
+            if (status === 'SUBSCRIBED') {
+
+              try {
+
+                const sendRes = await capCh.send({
+
+                  type: 'broadcast',
+
+                  event: 'call_waiter',
+
+                  payload
+
+                });
+
+                clearTimeout(timeout);
+
+                setTimeout(() => {
+
+                  try { supabase.removeChannel(capCh); } catch {}
+
+                }, 600);
+
+                resolve(sendRes === 'ok');
+
+              } catch {
+
+                clearTimeout(timeout);
+
+                try { supabase.removeChannel(capCh); } catch {}
+
+                resolve(false);
+
+              }
+
+            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+
+              clearTimeout(timeout);
+
+              try { supabase.removeChannel(capCh); } catch {}
+
+              resolve(false);
+
+            }
+
+          });
+
+        });
+
+        if (capSent) delivered = true;
+
+      } catch {}
+
+    }
+
+
+
+    if (delivered) {
+
+      setOrderToast(`🛎️ Staff notified! A captain is heading to Table ${locationName}.`);
+
+    } else {
 
       setIsWaiterCalled(false);
 
-    }, 30000);
+      setOrderToast(`⚠️ Could not reach staff terminal. Please check your connection or signal a nearby captain.`);
+
+    }
+
+    setTimeout(() => setOrderToast(null), 5000);
+
+
+
+    if (delivered) {
+
+      setTimeout(() => {
+
+        setIsWaiterCalled(false);
+
+      }, 30000);
+
+    }
 
   };
 
@@ -1137,6 +1258,20 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         if (!rest || !loc) {
 
           setError("Invalid QR Code: Table or Menu not found.");
+
+          setLoading(false);
+
+          return;
+
+        }
+
+
+
+        const acctGate = evaluateRestaurantAccount(rest);
+
+        if (acctGate.isLocked) {
+
+          setError("Online ordering is temporarily paused for this restaurant. Please order directly with a staff member.");
 
           setLoading(false);
 
@@ -2281,6 +2416,136 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 }
 
+                if (payload.new) {
+
+                  setTheme((prev: any) => ({
+
+                    ...prev,
+
+                    ...(payload.new.card_style ? { card_style: payload.new.card_style } : {}),
+
+                    ...(payload.new.menu_layout ? { menu_layout: payload.new.menu_layout } : {}),
+
+                    ...(payload.new.primary_color ? { primary_color: payload.new.primary_color } : {}),
+
+                  }));
+
+                }
+
+              }
+
+            )
+
+            .on(
+
+              'postgres_changes',
+
+              {
+
+                event: '*',
+
+                schema: 'public',
+
+                table: 'menu_items_v2',
+
+                filter: `restaurant_id=eq.${rest.id}`
+
+              },
+
+              (payload: any) => {
+
+                const mapCloudDish = (d: any): MenuItem => {
+
+                  const { cleanDescription, config } = extractVariantsFromDescription(d.description, Number(d.base_price || 0));
+
+                  return {
+
+                    id: d.id,
+
+                    name: d.name,
+
+                    desc: cleanDescription,
+
+                    description: cleanDescription,
+
+                    basePrice: Number(d.base_price || 0),
+
+                    img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
+
+                    category: d.category,
+
+                    badge: d.badge || null,
+
+                    dietary: d.dietary,
+
+                    isVeg: d.is_veg,
+
+                    variantsConfig: config,
+
+                  };
+
+                };
+
+                if (payload.eventType === 'DELETE') {
+
+                  const deletedId = payload.old?.id;
+
+                  if (!deletedId) return;
+
+                  setItems((prev) => prev.filter((it) => it.id !== deletedId));
+
+                  setAllItems((prev) => prev.filter((it) => it.id !== deletedId));
+
+                  return;
+
+                }
+
+                const row = payload.new;
+
+                if (!row) return;
+
+                if (row.is_available === false) {
+
+                  setItems((prev) => prev.filter((it) => it.id !== row.id));
+
+                  setAllItems((prev) => prev.filter((it) => it.id !== row.id));
+
+                  return;
+
+                }
+
+                const mappedDish = mapCloudDish(row);
+
+                setItems((prev) => {
+
+                  const exists = prev.some((it) => it.id === mappedDish.id);
+
+                  const next = exists
+
+                    ? prev.map((it) => (it.id === mappedDish.id ? { ...mappedDish, badge: it.badge || mappedDish.badge } : it))
+
+                    : [...prev, mappedDish];
+
+                  setCategories(['ALL', ...Array.from(new Set(next.map((m) => m.category)))]);
+
+                  return next;
+
+                });
+
+                setAllItems((prev) => {
+
+                  if (prev.length === 0) return prev;
+
+                  const exists = prev.some((it) => it.id === mappedDish.id);
+
+                  return exists
+
+                    ? prev.map((it) => (it.id === mappedDish.id ? mappedDish : it))
+
+                    : [...prev, mappedDish];
+
+                });
+
               }
 
             )
@@ -2519,7 +2784,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               isVeg: d.is_veg,
 
-              img: d.img_url,
+              img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
 
               variantsConfig: config,
 
@@ -2601,7 +2866,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 basePrice: Number(d.base_price || 0),
 
-                img: d.img_url,
+                img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
 
                 category: d.category,
 

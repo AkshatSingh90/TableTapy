@@ -6,7 +6,7 @@ import { Menu, X } from "lucide-react";
 import { FounderDemoDialog } from "@/components/home/FounderDemoDialog";
 
 const links = [
-  ["QR menu", "#qr-menu"], ["Rewards", "#loyalty"], ["Pricing", "#pricing"],
+  ["QR menu", "/#qr-menu"], ["Rewards", "/#loyalty"], ["Pricing", "/#pricing"],
 ];
 
 export function HomeNavbar() {

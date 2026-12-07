@@ -22,6 +22,11 @@ import {
 } from "@/utils/audioAlerts";
 import { generateSessionId, extractSessionId, attachSessionToNote, extractUserNote } from "@/utils/orderSession";
 import { generateTablePin, getTableSessionSeed, normalizeTableIdentifier, resolveTablePinAndSeed } from "@/utils/tableSessionPin";
+import { parseConfigFromRestaurant, calculateBillTaxes, RestaurantConfig, DEFAULT_RESTAURANT_CONFIG } from "@/utils/tax";
+import { evaluateRestaurantAccount } from "@/utils/accountGate";
+import { logOrderAuditEvent } from "@/utils/auditLogger";
+import { buildTaggedDescription, extractDishImageUrl, getDefaultVariantsConfig } from "@/utils/menuItemVariants";
+import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 
 interface StaffMember {
   id: string;
@@ -30,6 +35,62 @@ interface StaffMember {
   phone?: string;
   assigned_tables?: string[]; // e.g. ['ALL'] or ['Table 01', 'Table 02']
 }
+
+const isMockStaffRecord = (s: any) =>
+  s.id === 'stf_1' || s.id === 'stf_2' || s.id === 'stf_3' || s.id === 'stf_4' || s.id === 'stf_5' ||
+  s.name === 'Rahul Sharma' || s.name === 'Vikram Singh' || s.name === 'Amit Patel' || s.name === 'Suresh Kumar' || s.name === 'Manager on Duty';
+
+const extractConfiguredPin = (rest: { id?: string; bg_pattern?: string | null }): string => {
+  if (rest?.bg_pattern && rest.bg_pattern.includes('PIN:')) {
+    return rest.bg_pattern.split('PIN:')[1].split('|')[0].trim();
+  }
+  if (typeof window !== 'undefined' && rest?.id) {
+    const localPin = localStorage.getItem(`tabletapy_staff_pin_${rest.id}`);
+    if (localPin) return localPin.trim();
+  }
+  return '1234';
+};
+
+const extractTableIdMarker = (note?: string | null): string | null => {
+  if (!note) return null;
+  const match = note.match(/\[tid:([^\]]+)\]/i);
+  return match ? match[1].trim() : null;
+};
+
+const matchesTableOrder = (order: { table_no?: string; note?: string | null }, tableName: string, tableId?: string): boolean => {
+  if (tableId && order.note) {
+    const tid = extractTableIdMarker(order.note);
+    if (tid) return tid === tableId;
+  }
+  const orderNorm = normalizeTableIdentifier(order.table_no || '');
+  const targetNorm = normalizeTableIdentifier(tableName);
+  return Boolean(orderNorm && targetNorm && orderNorm === targetNorm);
+};
+
+const isTableAssignedToStaff = (staff: StaffMember | null, tableName: string): boolean => {
+  if (!staff || staff.role === 'CAPTAIN' || !staff.assigned_tables || staff.assigned_tables.length === 0 || staff.assigned_tables.includes('ALL')) {
+    return true;
+  }
+  const targetNorm = normalizeTableIdentifier(tableName);
+  return staff.assigned_tables.some(assigned => normalizeTableIdentifier(assigned) === targetNorm);
+};
+
+const getCleanTableTopic = (tableName: string): string => {
+  return (tableName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+};
+
+const calculateOrdersItemsTotal = (items: any[], config: RestaurantConfig): number => {
+  const subtotal = (items || []).reduce((sum, it) => {
+    const unitPrice = Number(it?.price ?? it?.item?.basePrice ?? 0);
+    const qty = Number(it?.quantity ?? 1);
+    return sum + unitPrice * qty;
+  }, 0);
+  return calculateBillTaxes({
+    subtotal,
+    isDineIn: true,
+    settings: config.taxSettings,
+  }).grandTotal;
+};
 
 interface OrderItem {
   item: { id?: string; name: string; basePrice?: number; category?: string };
@@ -77,9 +138,11 @@ export default function CaptainAppPage() {
   const [authLoading, setAuthLoading] = useState(false);
 
   // Active Session State
-  const [restaurant, setRestaurant] = useState<{ id: string; name: string; slug: string } | null>(null);
+  const [restaurant, setRestaurant] = useState<{ id: string; name: string; slug: string; bg_pattern?: string | null; bg_image?: any } | null>(null);
+  const [restaurantConfig, setRestaurantConfig] = useState<RestaurantConfig>(DEFAULT_RESTAURANT_CONFIG);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [activeStaff, setActiveStaff] = useState<StaffMember | null>(null);
+  const recentWaiterCallRef = React.useRef<Record<string, number>>({});
 
   // Operations Data
   const [tables, setTables] = useState<LocationTable[]>([]);
@@ -103,6 +166,13 @@ export default function CaptainAppPage() {
   const [orderCart, setOrderCart] = useState<Array<{ item: any; count: number; course?: 'STARTER' | 'MAIN' | 'BEVERAGE' | 'DESSERT'; note?: string }>>([]);
   const [menuSearch, setMenuSearch] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [showQuickDishForm, setShowQuickDishForm] = useState(false);
+  const [quickDishName, setQuickDishName] = useState('');
+  const [quickDishPrice, setQuickDishPrice] = useState('');
+  const [quickDishCategory, setQuickDishCategory] = useState('Main Course');
+  const [quickDishVeg, setQuickDishVeg] = useState(true);
+  const [creatingQuickDish, setCreatingQuickDish] = useState(false);
+  const [quickDishError, setQuickDishError] = useState('');
   
   // Guest details state for order placement
   const [guestNameInput, setGuestNameInput] = useState('');
@@ -175,6 +245,7 @@ export default function CaptainAppPage() {
   const [captainCancelConfirm, setCaptainCancelConfirm] = useState<{
     round: TableOrder;
     itemName: string;
+    itemIndex?: number;
     currentCount: number;
     isCooking: boolean;
   } | null>(null);
@@ -209,22 +280,138 @@ export default function CaptainAppPage() {
     } catch {}
   };
 
-  // Check saved login in localStorage on load
+  const fetchScopedStaffRoster = async (restId: string): Promise<StaffMember[]> => {
+    const { data: staffData } = await supabase
+      .from('inventory_items')
+      .select('id, name, restaurant_id')
+      .eq('restaurant_id', restId)
+      .eq('category', 'STAFF_ROSTER');
+
+    let dynamicRoster: StaffMember[] = [];
+    if (staffData && staffData.length > 0) {
+      dynamicRoster = staffData
+        .map((item: any) => {
+          let metadata: any = {};
+          try {
+            if (item.name && item.name.startsWith('STAFF:')) {
+              metadata = JSON.parse(item.name.replace('STAFF:', ''));
+            }
+          } catch {}
+          return {
+            id: item.id,
+            name: metadata.name || (item.name || '').replace('STAFF:', ''),
+            role: (metadata.role || 'CAPTAIN') as StaffMember['role'],
+            phone: metadata.phone || '',
+            assigned_tables: metadata.assigned_tables || ['ALL'],
+            restaurant_id: item.restaurant_id || metadata.restaurant_id || null,
+          };
+        })
+        .filter((s: any) => s.restaurant_id === restId && !isMockStaffRecord(s));
+    }
+
+    return dynamicRoster;
+  };
+
+  // Restore saved session ONLY after verifying PIN & active staff status against Supabase
   useEffect(() => {
-    try {
-      const savedRest = localStorage.getItem('tabletapy_captain_restaurant');
-      const savedStaff = localStorage.getItem('tabletapy_captain_staff');
-      if (savedRest) {
+    let cancelled = false;
+
+    const restoreAndVerifySession = async () => {
+      try {
+        const savedRest = localStorage.getItem('tabletapy_captain_restaurant');
+        const savedStaff = localStorage.getItem('tabletapy_captain_staff');
+        const savedPin = localStorage.getItem('tabletapy_captain_pin');
+
+        if (!savedRest || !savedPin) {
+          localStorage.removeItem('tabletapy_captain_staff');
+          localStorage.removeItem('tabletapy_captain_restaurant');
+          localStorage.removeItem('tabletapy_captain_pin');
+          return;
+        }
+
         const parsedRest = JSON.parse(savedRest);
-        setRestaurant(parsedRest);
+        if (!parsedRest?.id) {
+          localStorage.removeItem('tabletapy_captain_staff');
+          localStorage.removeItem('tabletapy_captain_restaurant');
+          localStorage.removeItem('tabletapy_captain_pin');
+          return;
+        }
+
+        const { data: liveRest, error: restErr } = await supabase
+          .from('restaurants')
+          .select('*')
+          .eq('id', parsedRest.id)
+          .maybeSingle();
+
+        if (cancelled) return;
+
+        if (restErr || !liveRest) {
+          localStorage.removeItem('tabletapy_captain_staff');
+          localStorage.removeItem('tabletapy_captain_restaurant');
+          localStorage.removeItem('tabletapy_captain_pin');
+          setStep('LOGIN');
+          return;
+        }
+
+        const acctGate = evaluateRestaurantAccount(liveRest);
+        if (acctGate.isLocked) {
+          localStorage.removeItem('tabletapy_captain_staff');
+          localStorage.removeItem('tabletapy_captain_restaurant');
+          localStorage.removeItem('tabletapy_captain_pin');
+          setLoginError(acctGate.reason);
+          setStep('LOGIN');
+          return;
+        }
+
+        const configuredPin = extractConfiguredPin(liveRest);
+        if (savedPin.trim() !== configuredPin) {
+          localStorage.removeItem('tabletapy_captain_staff');
+          localStorage.removeItem('tabletapy_captain_restaurant');
+          localStorage.removeItem('tabletapy_captain_pin');
+          setLoginError('Captain PIN was changed by the manager. Please sign in with the new PIN.');
+          setStep('LOGIN');
+          return;
+        }
+
+        setRestaurant(liveRest);
+        setRestaurantConfig(parseConfigFromRestaurant(liveRest));
+        localStorage.setItem('tabletapy_captain_restaurant', JSON.stringify(liveRest));
+
+        let roster = await fetchScopedStaffRoster(liveRest.id);
+        if (cancelled) return;
+
+        if (roster.length === 0) {
+          roster = [{ id: 'shift_lead', name: 'Shift Lead / Floor Staff', role: 'CAPTAIN', assigned_tables: ['ALL'] }];
+        }
+        setStaffList(roster);
+
         if (savedStaff) {
-          setActiveStaff(JSON.parse(savedStaff));
-          setStep('APP');
+          const parsedStaff: StaffMember = JSON.parse(savedStaff);
+          const matchedLiveStaff = roster.find(s => s.id === parsedStaff.id);
+          if (matchedLiveStaff) {
+            setActiveStaff(matchedLiveStaff);
+            localStorage.setItem('tabletapy_captain_staff', JSON.stringify(matchedLiveStaff));
+            setStep('APP');
+          } else {
+            localStorage.removeItem('tabletapy_captain_staff');
+            setActiveStaff(null);
+            setStep('SELECT_STAFF');
+          }
         } else {
           setStep('SELECT_STAFF');
         }
+      } catch {
+        localStorage.removeItem('tabletapy_captain_staff');
+        localStorage.removeItem('tabletapy_captain_restaurant');
+        localStorage.removeItem('tabletapy_captain_pin');
+        if (!cancelled) setStep('LOGIN');
       }
-    } catch {}
+    };
+
+    restoreAndVerifySession();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // When restaurant is authenticated, load tables, active orders, and menu items
@@ -232,24 +419,58 @@ export default function CaptainAppPage() {
     if (!restaurant?.id) return;
 
     let orderChannel: any = null;
-
     let presenceChannels: any[] = [];
+    let cleanupWindowListeners: (() => void) | null = null;
+    let isUnmounted = false;
 
-    // Helper to monitor guest presence on tables
+    const handleIncomingWaiterCall = (payload: any) => {
+      if (!payload?.tableNo) return;
+      const tableNo = String(payload.tableNo);
+      const callerName = (payload.customerName || '').trim();
+      const callerPhone = (payload.customerPhone || '').trim();
+      const dedupeKey = `${getCleanTableTopic(tableNo)}_${callerPhone || callerName || 'guest'}`;
+      const now = Date.now();
+      if (recentWaiterCallRef.current[dedupeKey] && now - recentWaiterCallRef.current[dedupeKey] < 2500) {
+        return;
+      }
+      recentWaiterCallRef.current[dedupeKey] = now;
+
+      const callerLabel = callerName && callerName !== 'Table Guest'
+        ? `${callerName}${callerPhone ? ` (${callerPhone})` : ''}`
+        : callerPhone
+        ? `Guest (${callerPhone})`
+        : 'Guest';
+
+      const msg = `🔔 Table ${tableNo}: ${callerLabel} called for waiter assistance!`;
+      setBellNotice(msg);
+      setActiveIncomingAlert({
+        id: `waiter_${tableNo}_${now}`,
+        type: 'WAITER_CALL',
+        tableName: tableNo,
+        message: `Waiter Called to Table ${tableNo}${callerName && callerName !== 'Table Guest' ? ` · ${callerName}` : ''}!`,
+        subtext: `${callerLabel} is requesting staff assistance at Table ${tableNo}. Please attend promptly.`,
+        timestamp: new Date()
+      });
+      playFoodReadyBell(soundEnabled);
+      triggerHaptic([300, 100, 300]);
+      setTimeout(() => setBellNotice(null), 8000);
+    };
+
+    // Helper to monitor guest presence and table-scoped waiter calls
     const setupTablePresenceListeners = (tblList: LocationTable[]) => {
       tblList.forEach(tbl => {
         try {
-          const chName = `table_session_${restaurant.id}_${encodeURIComponent(tbl.name)}`;
+          const cleanTable = getCleanTableTopic(tbl.name);
+          const chName = `table_session_${restaurant.id}_${cleanTable}`;
           const ch = supabase.channel(chName, {
             config: {
               broadcast: { ack: false, self: false },
-              presence: { key: `captain_${tbl.name}` }
+              presence: { key: `captain_${tbl.id || cleanTable}` }
             }
           });
 
           ch.on('presence', { event: 'sync' }, () => {
             const state = ch.presenceState();
-            // Count guests connected (excluding captain oneself)
             const guestKeys = Object.keys(state).filter(k => !k.startsWith('captain_'));
             setActiveBrowsingTables(prev => {
               if (guestKeys.length > 0) {
@@ -260,7 +481,14 @@ export default function CaptainAppPage() {
                 return updated;
               }
             });
-          }).subscribe();
+          })
+          .on('broadcast', { event: 'call_waiter' }, ({ payload }: any) => {
+            handleIncomingWaiterCall({
+              ...(payload || {}),
+              tableNo: payload?.tableNo || tbl.name
+            });
+          })
+          .subscribe();
 
           presenceChannels.push(ch);
         } catch {}
@@ -268,6 +496,18 @@ export default function CaptainAppPage() {
     };
 
     const loadAppData = async () => {
+      // 0. Ensure latest tax & QR config is loaded from restaurants
+      try {
+        const { data: liveRestCfg } = await supabase
+          .from('restaurants')
+          .select('*')
+          .eq('id', restaurant.id)
+          .maybeSingle();
+        if (liveRestCfg && !isUnmounted) {
+          setRestaurantConfig(parseConfigFromRestaurant(liveRestCfg));
+        }
+      } catch {}
+
       // 1. Load Tables for this restaurant (or any linked restaurant locations)
       let foundTables: LocationTable[] = [];
 
@@ -325,9 +565,35 @@ export default function CaptainAppPage() {
         setMenuItems(scopedMenu);
       }
 
-      // 4. Real-time Subscription for Kitchen, Tables & Locations status updates
+      // 4. Real-time Subscription for Kitchen, Tables, Menu & Locations status updates
       orderChannel = supabase
         .channel(`captain_stream_${restaurant.id}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'menu_items_v2', filter: `restaurant_id=eq.${restaurant.id}` }, (payload: any) => {
+          if (payload.eventType === 'INSERT') {
+            const newItem = payload.new;
+            if (newItem && newItem.is_available !== false) {
+              setMenuItems(prev => {
+                if (prev.some(m => m.id === newItem.id)) return prev;
+                return [...prev, newItem].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+              });
+            }
+          } else if (payload.eventType === 'UPDATE') {
+            const updatedItem = payload.new;
+            if (!updatedItem) return;
+            setMenuItems(prev => {
+              if (updatedItem.is_available === false) {
+                return prev.filter(m => m.id !== updatedItem.id);
+              }
+              const exists = prev.some(m => m.id === updatedItem.id);
+              const next = exists
+                ? prev.map(m => (m.id === updatedItem.id ? updatedItem : m))
+                : [...prev, updatedItem];
+              return next.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+            });
+          } else if (payload.eventType === 'DELETE') {
+            setMenuItems(prev => prev.filter(m => m.id !== payload.old?.id));
+          }
+        })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'locations', filter: `restaurant_id=eq.${restaurant.id}` }, payload => {
           if (payload.eventType === 'INSERT') {
             const newLoc = payload.new as LocationTable;
@@ -520,37 +786,82 @@ export default function CaptainAppPage() {
           }
         })
         .on('broadcast', { event: 'call_waiter' }, ({ payload }: any) => {
-          if (payload?.tableNo) {
-            const msg = `🔔 Table ${payload.tableNo}: Guest called for waiter assistance!`;
-            setBellNotice(msg);
-            setActiveIncomingAlert({
-              id: `waiter_${payload.tableNo}_${Date.now()}`,
-              type: 'WAITER_CALL',
-              tableName: payload.tableNo,
-              message: `Waiter Called to Table ${payload.tableNo}!`,
-              subtext: `Guest is requesting staff assistance at Table ${payload.tableNo}. Please attend promptly.`,
-              timestamp: new Date()
-            });
-            playFoodReadyBell(soundEnabled);
-            triggerHaptic([300, 100, 300]);
-            setTimeout(() => setBellNotice(null), 8000);
+          handleIncomingWaiterCall(payload);
+        })
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'restaurants', filter: `id=eq.${restaurant.id}` }, payload => {
+          const updatedRest = payload.new as any;
+          if (!updatedRest) return;
+          setRestaurantConfig(parseConfigFromRestaurant(updatedRest));
+          const acctGate = evaluateRestaurantAccount(updatedRest);
+          if (acctGate.isLocked) {
+            localStorage.removeItem('tabletapy_captain_staff');
+            localStorage.removeItem('tabletapy_captain_restaurant');
+            localStorage.removeItem('tabletapy_captain_pin');
+            setActiveStaff(null);
+            setRestaurant(null);
+            setLoginError(acctGate.reason);
+            setStep('LOGIN');
+            return;
           }
+          const savedPin = localStorage.getItem('tabletapy_captain_pin');
+          const nextPin = extractConfiguredPin(updatedRest);
+          if (savedPin && savedPin !== nextPin) {
+            localStorage.removeItem('tabletapy_captain_staff');
+            localStorage.removeItem('tabletapy_captain_restaurant');
+            localStorage.removeItem('tabletapy_captain_pin');
+            setActiveStaff(null);
+            setRestaurant(null);
+            setLoginError('Restaurant PIN was updated by manager. Please sign in again.');
+            setStep('LOGIN');
+          }
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_items', filter: `restaurant_id=eq.${restaurant.id}` }, async (payload: any) => {
+          const row = payload.new || payload.old;
+          if (row && row.category && row.category !== 'STAFF_ROSTER') return;
+          let updatedRoster = await fetchScopedStaffRoster(restaurant.id);
+          if (updatedRoster.length === 0) {
+            updatedRoster = [{ id: 'shift_lead', name: 'Shift Lead / Floor Staff', role: 'CAPTAIN', assigned_tables: ['ALL'] }];
+          }
+          setStaffList(updatedRoster);
+          setActiveStaff(curr => {
+            if (!curr) return curr;
+            const liveMember = updatedRoster.find(m => m.id === curr.id);
+            if (!liveMember) {
+              localStorage.removeItem('tabletapy_captain_staff');
+              setStep('SELECT_STAFF');
+              return null;
+            }
+            localStorage.setItem('tabletapy_captain_staff', JSON.stringify(liveMember));
+            return liveMember;
+          });
         })
         .subscribe();
 
       // Auto-reconnect / sync when screen wakes up from sleep or tab regains focus
       const syncCaptainOrders = async () => {
-        const { data: ordData } = await supabase
-          .from('orders')
-          .select('*')
-          .eq('restaurant_id', restaurant.id)
-          .neq('payment_status', 'PAID')
-          .neq('status', 'CANCELLED')
-          .order('created_at', { ascending: false });
+        if (isUnmounted) return;
+        const [{ data: ordData }, { data: freshMenu }] = await Promise.all([
+          supabase
+            .from('orders')
+            .select('*')
+            .eq('restaurant_id', restaurant.id)
+            .neq('payment_status', 'PAID')
+            .neq('status', 'CANCELLED')
+            .order('created_at', { ascending: false }),
+          supabase
+            .from('menu_items_v2')
+            .select('id, name, base_price, category, is_veg, is_available, description, restaurant_id')
+            .eq('restaurant_id', restaurant.id)
+            .eq('is_available', true)
+            .order('name'),
+        ]);
 
-        if (ordData) {
+        if (!isUnmounted && ordData) {
           setActiveOrders(ordData as TableOrder[]);
           activeOrdersRef.current = ordData as TableOrder[];
+        }
+        if (!isUnmounted && freshMenu) {
+          setMenuItems(freshMenu);
         }
       };
 
@@ -563,11 +874,19 @@ export default function CaptainAppPage() {
       document.addEventListener('visibilitychange', handleVisibilityChange);
       window.addEventListener('focus', handleVisibilityChange);
       window.addEventListener('online', syncCaptainOrders);
+
+      cleanupWindowListeners = () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        window.removeEventListener('focus', handleVisibilityChange);
+        window.removeEventListener('online', syncCaptainOrders);
+      };
     };
 
     loadAppData();
 
     return () => {
+      isUnmounted = true;
+      if (cleanupWindowListeners) cleanupWindowListeners();
       if (orderChannel) supabase.removeChannel(orderChannel);
       presenceChannels.forEach(ch => {
         try { supabase.removeChannel(ch); } catch {}
@@ -599,7 +918,7 @@ export default function CaptainAppPage() {
       if (isUuid) {
         const { data } = await supabase
           .from('restaurants')
-          .select('id, name, slug, bg_pattern')
+          .select('*')
           .eq('id', code)
           .maybeSingle();
         foundRest = data;
@@ -607,7 +926,7 @@ export default function CaptainAppPage() {
         // 1. Try matching unique 5-char code in bg_pattern (e.g. CODE:C7YLP)
         const { data: byCode } = await supabase
           .from('restaurants')
-          .select('id, name, slug, bg_pattern')
+          .select('*')
           .ilike('bg_pattern', `%CODE:${codeUpper}%`)
           .limit(1)
           .maybeSingle();
@@ -617,7 +936,7 @@ export default function CaptainAppPage() {
         if (!foundRest && code.length === 5) {
           const { data: allRests } = await supabase
             .from('restaurants')
-            .select('id, name, slug, bg_pattern');
+            .select('*');
           if (allRests) {
             const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
             for (const r of allRests) {
@@ -642,7 +961,7 @@ export default function CaptainAppPage() {
         if (!foundRest) {
           const { data: bySlug } = await supabase
             .from('restaurants')
-            .select('id, name, slug, bg_pattern')
+            .select('*')
             .eq('slug', code)
             .maybeSingle();
           foundRest = bySlug;
@@ -652,7 +971,7 @@ export default function CaptainAppPage() {
         if (!foundRest) {
           const { data: byName } = await supabase
             .from('restaurants')
-            .select('id, name, slug, bg_pattern')
+            .select('*')
             .ilike('name', code)
             .maybeSingle();
           foundRest = byName;
@@ -662,7 +981,7 @@ export default function CaptainAppPage() {
         if (!foundRest) {
           const { data: bySub } = await supabase
             .from('restaurants')
-            .select('id, name, slug, bg_pattern')
+            .select('*')
             .ilike('name', `%${code}%`)
             .limit(1)
             .maybeSingle();
@@ -676,90 +995,35 @@ export default function CaptainAppPage() {
         return;
       }
 
-      // Check configured PIN from CODE:...|PIN:... or PIN:... in bg_pattern, defaulting to '1234'
-      let configuredPin = '1234';
-      if (foundRest.bg_pattern && foundRest.bg_pattern.includes('PIN:')) {
-        configuredPin = foundRest.bg_pattern.split('PIN:')[1].split('|')[0].trim();
-      } else {
-        const localPin = localStorage.getItem(`tabletapy_staff_pin_${foundRest.id}`);
-        if (localPin) configuredPin = localPin;
+      const acctGate = evaluateRestaurantAccount(foundRest);
+      if (acctGate.isLocked) {
+        setLoginError(acctGate.reason);
+        setAuthLoading(false);
+        return;
       }
 
-      const validPin = pin === configuredPin || pin === '1234';
+      // Check configured PIN from CODE:...|PIN:... or PIN:... in bg_pattern, defaulting to '1234' only if none set
+      const configuredPin = extractConfiguredPin(foundRest);
 
-      if (!validPin) {
+      if (pin !== configuredPin) {
         setLoginError('Invalid PIN code. Please ask the manager for the 4-digit Captain PIN.');
         setAuthLoading(false);
         return;
       }
 
-      // Success: Save restaurant
+      // Success: Save restaurant, config, and verified PIN token
       setRestaurant(foundRest);
+      setRestaurantConfig(parseConfigFromRestaurant(foundRest));
       localStorage.setItem('tabletapy_captain_restaurant', JSON.stringify(foundRest));
+      localStorage.setItem('tabletapy_captain_pin', pin);
 
-      // Fetch dynamic staff roster for this restaurant
-      const { data: staffData } = await supabase
-        .from('inventory_items')
-        .select('*')
-        .eq('category', 'STAFF_ROSTER');
+      // Fetch dynamic staff roster strictly scoped to this restaurant
+      let dynamicRoster = await fetchScopedStaffRoster(foundRest.id);
 
-      let dynamicRoster: StaffMember[] = [];
-      if (staffData && staffData.length > 0) {
-        dynamicRoster = staffData
-          .map((item: any) => {
-            let metadata: any = {};
-            try {
-              if (item.name.startsWith('STAFF:')) {
-                metadata = JSON.parse(item.name.replace('STAFF:', ''));
-              }
-            } catch {}
-            return {
-              id: item.id,
-              name: metadata.name || item.name.replace('STAFF:', ''),
-              role: (metadata.role || 'CAPTAIN') as StaffMember['role'],
-              phone: metadata.phone || '',
-              assigned_tables: metadata.assigned_tables || ['ALL'],
-              restaurant_id: metadata.restaurant_id || null,
-            };
-          })
-          .filter((s: any) => s.restaurant_id === foundRest.id);
-      }
-
-      // Filter out legacy mock members
-      const isMockStaff = (s: any) => 
-        s.id === 'stf_1' || s.id === 'stf_2' || s.id === 'stf_3' || s.id === 'stf_4' || s.id === 'stf_5' ||
-        s.name === 'Rahul Sharma' || s.name === 'Vikram Singh' || s.name === 'Amit Patel' || s.name === 'Suresh Kumar' || s.name === 'Manager on Duty';
-
-      dynamicRoster = dynamicRoster.filter(s => !isMockStaff(s));
-
-      // Check localStorage for customized staff
-      const localStaffRaw = localStorage.getItem(`tabletapy_custom_staff_${foundRest.id}`);
-      if (localStaffRaw) {
-        try {
-          const localList: any[] = JSON.parse(localStaffRaw);
-          const filteredLocal = localList.filter(s => !isMockStaff(s));
-          if (filteredLocal.length !== localList.length) {
-            localStorage.setItem(`tabletapy_custom_staff_${foundRest.id}`, JSON.stringify(filteredLocal));
-          }
-          const existingIds = new Set(dynamicRoster.map(s => s.id));
-          filteredLocal.forEach(ls => {
-            if (!existingIds.has(ls.id)) {
-              dynamicRoster.push({ 
-                id: ls.id, 
-                name: ls.name, 
-                role: ls.role || 'CAPTAIN',
-                phone: ls.phone || '',
-                assigned_tables: ls.assigned_tables || ['ALL']
-              });
-            }
-          });
-        } catch {}
-      }
-
-      // If no custom staff added yet, provide a single generic Shift Staff or empty list
+      // If no custom staff added yet, provide a single generic Shift Staff fallback
       if (dynamicRoster.length === 0) {
         dynamicRoster = [
-          { id: 'shift_lead', name: 'Shift Lead / Floor Staff', role: 'CAPTAIN' }
+          { id: 'shift_lead', name: 'Shift Lead / Floor Staff', role: 'CAPTAIN', assigned_tables: ['ALL'] }
         ];
       }
 
@@ -781,6 +1045,7 @@ export default function CaptainAppPage() {
   const handleLogout = () => {
     localStorage.removeItem('tabletapy_captain_staff');
     localStorage.removeItem('tabletapy_captain_restaurant');
+    localStorage.removeItem('tabletapy_captain_pin');
     setActiveStaff(null);
     setRestaurant(null);
     setStep('LOGIN');
@@ -793,9 +1058,10 @@ export default function CaptainAppPage() {
     setSelectedTable(tableNo);
     setOrderCart([]);
     setMenuSearch('');
-    
+
+    const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(tableNo));
     // If table already has an active order, prefill existing guest name/phone
-    const existingOrder = activeOrders.find(o => o.table_no.toLowerCase() === tableNo.toLowerCase() || o.table_no.toLowerCase().includes(tableNo.toLowerCase()));
+    const existingOrder = activeOrders.find(o => matchesTableOrder(o, tableNo, targetTableObj?.id));
     if (existingOrder && existingOrder.customer_name && !existingOrder.customer_name.startsWith('Captain:')) {
       setGuestNameInput(existingOrder.customer_name);
       setGuestPhoneInput(existingOrder.customer_phone || '');
@@ -825,6 +1091,84 @@ export default function CaptainAppPage() {
       }
       return [...prev, { item: dish, count: 1, course: defaultCourse }];
     });
+  };
+
+  const handleCreateQuickMenuItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!restaurant?.id) return;
+    setQuickDishError('');
+
+    const trimmedName = quickDishName.trim();
+    const priceNum = Number(quickDishPrice);
+    if (!trimmedName || Number.isNaN(priceNum) || priceNum < 0) {
+      setQuickDishError('Enter a valid dish name and price.');
+      return;
+    }
+
+    setCreatingQuickDish(true);
+    try {
+      // Sync user_metadata.restaurant_id if an authenticated owner session exists on this device
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const user = sessionData?.session?.user;
+        if (user && user.user_metadata?.restaurant_id !== restaurant.id) {
+          await supabase.auth.updateUser({ data: { restaurant_id: restaurant.id } });
+        }
+      } catch {}
+
+      const taggedDesc = buildTaggedDescription(
+        '',
+        getDefaultVariantsConfig(priceNum),
+        restaurant.id
+      );
+
+      const { data, error } = await supabase
+        .from('menu_items_v2')
+        .insert([
+          {
+            restaurant_id: restaurant.id,
+            name: trimmedName,
+            category: quickDishCategory.trim() || 'Main Course',
+            subcategory: '',
+            base_price: priceNum,
+            description: taggedDesc,
+            is_veg: quickDishVeg,
+            is_available: true,
+          },
+        ])
+        .select('id, name, base_price, category, is_veg, is_available, description, restaurant_id')
+        .single();
+
+      if (error) {
+        const msg = String(error.message || '');
+        if (error.code === '42501' || msg.toLowerCase().includes('row-level security')) {
+          setQuickDishError('Owner sign-in is required on this device to add permanent menu items. Add it from Owner Portal → Menu or POS App.');
+        } else {
+          setQuickDishError(msg || 'Could not create menu item.');
+        }
+        return;
+      }
+
+      if (data) {
+        setMenuItems((prev) =>
+          [...prev.filter((m) => m.id !== data.id), data].sort((a, b) =>
+            (a.name || '').localeCompare(b.name || '')
+          )
+        );
+        handleAddDishToCart(data);
+        setQuickDishName('');
+        setQuickDishPrice('');
+        setQuickDishCategory('Main Course');
+        setQuickDishVeg(true);
+        setShowQuickDishForm(false);
+        setBellNotice(`Added "${data.name}" to menu & table order!`);
+        setTimeout(() => setBellNotice(null), 3500);
+      }
+    } catch (err: any) {
+      setQuickDishError(err?.message || 'Failed to create menu item.');
+    } finally {
+      setCreatingQuickDish(false);
+    }
   };
 
   const handleUpdateCartCount = (dishId: string, delta: number) => {
@@ -872,7 +1216,7 @@ export default function CaptainAppPage() {
         });
       });
 
-      const grandTotal = Number((subtotal * 1.05).toFixed(2));
+      const grandTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig);
       const formattedCustomerName = guestNameInput.trim() 
         ? guestNameInput.trim() 
         : `Captain: ${activeStaff?.name || 'Staff'}`;
@@ -883,9 +1227,11 @@ export default function CaptainAppPage() {
         `Server: ${activeStaff?.name || 'Floor Staff'}`
       ].filter(Boolean).join(' · ');
 
+      const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(selectedTable));
+
       // Inherit session ID from active table orders if present, or generate a fresh unique one
-      const activeTableOrders = activeOrders.filter(o => 
-        o.table_no?.toLowerCase().trim() === selectedTable.toLowerCase().trim() &&
+      const activeTableOrders = activeOrders.filter(o =>
+        matchesTableOrder(o, selectedTable, targetTableObj?.id) &&
         o.payment_status !== 'PAID' &&
         o.status !== 'CANCELLED'
       );
@@ -893,7 +1239,10 @@ export default function CaptainAppPage() {
         ? (extractSessionId(activeTableOrders[0].note) || `sess_${activeTableOrders[0].id}`)
         : generateSessionId();
 
-      const finalNote = attachSessionToNote(compositeNote, sessionId);
+      const noteWithSession = attachSessionToNote(compositeNote, sessionId);
+      const finalNote = targetTableObj?.id
+        ? `${noteWithSession} [tid:${targetTableObj.id}]`.trim()
+        : noteWithSession;
 
       const { data, error } = await supabase.from('orders').insert({
         restaurant_id: restaurant.id,
@@ -927,10 +1276,8 @@ export default function CaptainAppPage() {
   // Add water bottle directly to an active table order and update bill
   const handleAddWaterBottleToTable = async (waterItem: any, tableName: string) => {
     try {
-      const activeOrder = activeOrders.find(o => 
-        o.table_no.toLowerCase() === tableName.toLowerCase() || 
-        o.table_no.toLowerCase().includes(tableName.toLowerCase())
-      );
+      const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(tableName));
+      const activeOrder = activeOrders.find(o => matchesTableOrder(o, tableName, targetTableObj?.id));
       const price = Number(waterItem.base_price) || 20;
 
       if (activeOrder) {
@@ -956,7 +1303,7 @@ export default function CaptainAppPage() {
           });
         }
 
-        const newTotal = existingItems.reduce((sum, it) => sum + (Number(it.price || 0) * Number(it.quantity || 1)), 0);
+        const newTotal = calculateOrdersItemsTotal(existingItems, restaurantConfig);
 
         const { error } = await supabase
           .from('orders')
@@ -966,12 +1313,16 @@ export default function CaptainAppPage() {
           })
           .eq('id', activeOrder.id);
 
-        if (!error) {
-          setActiveOrders(prev => prev.map(o => o.id === activeOrder.id ? { ...o, items_json: existingItems, total: newTotal } : o));
-          setBellNotice(`Added ${waterItem.name} (₹${price}) to ${tableName}!`);
-          setTimeout(() => setBellNotice(null), 3000);
-          triggerHaptic([50, 50]);
+        if (error) {
+          setBellNotice("❌ Water error: " + error.message);
+          setTimeout(() => setBellNotice(null), 5000);
+          return;
         }
+
+        setActiveOrders(prev => prev.map(o => o.id === activeOrder.id ? { ...o, items_json: existingItems, total: newTotal } : o));
+        setBellNotice(`Added ${waterItem.name} (₹${price}) to ${tableName}!`);
+        setTimeout(() => setBellNotice(null), 3000);
+        triggerHaptic([50, 50]);
       } else if (restaurant?.id) {
         // Table doesn't have an order yet: create initial order with water
         const itemsPayload = [{
@@ -985,8 +1336,8 @@ export default function CaptainAppPage() {
           isReady: true
         }];
 
-        const activeTableOrders = activeOrders.filter(o => 
-          o.table_no?.toLowerCase().trim() === tableName.toLowerCase().trim() &&
+        const activeTableOrders = activeOrders.filter(o =>
+          matchesTableOrder(o, tableName, targetTableObj?.id) &&
           o.payment_status !== 'PAID' &&
           o.status !== 'CANCELLED'
         );
@@ -994,12 +1345,16 @@ export default function CaptainAppPage() {
           ? (extractSessionId(activeTableOrders[0].note) || `sess_${activeTableOrders[0].id}`)
           : generateSessionId();
 
-        const waterNote = attachSessionToNote(`Water served by ${activeStaff?.name || 'Floor Staff'}`, sessionId);
+        const noteWithSession = attachSessionToNote(`Water served by ${activeStaff?.name || 'Floor Staff'}`, sessionId);
+        const waterNote = targetTableObj?.id
+          ? `${noteWithSession} [tid:${targetTableObj.id}]`.trim()
+          : noteWithSession;
+        const waterTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig);
 
         const { data, error } = await supabase.from('orders').insert({
           restaurant_id: restaurant.id,
           table_no: tableName,
-          total: price,
+          total: waterTotal,
           status: 'SERVED',
           items_json: itemsPayload,
           customer_name: 'Dine-in Guest',
@@ -1007,12 +1362,16 @@ export default function CaptainAppPage() {
           note: waterNote
         }).select().single();
 
-        if (!error && data) {
-          setActiveOrders(prev => [data, ...prev]);
-          setBellNotice(`Added ${waterItem.name} to ${tableName}!`);
-          setTimeout(() => setBellNotice(null), 3000);
-          triggerHaptic([50, 50]);
+        if (error || !data) {
+          setBellNotice("❌ Water error: " + (error?.message || 'Could not add water bottle.'));
+          setTimeout(() => setBellNotice(null), 5000);
+          return;
         }
+
+        setActiveOrders(prev => [data, ...prev]);
+        setBellNotice(`Added ${waterItem.name} to ${tableName}!`);
+        setTimeout(() => setBellNotice(null), 3000);
+        triggerHaptic([50, 50]);
       }
     } catch (err: any) {
       console.error("Error adding water:", err);
@@ -1026,13 +1385,10 @@ export default function CaptainAppPage() {
     setDetailActionLoading(true);
     try {
       const targetTable = tableName || order.table_no;
-      const normalize = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const targetNorm = normalize(targetTable);
+      const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(targetTable));
 
       const readyOrders = activeOrders.filter(o => {
-        const oNorm = normalize(o.table_no);
-        const matches = oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm);
-        return matches && (o.status === 'SERVED' || o.id === order.id);
+        return matchesTableOrder(o, targetTable, targetTableObj?.id) && (o.status === 'SERVED' || o.id === order.id);
       });
 
       const readyIds = readyOrders.length > 0 ? readyOrders.map(o => o.id) : [order.id];
@@ -1042,15 +1398,21 @@ export default function CaptainAppPage() {
         .update({ status: 'COMPLETED' })
         .in('id', readyIds);
 
-      if (!error) {
-        // Keep order in active orders with status: 'COMPLETED' (Served to Table / Dining)
-        // Table remains occupied with its full bill, rounds, and items until guests pay / table is cleared!
-        setActiveOrders(prev => prev.map(o => readyIds.includes(o.id) ? { ...o, status: 'COMPLETED' } : o));
-        setBellNotice(`Food delivered to ${targetTable}! Table is happily dining.`);
-        setTimeout(() => setBellNotice(null), 4000);
+      if (error) {
+        setBellNotice("❌ Failed to mark served: " + error.message);
+        setTimeout(() => setBellNotice(null), 5000);
+        return;
       }
-    } catch (err) {
+
+      // Keep order in active orders with status: 'COMPLETED' (Served to Table / Dining)
+      // Table remains occupied with its full bill, rounds, and items until guests pay / table is cleared!
+      setActiveOrders(prev => prev.map(o => readyIds.includes(o.id) ? { ...o, status: 'COMPLETED' } : o));
+      setBellNotice(`Food delivered to ${targetTable}! Table is happily dining.`);
+      setTimeout(() => setBellNotice(null), 4000);
+    } catch (err: any) {
       console.error(err);
+      setBellNotice("❌ Error marking delivered: " + (err?.message || 'Unknown error'));
+      setTimeout(() => setBellNotice(null), 5000);
     } finally {
       setDetailActionLoading(false);
     }
@@ -1086,12 +1448,44 @@ export default function CaptainAppPage() {
     if (!confirm(`Reject order for Table ${round.table_no}? This will cancel the order ticket.`)) return;
     setDetailActionLoading(true);
     try {
+      const captainName = activeStaff?.name || 'Captain';
+      const captainRole = activeStaff?.role || 'CAPTAIN';
+      const totalPortions = (round.items_json || []).reduce((s, it) => s + Math.max(1, Number(it.quantity || 1)), 0);
+      const voidNoteTag = `[VOID_ROUND:${totalPortions}items|₹${Math.round(Number(round.total || 0))}|${captainName}|${round.status}]`;
+      const nextNote = [round.note, voidNoteTag].filter(Boolean).join(' ').trim();
+
       const { error } = await supabase
         .from('orders')
-        .update({ status: 'CANCELLED' })
+        .update({ status: 'CANCELLED', note: nextNote })
         .eq('id', round.id);
 
       if (!error) {
+        if (restaurant?.id) {
+          logOrderAuditEvent(supabase, {
+            restaurantId: restaurant.id,
+            orderId: round.id,
+            tableNo: round.table_no,
+            eventType: 'ORDER_CANCELLED',
+            itemName: `Whole Round (${totalPortions} dishes)`,
+            quantity: totalPortions,
+            amount: Number(round.total || 0),
+            actorName: captainName,
+            actorRole: captainRole,
+            reason: 'Rejected / cancelled from Captain terminal',
+            metadata: {
+              source: 'CAPTAIN_TERMINAL',
+              captainName,
+              captainRole,
+              orderStatus: round.status,
+              wasRunningTable: round.payment_status !== 'PAID',
+              items: (round.items_json || []).map((it) => ({
+                name: it.item?.name || 'Dish',
+                qty: it.quantity || 1,
+                price: Number(it.price ?? it.item?.basePrice ?? 0),
+              })),
+            },
+          });
+        }
         setActiveOrders(prev => prev.filter(o => o.id !== round.id));
         setBellNotice(`🚫 Order for Table ${round.table_no} rejected and cancelled.`);
         setTimeout(() => setBellNotice(null), 4000);
@@ -1109,11 +1503,12 @@ export default function CaptainAppPage() {
   const [cancellingItemId, setCancellingItemId] = useState<string | null>(null);
 
   // Direct Floor Action: Cancel individual item mid-prep and alert Kitchen KDS
-  const handleCancelItemFromCaptain = (round: TableOrder, itemName: string, currentCount: number) => {
+  const handleCancelItemFromCaptain = (round: TableOrder, itemName: string, currentCount: number, itemIndex?: number) => {
     const isCooking = round.status === 'PREPARING' || round.status === 'NEW';
     setCaptainCancelConfirm({
       round,
       itemName,
+      itemIndex,
       currentCount,
       isCooking
     });
@@ -1121,35 +1516,42 @@ export default function CaptainAppPage() {
 
   const handleExecuteCaptainCancelItem = async () => {
     if (!captainCancelConfirm) return;
-    const { round, itemName } = captainCancelConfirm;
+    const { round, itemName, itemIndex } = captainCancelConfirm;
     setCaptainCancelConfirm(null);
-    setCancellingItemId(`${round.id}_${itemName}`);
+    setCancellingItemId(`${round.id}_${itemIndex ?? itemName}`);
     try {
       const items = Array.isArray(round.items_json) ? [...round.items_json] : [];
       let removed = false;
+      let cancelledUnitPrice = 0;
       const updatedItems: OrderItem[] = [];
 
-      for (const entry of items) {
+      items.forEach((entry, idx) => {
         const name = entry.item?.name || 'Dish';
-        if (!removed && name === itemName) {
+        const isExactTarget = itemIndex !== undefined ? idx === itemIndex : (!removed && name === itemName);
+        if (!removed && isExactTarget) {
+          cancelledUnitPrice = Number(entry.price ?? entry.item?.basePrice ?? 0);
           const qty = entry.quantity || 1;
           if (qty > 1) {
             updatedItems.push({ ...entry, quantity: qty - 1 });
-            removed = true;
-          } else {
-            removed = true;
           }
+          removed = true;
         } else {
           updatedItems.push(entry);
         }
-      }
+      });
 
-      const newTotal = updatedItems.reduce((sum, e) => sum + (e.price || e.item?.basePrice || 0) * (e.quantity || 1), 0);
+      const newTotal = calculateOrdersItemsTotal(updatedItems, restaurantConfig);
       const isCompletelyEmpty = updatedItems.length === 0;
+      const captainName = activeStaff?.name || 'Captain';
+      const captainRole = activeStaff?.role || 'CAPTAIN';
+      const safeDishTag = itemName.replace(/[|\[\]]/g, '').slice(0, 40);
+      const voidItemTag = `[VOID_ITEM:${safeDishTag}|₹${Math.round(cancelledUnitPrice)}|${captainName}|${round.status}]`;
+      const nextNote = [round.note, voidItemTag].filter(Boolean).join(' ').trim();
 
       const updatePayload: any = {
         items_json: updatedItems,
         total: newTotal,
+        note: nextNote,
         ...(isCompletelyEmpty ? { status: 'CANCELLED' } : {})
       };
 
@@ -1164,6 +1566,30 @@ export default function CaptainAppPage() {
         return;
       }
 
+      if (restaurant?.id) {
+        logOrderAuditEvent(supabase, {
+          restaurantId: restaurant.id,
+          orderId: round.id,
+          tableNo: round.table_no,
+          eventType: 'ITEM_CANCELLED',
+          itemName,
+          quantity: 1,
+          amount: cancelledUnitPrice,
+          actorName: captainName,
+          actorRole: captainRole,
+          reason: round.status === 'PREPARING' || round.status === 'SERVED'
+            ? `Cancelled mid-service (${round.status})`
+            : 'Removed from round',
+          metadata: {
+            source: 'CAPTAIN_TERMINAL',
+            captainName,
+            captainRole,
+            orderStatus: round.status,
+            wasRunningTable: round.payment_status !== 'PAID',
+          },
+        });
+      }
+
       // Update local state
       setActiveOrders(prev => {
         const next = prev
@@ -1173,7 +1599,7 @@ export default function CaptainAppPage() {
         return next;
       });
 
-      // Broadcast urgent cancellation alert directly to KDS
+      // Broadcast urgent cancellation alert directly to KDS (KDS deduplicates against DB UPDATE alerts)
       if (restaurant?.id) {
         try {
           const kdsChannel = supabase.channel(`kds_stream_${restaurant.id}`);
@@ -1227,80 +1653,93 @@ export default function CaptainAppPage() {
     }
   };
 
-  // Direct Floor Action: Clear/Reset table when guests leave (Triggers custom modal)
-  const handleClearTable = (order: TableOrder, tenderMethod?: 'CASH' | 'EDC' | 'UPI_QR') => {
-    const tableName = order.table_no || detailTable?.name || '';
-    const normalize = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const targetNorm = normalize(tableName);
-
-    const tableOrders = activeOrders.filter(o => {
-      const oNorm = normalize(o.table_no);
-      return oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm);
-    });
-
-    const isUnpaid = tableOrders.some(o => o.payment_status !== 'PAID');
-    const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-
-    setClearTableConfirm({
-      order,
-      tableName,
-      isUnpaid,
-      tableBill,
-      tenderMethod
-    });
+  const getExactTableOrders = (tableName: string, explicitTableId?: string): TableOrder[] => {
+    const resolvedTableId = explicitTableId || tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(tableName))?.id;
+    return activeOrders.filter(o => matchesTableOrder(o, tableName, resolvedTableId));
   };
 
-  const handleExecuteClearTable = async () => {
-    if (!clearTableConfirm) return;
-    const { order, tableName, tenderMethod } = clearTableConfirm;
-    setClearTableConfirm(null);
+  // Shared settlement path for Cash, EDC, QR, and UPI verification
+  const executeTableSettlement = async (params: {
+    order: TableOrder;
+    tableName: string;
+    paymentMethodVal: 'CASH' | 'EDC' | 'UPI_QR' | 'UPI';
+    successMessage: string;
+  }) => {
+    const { order, tableName, paymentMethodVal, successMessage } = params;
     setDetailActionLoading(true);
 
-    const normalize = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const targetNorm = normalize(tableName);
-    const tableOrders = activeOrders.filter(o => {
-      const oNorm = normalize(o.table_no);
-      return oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm);
-    });
+    const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(tableName)) || detailTable;
+    const localMatched = getExactTableOrders(tableName, targetTableObj?.id);
 
     try {
-      const orderIds = tableOrders.map(o => o.id);
-      const paymentMethodVal = tenderMethod || 'CASH';
+      let matchedOrders: TableOrder[] = localMatched;
 
-      // 1. Mark orders completed and paid in Supabase
-      if (orderIds.length > 0 || order.id) {
-        await supabase
+      // Re-fetch unpaid non-cancelled orders for this restaurant and match strictly to catch any missed rounds
+      if (restaurant?.id) {
+        const { data: liveUnpaid, error: fetchErr } = await supabase
           .from('orders')
-          .update({ 
-            status: 'COMPLETED', 
-            payment_status: 'PAID',
-            payment_method: paymentMethodVal 
-          })
-          .in('id', orderIds.length > 0 ? orderIds : [order.id]);
+          .select('id, table_no, note, customer_name, customer_phone, payment_status, status, total, items_json, created_at')
+          .eq('restaurant_id', restaurant.id)
+          .neq('payment_status', 'PAID')
+          .neq('status', 'CANCELLED');
+
+        if (fetchErr) throw fetchErr;
+
+        if (liveUnpaid && liveUnpaid.length > 0) {
+          const liveMatched = (liveUnpaid as TableOrder[]).filter(o =>
+            matchesTableOrder(o, tableName, targetTableObj?.id) || o.id === order.id
+          );
+          if (liveMatched.length > 0) {
+            matchedOrders = liveMatched;
+          }
+        }
       }
 
-      const payerOrder = tableOrders.find(o => o.customer_phone) || order;
+      const targetIds = Array.from(new Set([
+        ...matchedOrders.map(o => o.id),
+        ...(order.id ? [order.id] : [])
+      ]));
+
+      if (targetIds.length === 0) {
+        throw new Error(`No settleable order records found for ${tableName}.`);
+      }
+
+      const captainSettler = activeStaff?.name || 'Captain';
+      const { error: updateErr } = await supabase
+        .from('orders')
+        .update({
+          status: 'COMPLETED',
+          payment_status: 'PAID',
+          payment_method: paymentMethodVal,
+        })
+        .in('id', targetIds);
+
+      if (updateErr) {
+        throw updateErr;
+      }
+
+      // Attach non-blocking internal settlement attribution on the primary order note
+      try {
+        const leadOrder = matchedOrders[0] || order;
+        if (leadOrder?.id && !String(leadOrder.note || '').includes('[SettledBy:')) {
+          const nextSettledNote = [leadOrder.note, `[SettledBy:${captainSettler}]`].filter(Boolean).join(' ').trim();
+          await supabase.from('orders').update({ note: nextSettledNote }).eq('id', leadOrder.id);
+        }
+      } catch {}
+
+      const payerOrder =
+        matchedOrders.find(o => o.payment_status === 'UPI_VERIFICATION_PENDING' && o.customer_phone) ||
+        matchedOrders.find(o => o.payment_status === 'CASH_REQUESTED' && o.customer_phone) ||
+        matchedOrders.find(o => o.id === order.id && o.customer_phone) ||
+        matchedOrders.find(o => o.customer_phone) ||
+        order;
       const payerPhone = payerOrder?.customer_phone || '';
       const payerName = payerOrder?.customer_name || '';
 
-      // Also clean up any orders matching this table directly in DB to prevent leftover records
       if (restaurant?.id && tableName) {
-        await supabase
-          .from('orders')
-          .update({ 
-            status: 'COMPLETED', 
-            payment_status: 'PAID',
-            payment_method: paymentMethodVal 
-          })
-          .eq('restaurant_id', restaurant.id)
-          .ilike('table_no', tableName)
-          .neq('status', 'COMPLETED');
-
-        // 2. Broadcast payment_confirmed AND table_cleared on Realtime channel to instantly wipe customer devices & carts
         try {
-          const cleanTable = (tableName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-          const normTable = cleanTable.replace(/^table0*([0-9]+)$/, 'table$1');
-
+          const cleanTable = getCleanTableTopic(tableName);
+          const normTable = normalizeTableIdentifier(tableName);
           const channelTargets = Array.from(new Set([
             `table_session_${restaurant.id}_${cleanTable}`,
             `table_session_${restaurant.id}_${normTable}`,
@@ -1326,13 +1765,13 @@ export default function CaptainAppPage() {
                 tableChannel.send({
                   type: 'broadcast',
                   event: 'table_cleared',
-                  payload: { 
-                    tableName, 
+                  payload: {
+                    tableName,
                     action: 'settled',
                     payerPhone,
                     payerName,
                     tenderMethod: paymentMethodVal,
-                    clearedAt: Date.now() 
+                    clearedAt: Date.now()
                   }
                 });
                 tableChannel.send({
@@ -1353,21 +1792,22 @@ export default function CaptainAppPage() {
         }
       }
 
-      // 3. Update local state: push settled orders into pastOrdersHistory so new Table PIN is derived immediately!
-      const settledOrderRecords = (tableOrders.length > 0 ? tableOrders : [order]).map(o => ({
+      // Update local state strictly AFTER confirmed DB success
+      const settledRecords = (matchedOrders.length > 0 ? matchedOrders : [order]).map(o => ({
         ...o,
         status: 'COMPLETED',
         payment_status: 'PAID',
+        payment_method: paymentMethodVal,
         created_at: new Date().toISOString(),
       }));
-      setPastOrdersHistory(prev => [...settledOrderRecords, ...prev]);
+      setPastOrdersHistory(prev => {
+        const settledIds = new Set(settledRecords.map(r => r.id));
+        return [...settledRecords, ...prev.filter(p => !settledIds.has(p.id))];
+      });
 
-      setActiveOrders(prev => prev.filter(o => {
-        const oNorm = normalize(o.table_no);
-        return !(oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm) || orderIds.includes(o.id) || o.id === order.id);
-      }));
+      const settledIdSet = new Set(targetIds);
+      setActiveOrders(prev => prev.filter(o => !settledIdSet.has(o.id) && !matchesTableOrder(o, tableName, targetTableObj?.id)));
 
-      // Reset water bottles for this table
       setTableWaterBottles(prev => {
         const updated = { ...prev };
         delete updated[order.table_no];
@@ -1379,7 +1819,6 @@ export default function CaptainAppPage() {
         return updated;
       });
 
-      // Clear from activeBrowsingTables
       setActiveBrowsingTables(prev => {
         const updated = { ...prev };
         delete updated[tableName];
@@ -1387,27 +1826,51 @@ export default function CaptainAppPage() {
         return updated;
       });
 
-      setBellNotice(`✅ ${tableName} is now cleared & vacant.`);
-      setTimeout(() => setBellNotice(null), 4000);
+      setBellNotice(successMessage);
+      setTimeout(() => setBellNotice(null), 5000);
       setDetailTable(null);
-    } catch (err) {
-      console.error(err);
+      triggerHaptic([100, 50, 100, 50, 200]);
+    } catch (err: any) {
+      console.error("Settlement failed:", err);
+      setBellNotice(`❌ Settlement failed for ${tableName}: ${err?.message || 'Database update failed. Orders kept active.'}`);
+      setTimeout(() => setBellNotice(null), 6000);
     } finally {
       setDetailActionLoading(false);
     }
   };
 
+  // Direct Floor Action: Clear/Reset table when guests leave (Triggers custom modal)
+  const handleClearTable = (order: TableOrder, tenderMethod?: 'CASH' | 'EDC' | 'UPI_QR') => {
+    const tableName = order.table_no || detailTable?.name || '';
+    const tableOrders = getExactTableOrders(tableName, detailTable?.id);
+    const isUnpaid = tableOrders.some(o => o.payment_status !== 'PAID');
+    const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+
+    setClearTableConfirm({
+      order,
+      tableName,
+      isUnpaid,
+      tableBill,
+      tenderMethod
+    });
+  };
+
+  const handleExecuteClearTable = async () => {
+    if (!clearTableConfirm) return;
+    const { order, tableName, tenderMethod } = clearTableConfirm;
+    setClearTableConfirm(null);
+    await executeTableSettlement({
+      order,
+      tableName,
+      paymentMethodVal: tenderMethod || 'CASH',
+      successMessage: `✅ ${tableName} is now cleared & vacant.`,
+    });
+  };
+
   // Direct Floor Action: Verify UPI payment and confirm settlement at table (Triggers custom modal)
   const handleVerifyUpiAndSettle = (order: TableOrder) => {
     const tableName = order.table_no || detailTable?.name || '';
-    const normalize = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const targetNorm = normalize(tableName);
-
-    const tableOrders = activeOrders.filter(o => {
-      const oNorm = normalize(o.table_no);
-      return oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm);
-    });
-
+    const tableOrders = getExactTableOrders(tableName, detailTable?.id);
     const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
 
     setVerifyUpiConfirm({
@@ -1421,119 +1884,12 @@ export default function CaptainAppPage() {
     if (!verifyUpiConfirm) return;
     const { order, tableName } = verifyUpiConfirm;
     setVerifyUpiConfirm(null);
-    setDetailActionLoading(true);
-
-    const normalize = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const targetNorm = normalize(tableName);
-    const tableOrders = activeOrders.filter(o => {
-      const oNorm = normalize(o.table_no);
-      return oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm);
+    await executeTableSettlement({
+      order,
+      tableName,
+      paymentMethodVal: 'UPI',
+      successMessage: `✅ Table ${tableName} UPI payment verified & confirmed!`,
     });
-
-    try {
-      const orderIds = tableOrders.map(o => o.id);
-
-      // 1. Mark orders completed and paid in Supabase
-      if (orderIds.length > 0 || order.id) {
-        await supabase
-          .from('orders')
-          .update({ status: 'COMPLETED', payment_status: 'PAID' })
-          .in('id', orderIds.length > 0 ? orderIds : [order.id]);
-      }
-
-      const payerOrder = tableOrders.find(o => o.customer_phone) || order;
-      const payerPhone = payerOrder?.customer_phone || '';
-      const payerName = payerOrder?.customer_name || '';
-
-      if (restaurant?.id && tableName) {
-        await supabase
-          .from('orders')
-          .update({ status: 'COMPLETED', payment_status: 'PAID' })
-          .eq('restaurant_id', restaurant.id)
-          .ilike('table_no', tableName)
-          .neq('payment_status', 'PAID');
-
-        // 2. Broadcast payment_confirmed and table_cleared on Realtime channels to update customer devices
-        try {
-          const cleanTable = (tableName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-          const normTable = cleanTable.replace(/^table0*([0-9]+)$/, 'table$1');
-
-          const channelTargets = Array.from(new Set([
-            `table_session_${restaurant.id}_${cleanTable}`,
-            `table_session_${restaurant.id}_${normTable}`,
-            `table_session_${restaurant.id}_${encodeURIComponent(tableName)}`
-          ]));
-
-          channelTargets.forEach(chName => {
-            const tableChannel = supabase.channel(chName);
-            tableChannel.subscribe((status: string) => {
-              if (status === 'SUBSCRIBED') {
-                tableChannel.send({
-                  type: 'broadcast',
-                  event: 'payment_confirmed',
-                  payload: {
-                    tableName,
-                    action: 'payment_confirmed',
-                    payerPhone,
-                    payerName,
-                    settledAt: Date.now()
-                  }
-                });
-                tableChannel.send({
-                  type: 'broadcast',
-                  event: 'table_cleared',
-                  payload: {
-                    tableName,
-                    action: 'settled',
-                    payerPhone,
-                    payerName,
-                    settledAt: Date.now()
-                  }
-                });
-                setTimeout(() => supabase.removeChannel(tableChannel), 1500);
-              }
-            });
-          });
-        } catch {}
-      }
-
-      // 3. Update local state
-      setActiveOrders(prev => prev.filter(o => {
-        const oNorm = normalize(o.table_no);
-        return !(oNorm === targetNorm || oNorm.includes(targetNorm) || targetNorm.includes(oNorm) || orderIds.includes(o.id) || o.id === order.id);
-      }));
-
-      // Reset water bottles for this table
-      setTableWaterBottles(prev => {
-        const updated = { ...prev };
-        delete updated[order.table_no];
-        delete updated[tableName];
-        if (detailTable) delete updated[detailTable.id];
-        try {
-          localStorage.setItem('tabletapy_floor_water_bottles', JSON.stringify(updated));
-        } catch {}
-        return updated;
-      });
-
-      // Clear from activeBrowsingTables
-      setActiveBrowsingTables(prev => {
-        const updated = { ...prev };
-        delete updated[tableName];
-        if (detailTable) delete updated[detailTable.name];
-        return updated;
-      });
-
-      setBellNotice(`✅ Table ${tableName} UPI payment verified & confirmed!`);
-      setTimeout(() => setBellNotice(null), 5000);
-      setDetailTable(null);
-      triggerHaptic([100, 50, 100, 50, 200]);
-    } catch (err: any) {
-      console.error(err);
-      setBellNotice("❌ Error confirming UPI: " + err.message);
-      setTimeout(() => setBellNotice(null), 5000);
-    } finally {
-      setDetailActionLoading(false);
-    }
   };
 
   // ──────────────────────────────────────────────────────────
@@ -1677,7 +2033,7 @@ export default function CaptainAppPage() {
   };
 
   const isTableOccupiedOrBrowsing = (table: LocationTable) => {
-    const hasOrder = activeOrders.some(o => o.table_no.toLowerCase() === table.name.toLowerCase() || o.table_no.toLowerCase().includes(table.name.toLowerCase()));
+    const hasOrder = activeOrders.some(o => matchesTableOrder(o, table.name, table.id));
     const isBrowsing = !!activeBrowsingTables[table.name] && activeBrowsingTables[table.name].count > 0;
     return hasOrder || isBrowsing;
   };
@@ -1949,22 +2305,9 @@ export default function CaptainAppPage() {
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5 sm:gap-4 flex-1 content-start">
               {tables
+                .filter(table => isTableAssignedToStaff(activeStaff, table.name))
                 .filter(table => {
-                  if (
-                    !activeStaff ||
-                    activeStaff.role === 'CAPTAIN' ||
-                    !activeStaff.assigned_tables ||
-                    activeStaff.assigned_tables.length === 0 ||
-                    activeStaff.assigned_tables.includes('ALL')
-                  ) {
-                    return true;
-                  }
-                  return activeStaff.assigned_tables.some(assigned => 
-                    table.name.toLowerCase().includes(assigned.toLowerCase()) || assigned.toLowerCase().includes(table.name.toLowerCase())
-                  );
-                })
-                .filter(table => {
-                  const tableOrders = activeOrders.filter(o => o.table_no.toLowerCase() === table.name.toLowerCase() || o.table_no.toLowerCase().includes(table.name.toLowerCase()));
+                  const tableOrders = activeOrders.filter(o => matchesTableOrder(o, table.name, table.id));
                   const hasTableOrders = tableOrders.length > 0;
                   if (floorFilter === 'ALL') return true;
                   if (floorFilter === 'ATTENTION') return tableOrders.some(o => isCallWaiterOrder(o) || o.status === 'SERVED' || o.status === 'NEW');
@@ -1972,7 +2315,7 @@ export default function CaptainAppPage() {
                   return true;
                 })
                 .map(table => {
-                  const tableOrders = activeOrders.filter(o => o.table_no.toLowerCase() === table.name.toLowerCase() || o.table_no.toLowerCase().includes(table.name.toLowerCase()));
+                  const tableOrders = activeOrders.filter(o => matchesTableOrder(o, table.name, table.id));
                   const tableOrder = tableOrders[0];
                   const isOccupied = tableOrders.length > 0;
                   const isCashCall = tableOrders.some(o => o.payment_status === 'CASH_REQUESTED');
@@ -2078,7 +2421,7 @@ export default function CaptainAppPage() {
 
                         {/* Middle Body: Seated Dining Details vs Live Browsing vs Clean Empty State */}
                         {isOccupied ? (() => {
-                          const tableOrders = activeOrders.filter(o => o.table_no.toLowerCase() === table.name.toLowerCase() || o.table_no.toLowerCase().includes(table.name.toLowerCase()));
+                          const tableOrders = activeOrders.filter(o => matchesTableOrder(o, table.name, table.id));
                           const roundsCount = tableOrders.length;
                           const guestProfile = getCustomerProfile(tableOrder);
                           const guestDisplayName = guestProfile?.name !== 'Dine-in Guest' 
@@ -2201,7 +2544,7 @@ export default function CaptainAppPage() {
       {/* ── MOBILE BOTTOM SHEET: INTERACTIVE TABLE DETAILS ── */}
       {detailTable && (() => {
         const tableOrders = activeOrders
-          .filter(o => o.table_no.toLowerCase() === detailTable.name.toLowerCase() || o.table_no.toLowerCase().includes(detailTable.name.toLowerCase()))
+          .filter(o => matchesTableOrder(o, detailTable.name, detailTable.id))
           .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
         
         // Find ready order first (to mark served), or latest active order
@@ -2353,7 +2696,7 @@ export default function CaptainAppPage() {
                   <>
                     {/* 1. Urgency & Service Call Banner */}
                     {(() => {
-                      const tableOrders = activeOrders.filter(o => o.table_no.toLowerCase() === detailTable.name.toLowerCase() || o.table_no.toLowerCase().includes(detailTable.name.toLowerCase()));
+                      const tableOrders = activeOrders.filter(o => matchesTableOrder(o, detailTable.name, detailTable.id));
                       const callingOrders = tableOrders.filter(o => isCallWaiterOrder(o));
                       const isCalling = callingOrders.length > 0;
 
@@ -2405,10 +2748,7 @@ export default function CaptainAppPage() {
 
                       {/* Total Running Bill */}
                       {(() => {
-                        const tableOrders = activeOrders.filter(o => 
-                          o.table_no.toLowerCase() === detailTable.name.toLowerCase() || 
-                          o.table_no.toLowerCase().includes(detailTable.name.toLowerCase())
-                        );
+                        const tableOrders = activeOrders.filter(o => matchesTableOrder(o, detailTable.name, detailTable.id));
                         const grandTotal = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
                         return (
                           <div className="text-right shrink-0">
@@ -2437,10 +2777,7 @@ export default function CaptainAppPage() {
                       ];
 
                       // Count current water bottles ordered on this table
-                      const tableOrders = activeOrders.filter(o => 
-                        o.table_no.toLowerCase() === detailTable.name.toLowerCase() || 
-                        o.table_no.toLowerCase().includes(detailTable.name.toLowerCase())
-                      );
+                      const tableOrders = activeOrders.filter(o => matchesTableOrder(o, detailTable.name, detailTable.id));
                       const totalWaterOrdered = tableOrders.reduce((sum, ord) => {
                         return sum + (ord.items_json || []).reduce((subSum, it) => {
                           const isWater = (it.item?.name || '').toLowerCase().includes('water');
@@ -2483,7 +2820,7 @@ export default function CaptainAppPage() {
                     {/* 4. Complete Dish Status Board: Ready at Pass vs Cooking in Kitchen */}
                     {(() => {
                       const tableOrders = activeOrders
-                        .filter(o => o.table_no.toLowerCase() === detailTable.name.toLowerCase() || o.table_no.toLowerCase().includes(detailTable.name.toLowerCase()))
+                        .filter(o => matchesTableOrder(o, detailTable.name, detailTable.id))
                         .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
 
                       // Extract dishes into Served to Table vs Ready at Pass vs Still Cooking
@@ -2687,27 +3024,27 @@ export default function CaptainAppPage() {
                                     </span>
                                   </div>
 
-                                  <div className="space-y-1.5">
-                                    {(rnd.items_json || []).map((it, idx) => {
-                                      const dName = it.item?.name || 'Dish';
-                                      const isItemCancelling = cancellingItemId === `${rnd.id}_${dName}`;
-                                      return (
-                                        <div key={idx} className="flex items-center justify-between text-[12px] py-1.5 px-2 rounded-xl border border-zinc-100 hover:border-zinc-200 bg-white transition-colors">
-                                          <div className="flex items-center gap-2 min-w-0">
-                                            <span className="font-bold text-zinc-800 bg-zinc-100 px-1.5 py-0.5 rounded text-[11px] tabular-nums shrink-0">
-                                              {it.quantity || 1}×
-                                            </span>
-                                            <span className="text-zinc-900 font-semibold truncate">{dName}</span>
-                                          </div>
-                                          <div className="flex items-center gap-2.5 shrink-0">
-                                            <span className="font-bold text-zinc-700 tabular-nums text-[12.5px]">
-                                              ₹{((it.price || 0) * (it.quantity || 1)).toFixed(0)}
-                                            </span>
-                                            {rnd.payment_status !== 'PAID' && rnd.status !== 'COMPLETED' && (
-                                              <button
-                                                type="button"
-                                                disabled={isItemCancelling}
-                                                onClick={() => handleCancelItemFromCaptain(rnd, dName, it.quantity || 1)}
+                                    <div className="space-y-1.5">
+                                      {(rnd.items_json || []).map((it, idx) => {
+                                        const dName = it.item?.name || 'Dish';
+                                        const isItemCancelling = cancellingItemId === `${rnd.id}_${idx}` || cancellingItemId === `${rnd.id}_${dName}`;
+                                        return (
+                                          <div key={idx} className="flex items-center justify-between text-[12px] py-1.5 px-2 rounded-xl border border-zinc-100 hover:border-zinc-200 bg-white transition-colors">
+                                            <div className="flex items-center gap-2 min-w-0">
+                                              <span className="font-bold text-zinc-800 bg-zinc-100 px-1.5 py-0.5 rounded text-[11px] tabular-nums shrink-0">
+                                                {it.quantity || 1}×
+                                              </span>
+                                              <span className="text-zinc-900 font-semibold truncate">{dName}</span>
+                                            </div>
+                                            <div className="flex items-center gap-2.5 shrink-0">
+                                              <span className="font-bold text-zinc-700 tabular-nums text-[12.5px]">
+                                                ₹{((it.price || 0) * (it.quantity || 1)).toFixed(0)}
+                                              </span>
+                                              {rnd.payment_status !== 'PAID' && rnd.status !== 'COMPLETED' && (
+                                                <button
+                                                  type="button"
+                                                  disabled={isItemCancelling}
+                                                  onClick={() => handleCancelItemFromCaptain(rnd, dName, it.quantity || 1, idx)}
                                                 title={rnd.status === 'PREPARING' ? "Cancel item & sound Kitchen Hold Siren" : "Remove item from table"}
                                                 className="w-6 h-6 rounded-lg bg-zinc-50 hover:bg-red-50 text-zinc-400 hover:text-red-600 border border-zinc-200/80 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
                                               >
@@ -2927,12 +3264,24 @@ export default function CaptainAppPage() {
       {/* ── WAITER BILL / RECEIPT BREAKDOWN MODAL ── */}
       {isViewingBill && detailTable && (() => {
         const tableOrders = activeOrders
-          .filter(o => o.table_no.toLowerCase() === detailTable.name.toLowerCase() || o.table_no.toLowerCase().includes(detailTable.name.toLowerCase()))
+          .filter(o => matchesTableOrder(o, detailTable.name, detailTable.id))
           .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-        
-        const subtotal = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-        const gst = Number((subtotal * 0.05).toFixed(2));
-        const grandTotal = subtotal + gst;
+
+        const subtotal = tableOrders.reduce((sum, rnd) => {
+          const rndSub = (rnd.items_json || []).reduce(
+            (s, it) => s + Number(it.price ?? it.item?.basePrice ?? 0) * Number(it.quantity ?? 1),
+            0
+          );
+          return sum + rndSub;
+        }, 0);
+        const billCalc = calculateBillTaxes({
+          subtotal,
+          isDineIn: true,
+          settings: restaurantConfig.taxSettings,
+        });
+        const totalTaxes = billCalc.totalGst + billCalc.serviceChargeAmount;
+        const storedOrdersTotal = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+        const grandTotal = storedOrdersTotal > 0 ? storedOrdersTotal : billCalc.grandTotal;
 
         return (
           <div 
@@ -2994,12 +3343,12 @@ export default function CaptainAppPage() {
                 {/* Calculation summary */}
                 <div className="pt-3 border-t border-dashed border-zinc-200 space-y-1.5 text-[12px] text-zinc-500">
                   <div className="flex justify-between">
-                    <span>Subtotal</span>
+                    <span>Items Subtotal</span>
                     <span className="tabular-nums font-bold text-zinc-800">₹{subtotal.toFixed(0)}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>GST (5%)</span>
-                    <span className="tabular-nums font-bold text-zinc-800">₹{gst.toFixed(0)}</span>
+                    <span>{billCalc.isInclusive ? 'Incl. Tax & Charges' : 'Tax & Service Charges'}</span>
+                    <span className="tabular-nums font-bold text-zinc-800">₹{totalTaxes.toFixed(0)}</span>
                   </div>
                   <div className="flex justify-between pt-2 border-t border-zinc-200 text-[15px] font-black text-zinc-950">
                     <span>Total Bill</span>
@@ -3125,18 +3474,100 @@ export default function CaptainAppPage() {
                 </div>
               </div>
 
-              {/* Menu Search Bar */}
-              <div className="p-3 border-b border-zinc-100 bg-white">
-                <div className="relative">
-                  <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
-                  <input
-                    type="text"
-                    value={menuSearch}
-                    onChange={e => setMenuSearch(e.target.value)}
-                    placeholder="Search dishes (e.g. Fries, Tikka)..."
-                    className="w-full pl-9 pr-4 py-2.5 rounded-xl bg-zinc-50 border border-zinc-200 text-[13px] focus:outline-none focus:border-[#E46254] font-medium"
-                  />
+              {/* Menu Search Bar + Quick New Item */}
+              <div className="p-3 border-b border-zinc-100 bg-white space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+                    <input
+                      type="text"
+                      value={menuSearch}
+                      onChange={e => setMenuSearch(e.target.value)}
+                      placeholder="Search dishes (e.g. Fries, Tikka)..."
+                      className="w-full pl-9 pr-4 py-2.5 rounded-xl bg-zinc-50 border border-zinc-200 text-[13px] focus:outline-none focus:border-[#E46254] font-medium"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickDishError('');
+                      setShowQuickDishForm(prev => !prev);
+                    }}
+                    className={`px-3 py-2.5 rounded-xl text-[12px] font-bold flex items-center gap-1 shrink-0 cursor-pointer border transition-colors ${
+                      showQuickDishForm
+                        ? 'bg-zinc-900 text-white border-zinc-900'
+                        : 'bg-zinc-50 hover:bg-zinc-100 text-zinc-800 border-zinc-200'
+                    }`}
+                  >
+                    <Plus size={14} />
+                    <span>New Item</span>
+                  </button>
                 </div>
+
+                {showQuickDishForm && (
+                  <form onSubmit={handleCreateQuickMenuItem} className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">Create Menu Item</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowQuickDishForm(false)}
+                        className="text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        required
+                        value={quickDishName}
+                        onChange={e => setQuickDishName(e.target.value)}
+                        placeholder="Dish name"
+                        className="col-span-2 px-3 py-2 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium focus:outline-none focus:border-[#E46254]"
+                      />
+                      <input
+                        type="number"
+                        required
+                        min={0}
+                        step="0.01"
+                        value={quickDishPrice}
+                        onChange={e => setQuickDishPrice(e.target.value)}
+                        placeholder="₹ Price"
+                        className="px-3 py-2 rounded-xl bg-white border border-zinc-200 text-[12px] font-bold focus:outline-none focus:border-[#E46254]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={quickDishCategory}
+                        onChange={e => setQuickDishCategory(e.target.value)}
+                        placeholder="Category (e.g. Main Course)"
+                        className="flex-1 px-3 py-1.5 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium focus:outline-none focus:border-[#E46254]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setQuickDishVeg(v => !v)}
+                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer shrink-0 ${
+                          quickDishVeg
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                        }`}
+                      >
+                        {quickDishVeg ? 'Veg' : 'Non-Veg'}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={creatingQuickDish}
+                        className="px-3.5 py-1.5 rounded-xl bg-[#E46254] hover:bg-[#d04e41] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {creatingQuickDish ? 'Saving...' : 'Save & Add'}
+                      </button>
+                    </div>
+                    {quickDishError && (
+                      <p className="text-[11px] font-semibold text-rose-600">{quickDishError}</p>
+                    )}
+                  </form>
+                )}
               </div>
 
               {/* Category Pills Bar */}
@@ -3174,17 +3605,27 @@ export default function CaptainAppPage() {
                           inCart ? 'border-[#E46254]/50 ring-1 ring-[#E46254]/20' : 'border-zinc-200/80 hover:border-zinc-300'
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="min-w-0 pr-2">
-                            <div className="flex items-center gap-1.5">
-                              <span className={`w-2 h-2 rounded-full shrink-0 ${dish.is_veg === false ? 'bg-red-500' : 'bg-emerald-500'}`} />
-                              <h4 className="text-[14px] font-bold text-zinc-900 leading-snug truncate">
-                                {dish.name}
-                              </h4>
+                        <div className="flex items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0 pr-2">
+                            {(dish.img_url || dish.image_url || extractDishImageUrl(dish.description)) && (
+                              <img
+                                src={getOptimizedImageUrl(dish.img_url || dish.image_url || extractDishImageUrl(dish.description), 160)}
+                                alt={dish.name}
+                                loading="lazy"
+                                className="w-10 h-10 rounded-xl object-cover object-center border border-zinc-200 shrink-0 bg-zinc-50"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className={`w-2 h-2 rounded-full shrink-0 ${dish.is_veg === false ? 'bg-red-500' : 'bg-emerald-500'}`} />
+                                <h4 className="text-[14px] font-bold text-zinc-900 leading-snug truncate">
+                                  {dish.name}
+                                </h4>
+                              </div>
+                              <span className="text-[13px] font-extrabold text-[#E46254] tabular-nums mt-0.5 block">
+                                ₹{dish.base_price}
+                              </span>
                             </div>
-                            <span className="text-[13px] font-extrabold text-[#E46254] tabular-nums mt-0.5 block">
-                              ₹{dish.base_price}
-                            </span>
                           </div>
 
                           {inCart ? (

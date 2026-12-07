@@ -19,6 +19,7 @@ import { groupOrdersIntoSessions, extractSessionId, extractUserNote } from "@/ut
 import { LocalSqliteStore, generateUUID } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
+import { logOrderAuditEvent } from "@/utils/auditLogger";
 
 interface OrderItem {
   item: { id: string; name: string; basePrice?: number; category?: string; isVeg?: boolean; notes?: string };
@@ -891,6 +892,21 @@ function BillModal({
                           });
                         });
                       });
+                      if (session.isPaid && session.rounds[0]?.restaurant_id) {
+                        void logOrderAuditEvent(createClient(), {
+                          restaurantId: session.rounds[0].restaurant_id,
+                          orderId: session.rounds[0].id,
+                          tableNo: session.table_no,
+                          eventType: 'BILL_REPRINTED',
+                          itemName: 'Paid Bill Reprint',
+                          quantity: 1,
+                          amount: finalGrandTotal,
+                          actorName: 'POS Counter',
+                          actorRole: 'CASHIER',
+                          reason: 'Reprinted paid bill from Orders modal',
+                          metadata: { source: 'ORDERS_COUNTER' },
+                        });
+                      }
                       printThermalChit({
                         type: 'BILL',
                         tableName: session.table_no,
@@ -1827,6 +1843,37 @@ export default function LiveOrdersPage() {
       items_json: currentItems,
       total: updatedRoundTotal,
     };
+    if (delta < 0) {
+      const removedQty = Math.min(currentQty, Math.abs(delta));
+      const unitPrice = Number(existing.price ?? existing.item?.basePrice ?? 0);
+      const removedAmt = unitPrice * removedQty;
+      const safeDish = itemName.replace(/[|\[\]]/g, "").slice(0, 40);
+      const voidTag = `[VOID_ITEM:${safeDish}|₹${Math.round(removedAmt)}|POS Counter|${targetRound.status}]`;
+      updatePayload.note = [targetRound.note, voidTag].filter(Boolean).join(" ").trim();
+
+      if (restaurantId) {
+        void logOrderAuditEvent(supabase, {
+          restaurantId,
+          orderId: roundId,
+          tableNo: targetRound.table_no,
+          eventType: isRoundEmpty ? "ORDER_CANCELLED" : "ITEM_CANCELLED",
+          itemName,
+          quantity: removedQty,
+          amount: removedAmt,
+          actorName: "POS Counter",
+          actorRole: "CASHIER",
+          reason:
+            targetRound.status === "PREPARING" || targetRound.status === "SERVED"
+              ? `Cancelled mid-service (${targetRound.status}) via Orders`
+              : "Removed via Orders counter",
+          metadata: {
+            source: "ORDERS_COUNTER",
+            orderStatus: targetRound.status,
+            wasRunningTable: targetRound.payment_status !== "PAID",
+          },
+        });
+      }
+    }
     if (isRoundEmpty) {
       updatePayload.status = 'CANCELLED';
     } else {
@@ -2340,6 +2387,28 @@ export default function LiveOrdersPage() {
       const validIds = session.rounds.map(r => r.id).filter(Boolean);
       if (validIds.length > 0) {
         await supabase.from('orders').update({ status: 'COMPLETED', payment_status: 'PAID' }).in('id', validIds);
+
+        if (discountAmount > 0 && session.rounds[0]?.id) {
+          const leadRound = session.rounds[0];
+          const nextNote = [leadRound.note, `[Discount: ₹${discountAmount.toFixed(0)}]`].filter(Boolean).join(" ").trim();
+          const nextTotal = Math.max(0, Number(leadRound.total || 0) - discountAmount);
+          await supabase.from('orders').update({ note: nextNote, total: nextTotal }).eq('id', leadRound.id);
+        }
+      }
+      if (discountAmount > 0 && restaurantId) {
+        void logOrderAuditEvent(supabase, {
+          restaurantId,
+          orderId: session.rounds[0]?.id || null,
+          tableNo: session.table_no,
+          eventType: 'DISCOUNT_APPLIED',
+          itemName: 'Table Settlement Discount',
+          quantity: 1,
+          amount: discountAmount,
+          actorName: 'POS Counter',
+          actorRole: 'CASHIER',
+          reason: 'Applied during table settlement in Orders',
+          metadata: { source: 'ORDERS_COUNTER' },
+        });
       }
       if (restaurantId && session.table_no) {
         await supabase

@@ -16,7 +16,9 @@ import {
   ExtractedPalette, 
   isDarkColor, 
   getAdaptiveThemeTokens 
-} from "@/utils/colorExtractor";
+} from "@/utils/colorExtractor";
+import { extractDishImageUrl, extractVariantsFromDescription } from "@/utils/menuItemVariants";
+import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 
 export default function StudioDesignerPage() {
   const supabase = createClient();
@@ -149,9 +151,9 @@ export default function StudioDesignerPage() {
           const mappedItems = menuData.map((d: any) => ({
             id: d.id,
             name: d.name,
-            desc: d.description,
+            desc: extractVariantsFromDescription(d.description, Number(d.base_price || 0)).cleanDescription,
             basePrice: d.base_price,
-            img: d.img_url,
+            img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
             category: d.category,
             badge: d.badge,
             dietary: d.dietary,

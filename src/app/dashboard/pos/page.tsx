@@ -29,6 +29,7 @@ import { LocalSqliteStore, getCanonicalRestaurantId } from "@/lib/localSqliteSto
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { LocalCache } from "@/utils/localCache";
 import { SyncBus } from "@/utils/syncBus";
+import { logOrderAuditEvent } from "@/utils/auditLogger";
 
 function generateUUID(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -215,6 +216,7 @@ export default function PosPage() {
   const [selectedZone, setSelectedZone] = useState<string>("ALL");
 
   // Set of dismissed/acknowledged order IDs for floor card alert (hydrated post-mount to avoid SSR mismatch)
+  const printedBillCountsRef = useRef<Record<string, number>>({});
   const [acknowledgedOrderIds, setAcknowledgedOrderIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     try {
@@ -1767,18 +1769,50 @@ export default function PosPage() {
         0
       );
 
+      const qtyReduced = Math.max(0, Number(editingRoundItem.quantity || 0) - Number(editItemQty || 0));
+      let nextNote = order.note || null;
+      if (qtyReduced > 0) {
+        const reducedAmt = unitPrice * qtyReduced;
+        const safeDish = finalName.replace(/[|\[\]]/g, "").slice(0, 40);
+        const voidTag = `[VOID_ITEM:${safeDish}|₹${Math.round(reducedAmt)}|POS Counter|${order.status}]`;
+        nextNote = [order.note, voidTag].filter(Boolean).join(" ").trim();
+      }
+
       const { error } = await supabase
         .from("orders")
         .update({
           items_json: updatedItems,
           total: newTotal,
+          ...(qtyReduced > 0 ? { note: nextNote } : {}),
         })
         .eq("id", orderId);
 
       if (error) throw error;
 
+      if (qtyReduced > 0 && restaurantId) {
+        void logOrderAuditEvent(supabase, {
+          restaurantId,
+          orderId,
+          tableNo: order.table_no,
+          eventType: "ITEM_CANCELLED",
+          itemName: finalName,
+          quantity: qtyReduced,
+          amount: unitPrice * qtyReduced,
+          actorName: "POS Counter",
+          actorRole: "CASHIER",
+          reason: `Quantity reduced (${editingRoundItem.quantity} -> ${editItemQty}) via POS`,
+          metadata: {
+            source: "POS_TERMINAL",
+            orderStatus: order.status,
+            wasRunningTable: order.payment_status !== "PAID",
+          },
+        });
+      }
+
       setActiveOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, items_json: updatedItems, total: newTotal } : o))
+        prev.map((o) =>
+          o.id === orderId ? { ...o, items_json: updatedItems, total: newTotal, note: nextNote || o.note } : o
+        )
       );
 
       showToast(`Updated ${finalName}`);
@@ -1805,18 +1839,46 @@ export default function PosPage() {
 
     setIsSubmitting(true);
     try {
+      const removedRaw = order.items_json[itemIndex];
+      const removedQty = Math.max(1, Number(removedRaw?.quantity || 1));
+      const removedAmt =
+        Number(removedRaw?.price ?? removedRaw?.basePrice ?? removedRaw?.item?.basePrice ?? 0) * removedQty;
+      const safeDish = itemName.replace(/[|\[\]]/g, "").slice(0, 40);
+      const voidTag = `[VOID_ITEM:${safeDish}|₹${Math.round(removedAmt)}|POS Counter|${order.status}]`;
+
       const updatedItems = order.items_json.filter((_: any, idx: number) => idx !== itemIndex);
 
       if (updatedItems.length === 0) {
+        const nextCancelledNote = `${order.note || ""} [All items removed by staff] ${voidTag}`.trim();
         const { error } = await supabase
           .from("orders")
           .update({
             status: "CANCELLED",
-            note: `${order.note || ""} [All items removed by staff]`.trim(),
+            note: nextCancelledNote,
           })
           .eq("id", orderId);
 
         if (error) throw error;
+
+        if (restaurantId) {
+          void logOrderAuditEvent(supabase, {
+            restaurantId,
+            orderId,
+            tableNo: order.table_no,
+            eventType: "ORDER_CANCELLED",
+            itemName,
+            quantity: removedQty,
+            amount: removedAmt,
+            actorName: "POS Counter",
+            actorRole: "CASHIER",
+            reason: "All items removed via POS",
+            metadata: {
+              source: "POS_TERMINAL",
+              orderStatus: order.status,
+              wasRunningTable: order.payment_status !== "PAID",
+            },
+          });
+        }
 
         setActiveOrders((prev) => prev.filter((o) => o.id !== orderId));
         showToast(`Removed ${itemName} & cancelled empty Round #${roundNumber}`);
@@ -1825,19 +1887,43 @@ export default function PosPage() {
           (sum: number, it: any) => sum + Number(it.price || it.basePrice || 0) * Number(it.quantity || 1),
           0
         );
+        const nextNote = [order.note, voidTag].filter(Boolean).join(" ").trim();
 
         const { error } = await supabase
           .from("orders")
           .update({
             items_json: updatedItems,
             total: newTotal,
+            note: nextNote,
           })
           .eq("id", orderId);
 
         if (error) throw error;
 
+        if (restaurantId) {
+          void logOrderAuditEvent(supabase, {
+            restaurantId,
+            orderId,
+            tableNo: order.table_no,
+            eventType: "ITEM_CANCELLED",
+            itemName,
+            quantity: removedQty,
+            amount: removedAmt,
+            actorName: "POS Counter",
+            actorRole: "CASHIER",
+            reason: `Removed from Round #${roundNumber} via POS`,
+            metadata: {
+              source: "POS_TERMINAL",
+              orderStatus: order.status,
+              wasRunningTable: order.payment_status !== "PAID",
+            },
+          });
+        }
+
         setActiveOrders((prev) =>
-          prev.map((o) => (o.id === orderId ? { ...o, items_json: updatedItems, total: newTotal } : o))
+          prev.map((o) =>
+            o.id === orderId ? { ...o, items_json: updatedItems, total: newTotal, note: nextNote } : o
+          )
         );
         showToast(`Removed ${itemName} from Round #${roundNumber}`);
       }
@@ -2051,6 +2137,7 @@ export default function PosPage() {
     const custNameSnapshot = manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest";
     const custPhoneSnapshot = manualCustomerPhone.trim() || activeSession?.customerPhone || "";
     const stagedCartSnapshot = [...manualCart];
+    const discSnap = effectiveDiscount;
     const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
     const orderIds = nonCancelledOrders.map((o) => o.id);
     const idSet = new Set(orderIds);
@@ -2066,19 +2153,22 @@ export default function PosPage() {
         isReady: true,
       }));
       const manualTotal = stagedCartSnapshot.reduce((s, it) => s + it.price * it.quantity, 0);
+      const discTag = discSnap > 0 && nonCancelledOrders.length === 0 ? ` [Discount: ₹${discSnap.toFixed(0)}]` : "";
+      const netManualTotal =
+        discSnap > 0 && nonCancelledOrders.length === 0 ? Math.max(0, manualTotal - discSnap) : manualTotal;
       localManualOrder = {
         id: generateUUID(),
         restaurant_id: restIdSnapshot || "",
         table_no: tableSnapshot,
         customer_name: custNameSnapshot,
         customer_phone: custPhoneSnapshot || undefined,
-        total: manualTotal,
+        total: netManualTotal,
         items_json: unsavedPayload,
         status: "COMPLETED",
         payment_status: "PAID",
         payment_method: "COUNTER",
         created_at: new Date().toISOString(),
-        note: `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]`,
+        note: `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]${discTag}`,
       };
       allItemsForArchive.push(...unsavedPayload);
     }
@@ -2200,9 +2290,37 @@ export default function PosPage() {
               .from("orders")
               .update({ payment_status: "PAID", payment_method: "COUNTER" })
               .in("id", orderIds);
+
+            // Persist Dine-In discount metadata & adjusted total on lead order if discounted
+            if (!updErr && discSnap > 0 && nonCancelledOrders[0]?.id) {
+              const leadOrd = nonCancelledOrders[0];
+              const nextLeadNote = [leadOrd.note, `[Discount: ₹${discSnap.toFixed(0)}]`].filter(Boolean).join(" ").trim();
+              const nextLeadTotal = Math.max(0, Number(leadOrd.total || 0) - discSnap);
+              await supabase
+                .from("orders")
+                .update({ note: nextLeadNote, total: nextLeadTotal })
+                .eq("id", leadOrd.id);
+            }
+
             if (!updErr) {
               await Promise.all(orderIds.map((oId) => LocalSqliteStore.markOrderSynced(oId)));
             }
+          }
+
+          if (discSnap > 0 && restIdSnapshot) {
+            void logOrderAuditEvent(supabase, {
+              restaurantId: restIdSnapshot,
+              orderId: nonCancelledOrders[0]?.id || localManualOrder?.id || null,
+              tableNo: tableSnapshot,
+              eventType: "DISCOUNT_APPLIED",
+              itemName: "Dine-In Bill Discount",
+              quantity: 1,
+              amount: discSnap,
+              actorName: "POS Counter",
+              actorRole: "CASHIER",
+              reason: `Applied during Dine-In settlement`,
+              metadata: { source: "POS_TERMINAL" },
+            });
           }
         }
       } catch (err) {
@@ -2467,6 +2585,27 @@ export default function PosPage() {
     setPrintChit(billChitData);
 
     const resolvedPaymentMode = override?.paymentMode || (activeSession?.isPaid ? "CASH" : "PRE-BILL");
+
+    if (!override?.items && restaurantId) {
+      const printKey = `${targetTableName}_${activeSession?.orders?.[0]?.id || "cur"}`;
+      const prevCount = printedBillCountsRef.current[printKey] || 0;
+      printedBillCountsRef.current[printKey] = prevCount + 1;
+      if (prevCount >= 1) {
+        void logOrderAuditEvent(supabase, {
+          restaurantId,
+          orderId: activeSession?.orders?.[0]?.id || null,
+          tableNo: targetTableName,
+          eventType: "BILL_REPRINTED",
+          itemName: "Dine-In Bill Reprint",
+          quantity: 1,
+          amount: grandTotal,
+          actorName: "POS Counter",
+          actorRole: "CASHIER",
+          reason: `Print #${prevCount + 1} for ${targetTableName}`,
+          metadata: { source: "POS_TERMINAL", printNumber: prevCount + 1 },
+        });
+      }
+    }
 
     printThermalChit({
       restaurantName,
@@ -2796,6 +2935,22 @@ export default function PosPage() {
 
       showToast(`${tokenFormatted} punched & paid (₹${totalSnap})`);
 
+      if (discSnap > 0 && restaurantId) {
+        void logOrderAuditEvent(supabase, {
+          restaurantId,
+          orderId: localTakeawayId,
+          tableNo: tokenIdentifier,
+          eventType: "DISCOUNT_APPLIED",
+          itemName: "Takeaway Discount",
+          quantity: 1,
+          amount: discSnap,
+          actorName: "POS Counter",
+          actorRole: "CASHIER",
+          reason: "Applied on Takeaway order",
+          metadata: { source: "POS_TERMINAL" },
+        });
+      }
+
       setTakeawayCart([]);
       setTakeawayCustomerName("");
       setTakeawayCustomerPhone("");
@@ -2954,6 +3109,21 @@ export default function PosPage() {
   };
 
   const handleReprintTakeawayOrder = (order: OrderRecord) => {
+    if (restaurantId) {
+      void logOrderAuditEvent(supabase, {
+        restaurantId,
+        orderId: order.id,
+        tableNo: order.table_no,
+        eventType: "BILL_REPRINTED",
+        itemName: "Takeaway Receipt Reprint",
+        quantity: 1,
+        amount: Number(order.total || 0),
+        actorName: "POS Counter",
+        actorRole: "CASHIER",
+        reason: "Reprinted takeaway receipt via POS",
+        metadata: { source: "POS_TERMINAL" },
+      });
+    }
     let items: any[] = [];
     if (Array.isArray(order.items_json)) {
       items = order.items_json.map((it: any) => ({

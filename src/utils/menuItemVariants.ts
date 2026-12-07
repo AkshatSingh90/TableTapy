@@ -53,6 +53,15 @@ export function getDefaultVariantsConfig(basePrice: number = 0): ItemVariantsCon
 }
 
 /**
+ * Extracts clean dish image URL stored in `[IMG:<url>]` inside `description`.
+ */
+export function extractDishImageUrl(rawDescription?: string | null): string {
+  if (!rawDescription) return "";
+  const match = rawDescription.match(/\[IMG:(https?:\/\/[^\]\s]+)\]/i);
+  return match && match[1] ? match[1].trim() : "";
+}
+
+/**
  * Extracts clean user description and structured variants configuration.
  */
 export function extractVariantsFromDescription(
@@ -92,6 +101,7 @@ export function extractVariantsFromDescription(
   const cleanDescription = rawDescription
     .replace(/\[VARIANTS_B64:[^\]]+\]\s*/gi, "")
     .replace(/\[VARIANTS:[^\]]+\]\s*/gi, "")
+    .replace(/\[IMG:[^\]]+\]\s*/gi, "")
     .replace(/\[REST:[^\]]+\]\s*/gi, "")
     .replace(/\[REST\s*:\s*[^\]]+\]\s*/gi, "")
     .replace(/rest:[0-9a-fA-F-]{10,}\s*/gi, "")
@@ -128,14 +138,20 @@ export function extractVariantsFromDescription(
 }
 
 /**
- * Serializes user description with variants config and optional restaurant ID tag.
+ * Serializes user description with variants config, optional restaurant ID tag, and optional image URL tag.
  */
 export function buildTaggedDescription(
   userDescription: string,
   config: ItemVariantsConfig,
-  restaurantId?: string | null
+  restaurantId?: string | null,
+  imageUrl?: string | null
 ): string {
-  const clean = (userDescription || "").trim();
+  const clean = (userDescription || "")
+    .replace(/\[VARIANTS_B64:[^\]]+\]\s*/gi, "")
+    .replace(/\[VARIANTS:[^\]]+\]\s*/gi, "")
+    .replace(/\[IMG:[^\]]+\]\s*/gi, "")
+    .replace(/\[REST:[^\]]+\]\s*/gi, "")
+    .trim();
   let serializedVariants = "";
 
   if (config && (config.hasPortions || config.hasAddons || (config.prepTags && config.prepTags.length > 0))) {
@@ -151,6 +167,10 @@ export function buildTaggedDescription(
   }
 
   const parts = [clean, serializedVariants];
+  const trimmedImg = (imageUrl || "").trim();
+  if (trimmedImg && /^https?:\/\//i.test(trimmedImg)) {
+    parts.push(`[IMG:${trimmedImg}]`);
+  }
   if (restaurantId) {
     parts.push(`[REST:${restaurantId}]`);
   }

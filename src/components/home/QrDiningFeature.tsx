@@ -20,11 +20,11 @@ const features = [
 ];
 
 const menuItems = [
-  { name: "Shawarma", category: "MAIN COURSE", price: "₹230", veg: false },
-  { name: "Truffle Riosto", category: "ICE CREAMS", price: "₹65", veg: true },
-  { name: "aa", category: "DRINKS", price: "₹200", veg: true },
-  { name: "svb", category: "BURGERS", price: "₹1234", veg: true },
-  { name: "Fries", category: "DRINKS", price: "₹12", veg: true },
+  { name: "Grilled Shawarma", category: "MAIN COURSE", price: "₹230", veg: false },
+  { name: "Truffle Risotto", category: "MAINS", price: "₹365", veg: true },
+  { name: "Iced Cold Brew", category: "DRINKS", price: "₹200", veg: true },
+  { name: "Classic Smash Burger", category: "BURGERS", price: "₹340", veg: false },
+  { name: "Sea Salt Fries", category: "SIDES", price: "₹145", veg: true },
 ];
 
 function DietaryMark({ veg }: { veg: boolean }) {

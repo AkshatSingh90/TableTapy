@@ -7,6 +7,8 @@ import { ThermalTicketHero } from "@/components/home/ThermalTicketHero";
 
 const spaceGrotesk = Space_Grotesk({ subsets: ["latin"], display: "swap" });
 import { QrDiningFeature } from "@/components/home/QrDiningFeature";
+import { StarsLoyaltyFeature } from "@/components/home/StarsLoyaltyFeature";
+import { LocalFirstFeature } from "@/components/home/LocalFirstFeature";
 
 export const metadata = {
   title: "TableTapy — Restaurant POS from QR to Kitchen",
@@ -81,7 +83,7 @@ export default function MarketingHomepage() {
             <div className="mt-7 space-y-3">
               <div className="flex w-full flex-col items-start gap-3 sm:flex-row">
                 <FounderDemoDialog />
-                <Link href="/signup" className="group inline-flex min-h-[56px] w-full items-center justify-center gap-3 rounded-xl border border-[#E6D1CD] bg-white px-5 text-left text-zinc-900 shadow-[0_8px_22px_-16px_rgba(24,24,27,0.28)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#D9A59E] hover:shadow-[0_16px_28px_-18px_rgba(24,24,27,0.3)] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#E46254]/15 sm:w-auto">
+                <Link href="/download" className="group inline-flex min-h-[56px] w-full items-center justify-center gap-3 rounded-xl border border-[#E6D1CD] bg-white px-5 text-left text-zinc-900 shadow-[0_8px_22px_-16px_rgba(24,24,27,0.28)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#D9A59E] hover:shadow-[0_16px_28px_-18px_rgba(24,24,27,0.3)] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#E46254]/15 sm:w-auto">
                   <MonitorDown size={19} strokeWidth={1.8} className="shrink-0 text-[#C86256] transition-transform duration-200 group-hover:-translate-y-0.5" aria-hidden="true" />
                   <span className="flex flex-col leading-tight">
                     <span className="text-sm font-semibold">Download for Windows</span>
@@ -98,54 +100,9 @@ export default function MarketingHomepage() {
 
       <QrDiningFeature />
 
-      <section id="loyalty" className="scroll-mt-20 border-y border-zinc-200/80 bg-white px-4 py-10 sm:px-6 sm:py-12">
-        <div className="mx-auto max-w-6xl">
-          <header className="mx-auto max-w-3xl text-center">
-            <p className="text-[10px] font-semibold tracking-[0.2em] text-[#A95147]">TABLETAPY <span className="text-[#D69A24]">STARS</span></p>
-            <h2 className={`${spaceGrotesk.className} mt-2 text-[32px] font-semibold leading-[1.04] tracking-[-0.055em] text-zinc-950 sm:text-[42px]`}>Give good visits a reason to repeat.</h2>
-            <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-600">You set the spend milestones; guests earn Stars and redeem them on a future visit.</p>
-          </header>
+      <StarsLoyaltyFeature headingClassName={spaceGrotesk.className} />
 
-          <div className="mx-auto mt-7 grid max-w-4xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-2 sm:mt-9 sm:gap-x-5">
-            <div className="min-w-0 text-center">
-              <p className="whitespace-nowrap text-[9px] font-semibold tracking-[0.08em] text-[#A95147] sm:text-[10px] sm:tracking-[0.16em]">YOU SET</p>
-              <p className={`${spaceGrotesk.className} mt-1 whitespace-nowrap text-[16px] font-semibold leading-none tracking-[-0.05em] text-zinc-950 sm:text-[25px]`}>SPEND</p>
-            </div>
-            <span aria-hidden="true" className="pb-0.5 text-lg font-light text-[#D69A24] sm:text-2xl">→</span>
-            <div className="min-w-0 text-center">
-              <p className="whitespace-nowrap text-[9px] font-semibold tracking-[0.08em] text-[#A95147] sm:text-[10px] sm:tracking-[0.16em]">GUESTS EARN</p>
-              <p className={`${spaceGrotesk.className} mt-1 whitespace-nowrap text-[18px] font-semibold leading-none tracking-[-0.055em] text-[#C86256] sm:text-[30px]`}>STARS</p>
-            </div>
-            <span aria-hidden="true" className="pb-0.5 text-lg font-light text-[#D69A24] sm:text-2xl">→</span>
-            <div className="min-w-0 text-center">
-              <p className="whitespace-nowrap text-[9px] font-semibold tracking-[0.08em] text-[#A95147] sm:text-[10px] sm:tracking-[0.16em]">NEXT VISIT</p>
-              <p className={`${spaceGrotesk.className} mt-1 whitespace-nowrap text-[16px] font-semibold leading-none tracking-[-0.05em] text-zinc-950 sm:text-[25px]`}>REDEEM</p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section className="px-4 py-14 sm:px-6 sm:py-20">
-        <div className="mx-auto grid max-w-6xl gap-8 md:grid-cols-[0.8fr_1.2fr] md:items-center">
-          <div>
-            <p className="text-[10px] font-semibold tracking-[0.18em] text-[#C86256]">LOCAL FIRST</p>
-            <h2 className="mt-3 max-w-md text-3xl font-semibold leading-tight tracking-[-0.045em] text-zinc-950 sm:text-4xl">A dropped connection shouldn’t stop the counter.</h2>
-            <p className="mt-4 max-w-lg text-sm leading-6 text-slate-600">Local data stays available on the POS. Changes can sync again when your internet connection returns.</p>
-          </div>
-          <div className="grid border-y border-zinc-200 sm:grid-cols-3 sm:border-y-0">
-            {[
-              ["Work locally", "The POS uses data stored on the device."],
-              ["Keep serving", "Continue billing during an internet outage."],
-              ["Sync again", "Queued changes can sync when you reconnect."],
-            ].map(([title, detail], index) => (
-              <div key={title} className={`py-4 sm:px-5 sm:py-3 ${index > 0 ? "border-t border-zinc-200 sm:border-l sm:border-t-0" : ""}`}>
-                <p className="text-sm font-semibold text-zinc-900">{title}</p>
-                <p className="mt-1.5 text-xs leading-5 text-slate-500">{detail}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
+      <LocalFirstFeature headingClassName={spaceGrotesk.className} />
 
       <section id="pricing" className="scroll-mt-20 border-y border-zinc-200/80 bg-[#F8FAFC] px-4 py-14 sm:px-6 sm:py-20">
         <div className="mx-auto max-w-5xl">

@@ -963,7 +963,9 @@ export function MenuTemplate({
                     <img 
                       src={item.img} 
                       alt={item.name}
-                      className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-106 pointer-events-none" 
+                      loading="lazy"
+                      onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
+                      className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-106 pointer-events-none" 
                     />
                   ) : (
                     <div className="relative w-full h-full flex flex-col items-center justify-center p-2 text-center bg-gradient-to-br from-stone-100 via-stone-50 to-stone-200/80 dark:from-zinc-900 dark:via-zinc-900/90 dark:to-zinc-950">
@@ -1048,7 +1050,9 @@ export function MenuTemplate({
                   <img 
                     src={item.img} 
                     alt={item.name}
-                    className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-106 pointer-events-none" 
+                    loading="lazy"
+                    onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
+                    className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-106 pointer-events-none" 
                   />
                 ) : (
                   <div className="flex flex-col items-center justify-center w-full h-full p-1 text-center bg-gradient-to-br from-stone-100 via-stone-50 to-stone-200/80 dark:from-zinc-900 dark:to-zinc-950">
@@ -1214,8 +1218,8 @@ export function ModifiersSheet({ item, primaryColor, radius = 'rounded', cardSty
       <div className={`relative w-full flex flex-col max-h-[88%] overflow-hidden animate-in slide-in-from-bottom-full duration-300 text-gray-900 shadow-2xl ${cardStyle === 'brutalist' ? 'bg-white border-t-4 border-l-4 border-r-4 border-black' : 'bg-white'} ${radSheetClass}`}>
         
         {item.img && (
-          <div className="relative h-44 shrink-0">
-            <img src={item.img} alt={item.name} className={`w-full h-full object-cover ${cardStyle === 'brutalist' ? 'border-b-4 border-black' : ''}`} />
+          <div className="relative h-44 shrink-0 overflow-hidden bg-stone-100">
+            <img src={item.img} alt={item.name} className={`w-full h-full object-cover object-center ${cardStyle === 'brutalist' ? 'border-b-4 border-black' : ''}`} />
             <button onClick={onClose} className={`absolute top-4 right-4 w-8 h-8 flex items-center justify-center transition-colors cursor-pointer ${cardStyle === 'brutalist' ? 'bg-white border-2 border-black text-black shadow-[2px_2px_0_0_#000]' : 'bg-black/50 backdrop-blur-md text-white rounded-full hover:bg-black/70'}`}>
               <X size={16} strokeWidth={cardStyle === 'brutalist' ? 3 : 2} />
             </button>

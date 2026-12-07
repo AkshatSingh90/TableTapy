@@ -74,43 +74,60 @@ export default function KitchenDisplayPage() {
   const [cancellationAlerts, setCancellationAlerts] = useState<KitchenCancellationAlert[]>([]);
   const [wastageLog, setWastageLog] = useState<WastageItem[]>([]);
   const [isWastageDrawerOpen, setIsWastageDrawerOpen] = useState(false);
+  const recentCancelChimeRef = React.useRef<Record<string, number>>({});
+
+  // Orders placed in OPEN_STAFF_APPROVAL mode carry [QR_PENDING_APPROVAL] while status is NEW
+  // and must stay off the kitchen display until a captain or POS fires them to PREPARING.
+  const isHeldForApproval = (ord?: { status?: string; note?: string | null } | null) => {
+    if (!ord) return false;
+    return ord.status === 'NEW' && Boolean((ord.note || '').includes('[QR_PENDING_APPROVAL]'));
+  };
 
   // Helper to deduplicate cancellation alerts and prevent duplicate cards on KDS
-  const pushCancellationAlert = (tableName: string, itemName: string, quantity: number, cancelledAt = Date.now()) => {
-    setCancellationAlerts(prev => {
-      const normalize = (t: string, i: string) => {
-        const cleanT = (t || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^table0*([0-9]+)$/, 'table$1');
-        const cleanI = (i || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-        return `${cleanT}__${cleanI}`;
-      };
+  const pushCancellationAlert = (tableName: string, itemName: string, quantity: number, cancelledAt = Date.now()): boolean => {
+    const normalize = (t: string, i: string) => {
+      const cleanT = (t || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^table0*([0-9]+)$/, 'table$1');
+      const cleanI = (i || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return `${cleanT}__${cleanI}`;
+    };
 
-      const targetKey = normalize(tableName, itemName);
-      const existingIdx = prev.findIndex(a => {
-        const key = normalize(a.tableName, a.itemName);
-        return key === targetKey && (a.status === 'pending' || Math.abs(Date.now() - a.cancelledAt) < 30000);
-      });
-
-      if (existingIdx !== -1) {
-        // Already exists in pending or was pushed in the last 30s. Update quantity if larger, but DO NOT create a second card!
-        const existing = prev[existingIdx];
-        if (quantity > existing.quantity) {
-          const next = [...prev];
-          next[existingIdx] = { ...existing, quantity };
-          return next;
-        }
-        return prev;
+    const targetKey = normalize(tableName, itemName);
+    const now = Date.now();
+    const lastChimeAt = recentCancelChimeRef.current[targetKey] || 0;
+      const isDuplicateAlert = now - lastChimeAt < 30000;
+      if (!isDuplicateAlert) {
+        recentCancelChimeRef.current[targetKey] = now;
       }
 
-      const newAlert: KitchenCancellationAlert = {
-        id: `alert_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        tableName: tableName || 'Counter',
-        itemName,
-        quantity: quantity || 1,
-        cancelledAt,
-        status: 'pending'
-      };
-      return [newAlert, ...prev];
-    });
+      setCancellationAlerts(prev => {
+        const existingIdx = prev.findIndex(a => {
+          const key = normalize(a.tableName, a.itemName);
+          return key === targetKey && (a.status === 'pending' || Math.abs(Date.now() - a.cancelledAt) < 30000);
+        });
+
+        if (existingIdx !== -1) {
+          // Already exists in pending or was pushed in the last 30s. Update quantity if larger, but DO NOT create a second card!
+          const existing = prev[existingIdx];
+          if (quantity > existing.quantity) {
+            const next = [...prev];
+            next[existingIdx] = { ...existing, quantity };
+            return next;
+          }
+          return prev;
+        }
+
+        const newAlert: KitchenCancellationAlert = {
+          id: `alert_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          tableName: tableName || 'Counter',
+          itemName,
+          quantity: quantity || 1,
+          cancelledAt,
+          status: 'pending'
+        };
+        return [newAlert, ...prev];
+      });
+
+      return !isDuplicateAlert;
   };
 
   // Fullscreen change listener
@@ -157,7 +174,8 @@ export default function KitchenDisplayPage() {
 
       setRestaurantId(restId);
 
-      // Fetch active kitchen orders - both 'NEW' (customer submitted) and 'PREPARING'
+      // Fetch active kitchen orders - both 'NEW' (direct-fire) and 'PREPARING'
+      // Exclude unapproved QR orders ([QR_PENDING_APPROVAL]) until a captain/POS accepts them.
       const { data: activeOrders } = await supabase
         .from('orders')
         .select('*')
@@ -166,7 +184,9 @@ export default function KitchenDisplayPage() {
         .order('created_at', { ascending: true });
 
       if (activeOrders) {
-        setOrders(activeOrders as KitchenOrder[]);
+        const visibleKitchenOrders = (activeOrders as KitchenOrder[]).filter(o => !isHeldForApproval(o));
+        setOrders(visibleKitchenOrders);
+        ordersRef.current = visibleKitchenOrders;
       }
 
       // Fetch recently served tickets for Recall capability
@@ -204,7 +224,10 @@ export default function KitchenDisplayPage() {
           (payload: any) => {
             if (payload.eventType === 'INSERT') {
               const newOrd = payload.new as KitchenOrder;
-              // Kitchen KDS shows both NEW and PREPARING tickets
+              if (isHeldForApproval(newOrd)) {
+                return;
+              }
+              // Kitchen KDS shows approved NEW and PREPARING tickets
               if (newOrd.status === 'PREPARING' || newOrd.status === 'NEW') {
                 setOrders(prev => {
                   if (prev.some(o => o.id === newOrd.id)) return prev;
@@ -217,6 +240,15 @@ export default function KitchenDisplayPage() {
             } else if (payload.eventType === 'UPDATE') {
               const updatedOrd = payload.new as KitchenOrder;
               const prevOrd = ordersRef.current.find(o => o.id === updatedOrd.id);
+
+              if (isHeldForApproval(updatedOrd)) {
+                setOrders(prev => {
+                  const next = prev.filter(o => o.id !== updatedOrd.id);
+                  ordersRef.current = next;
+                  return next;
+                });
+                return;
+              }
 
               if (updatedOrd.status === 'PREPARING' || updatedOrd.status === 'NEW') {
                 // Check if items were modified or cancelled while cooking (mid-prep)
@@ -239,8 +271,9 @@ export default function KitchenDisplayPage() {
                     const nextQty = nextMap.get(name) || 0;
                     if (nextQty < prevQty) {
                       const dropped = prevQty - nextQty;
-                      hasHoldAlert = true;
-                      pushCancellationAlert(updatedOrd.table_no || 'Counter', name, dropped, Date.now());
+                      if (pushCancellationAlert(updatedOrd.table_no || 'Counter', name, dropped, Date.now())) {
+                        hasHoldAlert = true;
+                      }
                     }
                   });
 
@@ -280,10 +313,15 @@ export default function KitchenDisplayPage() {
               } else if (['SERVED', 'COMPLETED', 'CANCELLED'].includes(updatedOrd.status)) {
                 // If entire ticket cancelled while preparing
                 if (updatedOrd.status === 'CANCELLED' && prevOrd && prevOrd.status === 'PREPARING') {
+                  let triggered = false;
                   (prevOrd.items_json || []).forEach(it => {
-                    pushCancellationAlert(updatedOrd.table_no || 'Counter', it.item?.name || 'Dish Item', it.quantity || 1, Date.now());
+                    if (pushCancellationAlert(updatedOrd.table_no || 'Counter', it.item?.name || 'Dish Item', it.quantity || 1, Date.now())) {
+                      triggered = true;
+                    }
                   });
-                  playKitchenHoldUrgentAlert(soundEnabled);
+                  if (triggered) {
+                    playKitchenHoldUrgentAlert(soundEnabled);
+                  }
                 }
 
                 setOrders(prev => {
@@ -317,8 +355,10 @@ export default function KitchenDisplayPage() {
         )
         .on('broadcast', { event: 'item_cancelled' }, ({ payload }: any) => {
           if (payload && payload.itemName) {
-            pushCancellationAlert(payload.tableName || 'Counter', payload.itemName, payload.quantity || 1, payload.cancelledAt || Date.now());
-            playKitchenHoldUrgentAlert(soundEnabled);
+            const isFreshAlert = pushCancellationAlert(payload.tableName || 'Counter', payload.itemName, payload.quantity || 1, payload.cancelledAt || Date.now());
+            if (isFreshAlert) {
+              playKitchenHoldUrgentAlert(soundEnabled);
+            }
           }
         })
         .on('broadcast', { event: 'item_added' }, ({ payload }: any) => {
@@ -340,8 +380,9 @@ export default function KitchenDisplayPage() {
           .order('created_at', { ascending: true });
 
         if (freshActive) {
-          setOrders(freshActive as KitchenOrder[]);
-          ordersRef.current = freshActive as KitchenOrder[];
+          const visibleActive = (freshActive as KitchenOrder[]).filter(o => !isHeldForApproval(o));
+          setOrders(visibleActive);
+          ordersRef.current = visibleActive;
         }
       };
 
@@ -354,11 +395,19 @@ export default function KitchenDisplayPage() {
       document.addEventListener('visibilitychange', handleVisibilityChange);
       window.addEventListener('focus', handleVisibilityChange);
       window.addEventListener('online', syncActiveKitchen);
+
+      cleanupListeners = () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        window.removeEventListener('focus', handleVisibilityChange);
+        window.removeEventListener('online', syncActiveKitchen);
+      };
     };
 
+    let cleanupListeners: (() => void) | null = null;
     init();
 
     return () => {
+      if (cleanupListeners) cleanupListeners();
       if (channel) supabase.removeChannel(channel);
     };
   }, [soundEnabled]);

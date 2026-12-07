@@ -52,6 +52,8 @@ export default function StaffsDashboardPage() {
   // Delete State
   const [staffToDelete, setStaffToDelete] = useState<StaffRecord | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const [pinError, setPinError] = useState('');
 
   // Copy Feedback
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -195,8 +197,13 @@ export default function StaffsDashboardPage() {
   };
 
   const handleUpdatePin = async () => {
+    setPinError('');
     if (pinDraft.length !== 4 || isNaN(Number(pinDraft))) {
-      alert("PIN must be exactly 4 digits.");
+      setPinError("PIN must be exactly 4 digits.");
+      return;
+    }
+    if (!restaurantId) {
+      setPinError("Restaurant session not loaded. Please refresh and try again.");
       return;
     }
 
@@ -208,19 +215,16 @@ export default function StaffsDashboardPage() {
         .update({ bg_pattern: newPattern })
         .eq('id', restaurantId);
 
-      if (!error) {
-        setStaffPin(pinDraft);
-        localStorage.setItem(`tabletapy_staff_pin_${restaurantId}`, pinDraft);
-        setIsEditingPin(false);
-      } else {
-        localStorage.setItem(`tabletapy_staff_pin_${restaurantId}`, pinDraft);
-        setStaffPin(pinDraft);
-        setIsEditingPin(false);
+      if (error) {
+        setPinError(error.message || "Failed to update PIN in cloud database. Existing PIN remains active.");
+        return;
       }
-    } catch (err) {
-      localStorage.setItem(`tabletapy_staff_pin_${restaurantId}`, pinDraft);
+
       setStaffPin(pinDraft);
+      localStorage.setItem(`tabletapy_staff_pin_${restaurantId}`, pinDraft);
       setIsEditingPin(false);
+    } catch (err: any) {
+      setPinError(err?.message || "Failed to update PIN. Existing PIN remains active.");
     } finally {
       setSavingPin(false);
     }
@@ -273,39 +277,38 @@ export default function StaffsDashboardPage() {
         restaurant_id: restaurantId,
       };
 
-      let dbItem: any = null;
-      try {
-        const { data, error } = await supabase
-          .from('inventory_items')
-          .insert([{
-            restaurant_id: restaurantId,
-            name: `STAFF:${JSON.stringify(payload)}`,
-            category: 'STAFF_ROSTER',
-            stock: 1,
-            threshold: 0,
-            storage_unit: 'person',
-            vendor_unit: 'staff',
-            vendor_to_storage: 1,
-            cost_per_vendor_unit: 0,
-            price_last_month: 0,
-            recipe_unit: 'person'
-          }])
-          .select()
-          .maybeSingle();
-        if (!error && data) {
-          dbItem = data;
-        }
-      } catch (cloudErr) {
-        console.warn('Failed to insert staff to cloud directly, saving locally:', cloudErr);
+      if (!restaurantId) {
+        setAddError('Restaurant session not found. Please reload and try again.');
+        return;
       }
 
-      const savedRecord = dbItem ? { ...payload, id: dbItem.id } : payload;
+      const { data: dbItem, error: insertError } = await supabase
+        .from('inventory_items')
+        .insert([{
+          restaurant_id: restaurantId,
+          name: `STAFF:${JSON.stringify(payload)}`,
+          category: 'STAFF_ROSTER',
+          stock: 1,
+          threshold: 0,
+          storage_unit: 'person',
+          vendor_unit: 'staff',
+          vendor_to_storage: 1,
+          cost_per_vendor_unit: 0,
+          price_last_month: 0,
+          recipe_unit: 'person'
+        }])
+        .select()
+        .maybeSingle();
+
+      if (insertError || !dbItem) {
+        setAddError(insertError?.message || 'Failed to save staff member to database. Please try again.');
+        return;
+      }
+
+      const savedRecord = { ...payload, id: dbItem.id };
       const updatedList = [savedRecord, ...staffList];
       setStaffList(updatedList);
-
-      if (restaurantId) {
-        localStorage.setItem(`tabletapy_custom_staff_${restaurantId}`, JSON.stringify(updatedList));
-      }
+      localStorage.setItem(`tabletapy_custom_staff_${restaurantId}`, JSON.stringify(updatedList));
 
       setNewStaff({
         name: '',
@@ -325,11 +328,20 @@ export default function StaffsDashboardPage() {
   // Delete Staff Member
   const handleDeleteStaff = async () => {
     if (!staffToDelete) return;
+    setDeleteError('');
 
     try {
       setIsDeleting(true);
-      if (staffToDelete.id && staffToDelete.id.length > 20) {
-        await supabase.from('inventory_items').delete().eq('id', staffToDelete.id);
+      if (staffToDelete.id && !staffToDelete.id.startsWith('stf_')) {
+        const { error: deleteErr } = await supabase
+          .from('inventory_items')
+          .delete()
+          .eq('id', staffToDelete.id);
+
+        if (deleteErr) {
+          setDeleteError(deleteErr.message || 'Failed to remove staff from database. Please try again.');
+          return;
+        }
       }
 
       const updated = staffList.filter(s => s.id !== staffToDelete.id);
@@ -338,8 +350,8 @@ export default function StaffsDashboardPage() {
         localStorage.setItem(`tabletapy_custom_staff_${restaurantId}`, JSON.stringify(updated));
       }
       setStaffToDelete(null);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setDeleteError(err?.message || 'Failed to remove staff member.');
     } finally {
       setIsDeleting(false);
     }
@@ -454,28 +466,39 @@ export default function StaffsDashboardPage() {
             </div>
 
             {isEditingPin ? (
-              <div className="flex items-center gap-2 mt-1">
-                <input
-                  type="text"
-                  maxLength={4}
-                  value={pinDraft}
-                  onChange={(e) => setPinDraft(e.target.value.replace(/\D/g, ''))}
-                  placeholder="1234"
-                  className="w-20 px-3 py-1 text-base font-mono font-bold border border-[#E46254] rounded-lg focus:outline-hidden text-center bg-white"
-                />
-                <button
-                  disabled={savingPin}
-                  onClick={handleUpdatePin}
-                  className="px-3 py-1 bg-[#E46254] text-white text-[12px] font-bold rounded-lg hover:bg-[#d04e41] disabled:opacity-50 cursor-pointer transition-colors"
-                >
-                  {savingPin ? <Loader2 size={12} className="animate-spin" /> : 'Save'}
-                </button>
-                <button
-                  onClick={() => setIsEditingPin(false)}
-                  className="px-2 py-1 text-zinc-400 text-[12px] hover:text-zinc-700 cursor-pointer"
-                >
-                  Cancel
-                </button>
+              <div className="space-y-1.5 mt-1">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={pinDraft}
+                    onChange={(e) => {
+                      setPinError('');
+                      setPinDraft(e.target.value.replace(/\D/g, ''));
+                    }}
+                    placeholder="1234"
+                    className="w-20 px-3 py-1 text-base font-mono font-bold border border-[#E46254] rounded-lg focus:outline-hidden text-center bg-white"
+                  />
+                  <button
+                    disabled={savingPin}
+                    onClick={handleUpdatePin}
+                    className="px-3 py-1 bg-[#E46254] text-white text-[12px] font-bold rounded-lg hover:bg-[#d04e41] disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    {savingPin ? <Loader2 size={12} className="animate-spin" /> : 'Save'}
+                  </button>
+                  <button
+                    onClick={() => {
+                      setPinError('');
+                      setIsEditingPin(false);
+                    }}
+                    className="px-2 py-1 text-zinc-400 text-[12px] hover:text-zinc-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                {pinError && (
+                  <p className="text-[11px] font-medium text-red-600">{pinError}</p>
+                )}
               </div>
             ) : (
               <div className="flex items-baseline gap-3">
@@ -734,9 +757,17 @@ export default function StaffsDashboardPage() {
             <p className="text-[11.5px] text-zinc-500 mb-4">
               Remove <span className="font-bold text-zinc-800">{staffToDelete.name}</span> from the floor roster?
             </p>
+            {deleteError && (
+              <p className="text-[11px] font-medium text-red-600 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5 mb-3">
+                {deleteError}
+              </p>
+            )}
             <div className="flex gap-2 justify-center">
               <button
-                onClick={() => setStaffToDelete(null)}
+                onClick={() => {
+                  setDeleteError('');
+                  setStaffToDelete(null);
+                }}
                 className="px-3 py-1.5 text-[11px] font-semibold text-zinc-500 hover:bg-zinc-100 rounded-lg cursor-pointer"
               >
                 Cancel

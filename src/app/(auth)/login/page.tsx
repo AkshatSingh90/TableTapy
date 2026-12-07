@@ -3,7 +3,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
-import { Loader2, AlertCircle } from "lucide-react";
+import { Loader2, AlertCircle, CheckCircle2, ArrowLeft } from "lucide-react";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -12,12 +12,29 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [isResetMode, setIsResetMode] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    setNotice("");
     setIsLoading(true);
+
+    if (isResetMode) {
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+        redirectTo: typeof window !== "undefined" ? `${window.location.origin}/login` : undefined,
+      });
+      if (resetErr) {
+        setError(resetErr.message);
+      } else {
+        setNotice("Password reset link sent. Check your email inbox.");
+        setIsResetMode(false);
+      }
+      setIsLoading(false);
+      return;
+    }
 
     const { error: authError } = await supabase.auth.signInWithPassword({
       email: email.trim(),
@@ -29,102 +46,133 @@ export default function LoginPage() {
       setIsLoading(false);
     } else {
       const urlParams = new URLSearchParams(window.location.search);
-      const nextUrl = urlParams.get('next');
+      const nextUrl = urlParams.get("next");
       if (nextUrl) {
         window.location.href = nextUrl;
       } else {
-        router.push("/dashboard");
+        router.push("/admin");
         router.refresh();
       }
     }
   };
 
   return (
-    <div className="min-h-screen flex bg-zinc-950">
-      
-      {/* LEFT PANEL: The Engine (Form) */}
-      <div className="w-full lg:w-1/2 flex items-center justify-center p-8 sm:p-12 relative z-10">
-        <div className="max-w-md w-full space-y-8">
-          
-          <div className="mb-10 lg:hidden relative h-24 overflow-hidden rounded-xl bg-zinc-900/50 border border-zinc-800">
-            <img src="/logo.png" alt="TableTapy" className="w-[220px] max-w-none h-auto absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" style={{ imageRendering: '-webkit-optimize-contrast' }} />
+    <div className="min-h-screen bg-[#FCFBFA] text-zinc-900 flex flex-col justify-center items-center px-4 py-10">
+      <div className="w-full max-w-md space-y-6">
+        <div className="flex items-center justify-between">
+          <Link href="/" className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-500 hover:text-zinc-900">
+            <ArrowLeft size={14} />
+            <span>Back to home</span>
+          </Link>
+          <img
+            src="/logo-header.png"
+            alt="TableTapy"
+            className="h-7 w-auto object-contain"
+            style={{ imageRendering: "-webkit-optimize-contrast" }}
+          />
+        </div>
+
+        <div className="bg-white border border-zinc-200/90 rounded-3xl p-6 sm:p-8 shadow-sm">
+          <div>
+            <p className="text-[10.5px] font-bold uppercase tracking-[0.16em] text-[#C85346]">
+              Owner Admin Portal
+            </p>
+            <h1 className="text-2xl font-bold text-zinc-950 tracking-tight mt-1.5">
+              {isResetMode ? "Reset your password" : "Sign in to your outlet"}
+            </h1>
+            <p className="text-sm text-zinc-500 mt-1">
+              {isResetMode
+                ? "Enter your owner email to receive a password reset link."
+                : "Monitor live sales, cash drawer Z-reports, menus, and QR tables."}
+            </p>
           </div>
 
-          <div>
-            <h2 className="text-3xl font-bold text-white tracking-tight">Welcome back</h2>
-            <p className="text-zinc-500 mt-2">Enter your credentials to access your restaurant dashboard.</p>
-          </div>
-          
-          <form onSubmit={handleLogin} className="space-y-5">
+          <form onSubmit={handleLogin} className="space-y-4 mt-6">
             <div>
-              <label className="block text-sm font-medium text-zinc-300 mb-1.5">Email address</label>
-              <input 
-                type="email" 
+              <label className="block text-xs font-semibold text-zinc-700 mb-1.5">Work Email</label>
+              <input
+                type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="owner@restaurant.com" 
-                required 
+                placeholder="owner@restaurant.com"
+                required
                 autoFocus
-                className="w-full bg-zinc-900/50 border border-zinc-800 text-white rounded-xl p-3.5 focus:outline-none focus:ring-2 focus:ring-[#E46254]/50 focus:border-[#E46254] transition-all" 
+                className="w-full bg-zinc-50 focus:bg-white border border-zinc-200 text-zinc-900 rounded-xl px-3.5 py-3 text-sm outline-none focus:ring-2 focus:ring-[#E46254]/15 focus:border-[#E46254] transition-all"
               />
             </div>
-            
-            <div>
-              <div className="flex justify-between items-center mb-1.5">
-                 <label className="block text-sm font-medium text-zinc-300">Password</label>
-                 <a href="#" className="text-sm text-[#E46254] hover:text-[#D35546] font-medium transition-colors">Forgot password?</a>
+
+            {!isResetMode ? (
+              <div>
+                <div className="flex justify-between items-center mb-1.5">
+                  <label className="block text-xs font-semibold text-zinc-700">Password</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError("");
+                      setNotice("");
+                      setIsResetMode(true);
+                    }}
+                    className="text-xs text-[#C85346] hover:underline font-semibold cursor-pointer"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  required
+                  minLength={6}
+                  className="w-full bg-zinc-50 focus:bg-white border border-zinc-200 text-zinc-900 rounded-xl px-3.5 py-3 text-sm outline-none focus:ring-2 focus:ring-[#E46254]/15 focus:border-[#E46254] transition-all"
+                />
               </div>
-              <input 
-                type="password" 
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••" 
-                required 
-                minLength={6} 
-                className="w-full bg-zinc-900/50 border border-zinc-800 text-white rounded-xl p-3.5 focus:outline-none focus:ring-2 focus:ring-[#E46254]/50 focus:border-[#E46254] transition-all" 
-              />
-            </div>
-            
-            {/* Contextual Inline Error Handling */}
+            ) : (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError("");
+                    setIsResetMode(false);
+                  }}
+                  className="text-xs text-[#C85346] hover:underline font-semibold cursor-pointer"
+                >
+                  Back to sign in
+                </button>
+              </div>
+            )}
+
             {error && (
-              <div className="flex items-center gap-2 p-3.5 bg-red-500/10 border border-red-500/20 text-red-400 text-sm rounded-xl animate-in fade-in slide-in-from-top-2 duration-300">
-                <AlertCircle size={16} className="shrink-0" />
+              <div className="flex items-center gap-2 p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium rounded-xl">
+                <AlertCircle size={15} className="shrink-0" />
                 <p>{error}</p>
               </div>
             )}
 
-            <button 
+            {notice && (
+              <div className="flex items-center gap-2 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-xl">
+                <CheckCircle2 size={15} className="shrink-0" />
+                <p>{notice}</p>
+              </div>
+            )}
+
+            <button
               type="submit"
               disabled={isLoading}
-              className="w-full flex items-center justify-center py-3.5 bg-white text-zinc-950 rounded-xl font-semibold hover:bg-zinc-200 transition-colors mt-2 disabled:opacity-70 disabled:cursor-not-allowed shadow-[0_0_20px_rgba(255,255,255,0.1)]"
+              className="w-full flex items-center justify-center py-3.5 bg-[#E46254] hover:bg-[#d55446] text-white rounded-xl text-sm font-semibold transition-colors disabled:opacity-60 cursor-pointer"
             >
-              {isLoading ? <Loader2 size={20} className="animate-spin text-zinc-600" /> : "Sign In"}
+              {isLoading ? <Loader2 size={18} className="animate-spin" /> : isResetMode ? "Send Reset Link" : "Sign In"}
             </button>
           </form>
-          
-          <p className="text-center text-sm text-zinc-500 mt-8">
-            Don't have an account? <Link href="/signup" className="text-white hover:underline font-medium">Create one now</Link>
+
+          <p className="text-center text-xs text-zinc-500 mt-6">
+            New to TableTapy?{" "}
+            <Link href="/signup" className="text-zinc-900 hover:underline font-semibold">
+              Start 14-day free trial
+            </Link>
           </p>
         </div>
       </div>
-
-      {/* RIGHT PANEL: The Vibe (Branding) */}
-      <div className="hidden lg:flex w-1/2 bg-zinc-900 relative overflow-hidden items-center justify-center border-l border-zinc-800">
-        {/* Cinematic Orbs */}
-        <div className="absolute top-[-10%] right-[-10%] w-[600px] h-[600px] bg-gradient-to-br from-[#E46254]/20 to-[#912739]/20 blur-[120px] rounded-full pointer-events-none" />
-        <div className="absolute bottom-[-10%] left-[-10%] w-[500px] h-[500px] bg-gradient-to-tr from-[#F5B86F]/10 to-transparent blur-[100px] rounded-full pointer-events-none" />
-        
-        <div className="relative z-10 flex flex-col items-center">
-          <img src="/logo.png" alt="TableTapy" className="w-[320px] max-w-none -mb-10" style={{ imageRendering: '-webkit-optimize-contrast' }} />
-          <div className="bg-white/5 backdrop-blur-md border border-white/10 p-6 rounded-2xl max-w-sm text-center shadow-2xl">
-            <h3 className="text-white font-semibold mb-2">The Ultimate Restaurant OS</h3>
-            <p className="text-zinc-400 text-sm leading-relaxed">
-              Join top restaurants using TableTapy to manage digital menus, automate NFC ordering, and increase table turnover.
-            </p>
-          </div>
-        </div>
-      </div>
-
     </div>
   );
 }

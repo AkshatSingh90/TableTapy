@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
-import { Search, Plus, ArrowLeft, Loader2, X, Edit2, Pencil, Trash2, ChefHat, Check, Layers, Filter } from "lucide-react";
+import { Search, Plus, ArrowLeft, Loader2, X, Edit2, Pencil, Trash2, ChefHat, Check, Layers, Filter, ImagePlus } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { LocalCache } from "@/utils/localCache";
 import { LocalSqliteStore, getCanonicalRestaurantId, LocalMenuItem, generateUUID } from "@/lib/localSqliteStore";
@@ -10,10 +10,12 @@ import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import {
   ItemVariantsConfig,
   getDefaultVariantsConfig,
+  extractDishImageUrl,
   extractVariantsFromDescription,
   buildTaggedDescription,
   COMMON_PREP_TAGS,
 } from "@/utils/menuItemVariants";
+import { getOptimizedImageUrl, uploadDishImageToImageKit } from "@/utils/imagekitUpload";
 
 interface InventoryItem {
   id: string;
@@ -55,6 +57,10 @@ export default function MenuManagerPage() {
   const [selectedItem, setSelectedItem] = useState<MenuItem | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [photoError, setPhotoError] = useState('');
+  const [formError, setFormError] = useState('');
+  const [cloudNotice, setCloudNotice] = useState('');
   const [isCustomCategory, setIsCustomCategory] = useState(false);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
 
@@ -75,7 +81,7 @@ export default function MenuManagerPage() {
   }, []);
 
   // Form State
-  const defaultForm = { name: '', category: 'Main Course', subcategory: '', base_price: '', description: '', is_veg: true, badge: null as ("CHEF_SIGNATURE" | "BESTSELLER" | "SPECIAL" | "MUST_TRY" | null) };
+  const defaultForm = { name: '', category: 'Main Course', subcategory: '', base_price: '', description: '', image_url: '', is_veg: true, badge: null as ("CHEF_SIGNATURE" | "BESTSELLER" | "SPECIAL" | "MUST_TRY" | null) };
   const [form, setForm] = useState(defaultForm);
   const [variantsConfig, setVariantsConfig] = useState<ItemVariantsConfig>(getDefaultVariantsConfig(0));
   const [recipeIngredients, setRecipeIngredients] = useState<{ inventory_item_id: string; amount: string; name?: string; cost?: number }[]>([]);
@@ -94,11 +100,38 @@ export default function MenuManagerPage() {
   const handleOpenCreateModal = () => {
     setEditingItemId(null);
     setForm(defaultForm);
+    setPhotoError('');
+    setFormError('');
     setIsCustomCategory(false);
     setCustomCategoryInput('');
     setVariantsConfig(getDefaultVariantsConfig(0));
     setRecipeIngredients([]);
     setIsAddingMode(true);
+  };
+
+  const handleDishImageUpload = async (file?: File | null) => {
+    if (!file) return;
+    setPhotoError('');
+    setUploadingPhoto(true);
+    try {
+      let restId = restaurantId;
+      if (!restId) {
+        restId = await getCanonicalRestaurantId(supabase);
+        if (restId) setRestaurantId(restId);
+      }
+      const { url } = await uploadDishImageToImageKit(file, restId || 'general');
+      setForm(prev => ({ ...prev, image_url: url }));
+    } catch (err: any) {
+      setPhotoError(err?.message || 'Failed to upload image to ImageKit.');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
+  const handleDishPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    await handleDishImageUpload(file);
   };
 
   // Quick Add Material State
@@ -211,7 +244,7 @@ export default function MenuManagerPage() {
            is_veg: row.is_veg,
            is_available: row.is_available !== false,
            badge: itemBadge,
-           image_url: row.image_url || row.image || undefined,
+           image_url: row.img_url || row.image_url || row.image || extractDishImageUrl(row.description) || undefined,
            recipeUsages: enrichedUsages,
            variantsConfig: config,
          };
@@ -246,7 +279,16 @@ export default function MenuManagerPage() {
              ...(upd.subcategory !== undefined ? { subcategory: upd.subcategory } : {}),
              ...(upd.base_price !== undefined ? { base_price: Number(upd.base_price) } : {}),
              ...(upd.is_available !== undefined ? { is_available: upd.is_available } : {}),
-             ...(upd.description !== undefined ? { description: upd.description } : {}),
+             ...(upd.image_url !== undefined ? { image_url: upd.image_url } : {}),
+             ...(upd.description !== undefined
+               ? {
+                   description: extractVariantsFromDescription(
+                     upd.description,
+                     Number(upd.base_price ?? item.base_price)
+                   ).cleanDescription,
+                   ...(extractDishImageUrl(upd.description) ? { image_url: extractDishImageUrl(upd.description) } : {}),
+                 }
+               : {}),
            };
          }
          return item;
@@ -576,7 +618,8 @@ export default function MenuManagerPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+    setFormError('');
+
     // Resolve ground truth restaurant ID
     let effectiveRestId = restaurantId;
     if (!effectiveRestId) {
@@ -587,19 +630,44 @@ export default function MenuManagerPage() {
       if (effectiveRestId) setRestaurantId(effectiveRestId);
     }
 
-    const finalCategory = isCustomCategory ? customCategoryInput.trim() : form.category;
+    if (!effectiveRestId) {
+      setFormError('Restaurant session not found. Please reload or sign in again.');
+      return;
+    }
+
+    const finalCategory = (isCustomCategory ? customCategoryInput.trim() : form.category).trim() || 'Main Course';
+    const trimmedName = form.name.trim();
+    const priceNum = Number(form.base_price);
+    if (!trimmedName || Number.isNaN(priceNum) || priceNum < 0) {
+      setFormError('Enter a valid dish name and price.');
+      return;
+    }
+
+    setIsSubmitting(true);
+
+    // Keep auth metadata synced so Supabase RLS checks match restaurant_id cleanly
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const user = sessionData?.session?.user;
+      if (user && user.user_metadata?.restaurant_id !== effectiveRestId) {
+        await supabase.auth.updateUser({ data: { restaurant_id: effectiveRestId } });
+      }
+    } catch {}
+
     // Guaranteed standard RFC4122 UUID so Supabase Postgres uuid column accepts it 100%
     const dishId = editingItemId || generateUUID();
-    const taggedDesc = buildTaggedDescription(form.description, variantsConfig, effectiveRestId);
+    const cleanImageUrl = form.image_url.trim();
+    const taggedDesc = buildTaggedDescription(form.description, variantsConfig, effectiveRestId, cleanImageUrl || null);
 
     const localDish: LocalMenuItem = {
       id: dishId,
       restaurant_id: effectiveRestId,
-      name: form.name.trim(),
+      name: trimmedName,
       category: finalCategory,
       subcategory: form.subcategory || '',
-      base_price: Number(form.base_price),
+      base_price: priceNum,
       description: form.description,
+      image_url: cleanImageUrl || undefined,
       is_veg: form.is_veg,
       is_available: true,
       badge: form.badge || null,
@@ -608,21 +676,17 @@ export default function MenuManagerPage() {
     };
 
     // 1. Instant 0ms Local SQLite persistence
-    if (effectiveRestId) {
-      await LocalSqliteStore.saveSingleMenuItem(localDish);
-    }
+    await LocalSqliteStore.saveSingleMenuItem(localDish);
 
     // 2. Instant UI update & modal close (Never freezes or waits on network)
     setMenuItems(prev => {
       const filtered = prev.filter(m => m.id !== dishId);
       const updated = [localDish as any, ...filtered];
-      if (effectiveRestId) {
-        LocalCache.set(LocalCache.makeKey('menu_catalog', effectiveRestId), updated);
-      }
+      LocalCache.set(LocalCache.makeKey('menu_catalog', effectiveRestId), updated);
       return updated;
     });
 
-    if (form.badge && effectiveRestId) {
+    if (form.badge) {
       try {
         const savedBadges = localStorage.getItem(`tabletapy_dish_badges_${effectiveRestId}`);
         const parsed = savedBadges ? JSON.parse(savedBadges) : {};
@@ -631,39 +695,51 @@ export default function MenuManagerPage() {
       } catch {}
     }
 
-    setIsAddingMode(false);
+    const wasEditingId = editingItemId;
+    const savedIngredients = [...recipeIngredients];
+
+    setSelectedCategoryFilter('ALL');
+    setDietaryFilter('ALL');
+    setSearchQuery('');
+    setForm(defaultForm);
+    setPhotoError('');
+    setIsCustomCategory(false);
+    setCustomCategoryInput('');
+    setVariantsConfig(getDefaultVariantsConfig(0));
     setEditingItemId(null);
+    setRecipeIngredients([]);
+    setIsAddingMode(false);
     setIsSubmitting(false);
 
-    // 3. Silent background push to Supabase if online, otherwise queue mutation
+    // 3. Background push to Supabase if online, otherwise queue mutation
     const runCloudSync = async () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        if (effectiveRestId) {
-          await LocalSqliteStore.queueMutation({
-            id: 'mut_' + Date.now(),
-            restaurant_id: effectiveRestId,
-            entity: 'MENU_ITEM',
-            action: editingItemId ? 'UPDATE' : 'INSERT',
-            payload: { ...localDish, description: taggedDesc },
-            created_at: new Date().toISOString()
-          });
-        }
+        await LocalSqliteStore.queueMutation({
+          id: 'mut_' + Date.now(),
+          restaurant_id: effectiveRestId,
+          entity: 'MENU_ITEM',
+          action: wasEditingId ? 'UPDATE' : 'INSERT',
+          payload: { ...localDish, description: taggedDesc },
+          created_at: new Date().toISOString()
+        });
         OfflineSyncEngine.triggerSync();
         return;
       }
 
       try {
-        if (editingItemId) {
+        if (wasEditingId) {
           const { error } = await supabase.from('menu_items_v2').update({
-            name: form.name.trim(),
+            name: trimmedName,
             category: finalCategory,
-            subcategory: form.subcategory || '',
-            base_price: Number(form.base_price),
+            subcategory: localDish.subcategory || '',
+            base_price: priceNum,
             description: taggedDesc,
-            is_veg: form.is_veg,
-          }).eq('id', editingItemId);
-          if (error && effectiveRestId) {
+            is_veg: localDish.is_veg,
+          }).eq('id', wasEditingId);
+          if (error) {
             console.error('[Menu] Cloud update error:', error);
+            setCloudNotice(`Saved locally, cloud sync queued (${error.message})`);
+            setTimeout(() => setCloudNotice(''), 5000);
             await LocalSqliteStore.queueMutation({
               id: 'mut_' + Date.now(),
               restaurant_id: effectiveRestId,
@@ -674,77 +750,63 @@ export default function MenuManagerPage() {
             });
           }
         } else {
-          const { data, error } = await supabase.from('menu_items_v2').insert([{
+          const { error } = await supabase.from('menu_items_v2').insert([{
             id: dishId,
-            name: form.name.trim(),
+            name: trimmedName,
             category: finalCategory,
-            subcategory: form.subcategory || '',
-            base_price: Number(form.base_price),
+            subcategory: localDish.subcategory || '',
+            base_price: priceNum,
             description: taggedDesc,
-            is_veg: form.is_veg,
+            is_veg: localDish.is_veg,
             is_available: true,
-            restaurant_id: effectiveRestId || null
+            restaurant_id: effectiveRestId
           }]).select();
           if (error) {
             console.error('[Menu] Cloud insert error:', error);
-            if (effectiveRestId) {
-              await LocalSqliteStore.queueMutation({
-                id: 'mut_' + Date.now(),
-                restaurant_id: effectiveRestId,
-                entity: 'MENU_ITEM',
-                action: 'INSERT',
-                payload: { ...localDish, description: taggedDesc },
-                created_at: new Date().toISOString()
-              });
-            }
+            setCloudNotice(`Saved locally, cloud sync queued (${error.message})`);
+            setTimeout(() => setCloudNotice(''), 5000);
+            await LocalSqliteStore.queueMutation({
+              id: 'mut_' + Date.now(),
+              restaurant_id: effectiveRestId,
+              entity: 'MENU_ITEM',
+              action: 'INSERT',
+              payload: { ...localDish, description: taggedDesc },
+              created_at: new Date().toISOString()
+            });
           }
         }
 
         // Save Recipe Usages if any
-        if (recipeIngredients.length > 0) {
+        if (savedIngredients.length > 0) {
           try {
-            await supabase.from('inventory_recipe_usage').delete().eq('name', form.name.trim());
+            await supabase.from('inventory_recipe_usage').delete().eq('name', trimmedName);
             await supabase.from('inventory_recipe_usage').insert(
-              recipeIngredients.map(r => ({
-                name: form.name.trim(),
+              savedIngredients.map(r => ({
+                name: trimmedName,
                 inventory_item_id: r.inventory_item_id,
                 amount: parseFloat(r.amount) || 0
               }))
             );
           } catch {}
         }
-      } catch (cloudErr) {
+      } catch (cloudErr: any) {
         console.warn('[Menu] Cloud sync deferred:', cloudErr);
-        if (effectiveRestId) {
-          await LocalSqliteStore.queueMutation({
-            id: 'mut_' + Date.now(),
-            restaurant_id: effectiveRestId,
-            entity: 'MENU_ITEM',
-            action: editingItemId ? 'UPDATE' : 'INSERT',
-            payload: { ...localDish, description: taggedDesc },
-            created_at: new Date().toISOString()
-          }).catch(() => {});
-        }
+        setCloudNotice(`Saved locally, cloud sync queued (${cloudErr?.message || 'offline'})`);
+        setTimeout(() => setCloudNotice(''), 5000);
+        await LocalSqliteStore.queueMutation({
+          id: 'mut_' + Date.now(),
+          restaurant_id: effectiveRestId,
+          entity: 'MENU_ITEM',
+          action: wasEditingId ? 'UPDATE' : 'INSERT',
+          payload: { ...localDish, description: taggedDesc },
+          created_at: new Date().toISOString()
+        }).catch(() => {});
       } finally {
         OfflineSyncEngine.triggerSync();
-        if (effectiveRestId) {
-          SyncBus.emit("MENU_UPDATED", effectiveRestId, { id: editingItemId || dishId });
-        }
+        SyncBus.emit("MENU_UPDATED", effectiveRestId, { id: wasEditingId || dishId });
       }
     };
     runCloudSync();
-
-    setSelectedCategoryFilter('ALL');
-    setDietaryFilter('ALL');
-    setSearchQuery('');
-    setForm(defaultForm);
-    setIsCustomCategory(false);
-    setCustomCategoryInput('');
-    setVariantsConfig(getDefaultVariantsConfig(0));
-    setEditingItemId(null);
-    setRecipeIngredients([]);
-    setIsAddingMode(false);
-    setIsSubmitting(false);
   };
 
   const categoryOrder = ["Soups", "Quick Start", "Appetizers", "Main Course", "Breads", "Desserts", "Beverages"];
@@ -821,6 +883,8 @@ export default function MenuManagerPage() {
   const handleOpenEditItem = (item: MenuItem, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     setEditingItemId(item.id);
+    setPhotoError('');
+    setFormError('');
     setIsCustomCategory(false);
     setCustomCategoryInput('');
     setForm({
@@ -829,6 +893,7 @@ export default function MenuManagerPage() {
       subcategory: item.subcategory || '',
       base_price: item.base_price.toString(),
       description: item.description || '',
+      image_url: item.image_url || '',
       is_veg: item.is_veg,
       badge: item.badge || null,
     });
@@ -894,8 +959,8 @@ export default function MenuManagerPage() {
                </div>
                
                <div className="flex items-center gap-2">
-                  <button type="submit" form="menu-form" disabled={isSubmitting} className="px-5 py-2.5 bg-[#E46254] text-white text-[13px] font-medium rounded-xl hover:bg-[#D35546] disabled:opacity-50 transition-colors flex items-center gap-2 shadow-sm cursor-pointer">
-                     {isSubmitting && <Loader2 size={14} className="animate-spin"/>} {editingItemId ? "Save Changes" : "Publish to Menu"}
+                  <button type="submit" form="menu-form" disabled={isSubmitting || uploadingPhoto} className="px-5 py-2.5 bg-[#E46254] text-white text-[13px] font-medium rounded-xl hover:bg-[#D35546] disabled:opacity-50 transition-colors flex items-center gap-2 shadow-sm cursor-pointer">
+                     {(isSubmitting || uploadingPhoto) && <Loader2 size={14} className="animate-spin"/>} {uploadingPhoto ? "Uploading Photo..." : editingItemId ? "Save Changes" : "Publish to Menu"}
                   </button>
                </div>
              </div>
@@ -903,6 +968,66 @@ export default function MenuManagerPage() {
              {/* Modal Body */}
              <div className="flex-1 overflow-y-auto p-6 md:p-8 bg-gray-50/50">
                 <form id="menu-form" onSubmit={handleSubmit} className="flex flex-col gap-8 bg-white p-6 md:p-8 rounded-2xl border border-gray-100 shadow-sm max-w-xl mx-auto">
+                   {formError && (
+                     <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                       {formError}
+                     </div>
+                   )}
+
+                   {/* Dish Photo Upload (ImageKit WebP · Raster Images Only) */}
+                   <div
+                     onDragOver={(e) => e.preventDefault()}
+                     onDrop={(e) => {
+                       e.preventDefault();
+                       if (!uploadingPhoto && e.dataTransfer.files?.[0]) {
+                         void handleDishImageUpload(e.dataTransfer.files[0]);
+                       }
+                     }}
+                     className="p-4 rounded-2xl bg-gray-50/80 border border-gray-200/80 flex items-center gap-4"
+                   >
+                     {form.image_url ? (
+                       <img
+                         src={getOptimizedImageUrl(form.image_url, 240)}
+                         alt="Dish preview"
+                         className="w-18 h-18 rounded-xl object-cover object-center border border-gray-200 shrink-0 bg-white"
+                       />
+                     ) : (
+                       <div className="w-18 h-18 rounded-xl border border-dashed border-gray-300 bg-white flex items-center justify-center text-gray-300 shrink-0">
+                         <ImagePlus size={22} />
+                       </div>
+                     )}
+
+                     <div className="flex-1 min-w-0 space-y-1">
+                       <p className="text-[13px] font-semibold text-gray-900">Dish Photo (Optional)</p>
+                       <p className="text-[11px] text-gray-500">JPG, PNG, or WebP image only · Syncs automatically to QR Menu</p>
+                       {photoError && <p className="text-[11px] font-semibold text-rose-600">{photoError}</p>}
+                       <div className="flex flex-wrap items-center gap-2 pt-1">
+                         <label className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-[11.5px] font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                           {uploadingPhoto ? <Loader2 size={12} className="animate-spin" /> : <ImagePlus size={12} />}
+                           <span>{uploadingPhoto ? "Uploading..." : form.image_url ? "Replace Image" : "Upload Image"}</span>
+                           <input
+                             type="file"
+                             accept=".jpg,.jpeg,.png,.webp,.avif,image/jpeg,image/png,image/webp,image/avif"
+                             disabled={uploadingPhoto}
+                             onChange={handleDishPhotoSelect}
+                             className="hidden"
+                           />
+                         </label>
+                         {form.image_url && (
+                           <button
+                             type="button"
+                             onClick={() => {
+                               setPhotoError('');
+                               setForm(prev => ({ ...prev, image_url: '' }));
+                             }}
+                             className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-rose-50 text-rose-600 text-[11.5px] font-semibold cursor-pointer"
+                           >
+                             Remove
+                           </button>
+                         )}
+                       </div>
+                     </div>
+                   </div>
                    
                    {/* General Info */}
                    <div className="flex flex-col gap-4">
@@ -1360,6 +1485,14 @@ export default function MenuManagerPage() {
       )}
 
       <div className="px-4 sm:px-8 lg:px-10 w-full pb-20">
+        {cloudNotice && (
+          <div className="mt-3 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800 flex items-center justify-between gap-2">
+            <span>{cloudNotice}</span>
+            <button type="button" onClick={() => setCloudNotice('')} className="text-amber-600 hover:text-amber-900 cursor-pointer">
+              <X size={14} />
+            </button>
+          </div>
+        )}
         
         {/* CATEGORY & DIETARY FILTERS BAR */}
         <div className="sticky top-0 z-20 pt-3 pb-3 bg-[#FBFBFC]/95 backdrop-blur-2xl border-b border-transparent flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 mb-4 pointer-events-auto">
@@ -1548,18 +1681,34 @@ export default function MenuManagerPage() {
                                      : 'border-zinc-200/50 bg-zinc-50/70 opacity-60 hover:opacity-100'
                                  }`}
                                >
-                                 {/* Top Row: FSSAI Indicator + Dish Title + Quick Edit */}
+                                 {/* Top Row: Thumbnail + FSSAI Indicator + Dish Title + Quick Edit */}
                                  <div className="flex items-start justify-between gap-1.5">
-                                   <div className="flex items-start gap-1.5 min-w-0 flex-1">
-                                     <div className="mt-0.5 shrink-0">
-                                       <DietaryIndicator isVeg={item.is_veg} />
-                                     </div>
+                                   <div className="flex items-start gap-2 min-w-0 flex-1">
+                                     {item.image_url ? (
+                                       <img
+                                         src={getOptimizedImageUrl(item.image_url, 160)}
+                                         alt={item.name}
+                                         loading="lazy"
+                                         className="w-9 h-9 rounded-lg object-cover object-center border border-zinc-200/80 shrink-0 bg-zinc-50"
+                                       />
+                                     ) : (
+                                       <div className="mt-0.5 shrink-0">
+                                         <DietaryIndicator isVeg={item.is_veg} />
+                                       </div>
+                                     )}
                                      <div className="min-w-0 flex-1">
-                                       <h3 className={`text-[13px] font-bold tracking-tight truncate leading-snug transition-colors ${
-                                         item.is_available ? 'text-zinc-900 group-hover:text-[#E46254]' : 'text-zinc-500 '
-                                       }`}>
-                                         {item.name}
-                                       </h3>
+                                       <div className="flex items-center gap-1.5 min-w-0">
+                                         {item.image_url && (
+                                           <div className="shrink-0">
+                                             <DietaryIndicator isVeg={item.is_veg} />
+                                           </div>
+                                         )}
+                                         <h3 className={`text-[13px] font-bold tracking-tight truncate leading-snug transition-colors ${
+                                           item.is_available ? 'text-zinc-900 group-hover:text-[#E46254]' : 'text-zinc-500 '
+                                         }`}>
+                                           {item.name}
+                                         </h3>
+                                       </div>
                                        {item.badge && (
                                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider bg-[#E46254]/10 text-[#E46254] inline-block mt-0.5">
                                            {item.badge === 'CHEF_SIGNATURE' ? "Chef's" : item.badge === 'MUST_TRY' ? 'Must Try' : item.badge}
@@ -1623,10 +1772,18 @@ export default function MenuManagerPage() {
             <div className="absolute inset-0 bg-gray-900/30 backdrop-blur-sm animate-in fade-in duration-200" onClick={() => setSelectedItem(null)} />
             <div className="relative bg-white border border-transparent rounded-[24px] shadow-2xl w-full max-w-md overflow-hidden animate-in zoom-in-95 fade-in slide-in-from-bottom-8 duration-300 text-zinc-900">
                
-               <div className="relative h-28 bg-gradient-to-b from-zinc-50 to-white flex items-center justify-center border-b border-zinc-100">
-                  <div className="w-16 h-16 rounded-2xl bg-zinc-100 flex items-center justify-center text-zinc-600 shadow-inner">
-                    <ChefHat size={34} strokeWidth={1.75} />
-                  </div>
+               <div className={`relative ${selectedItem.image_url ? 'h-44 bg-zinc-100' : 'h-28 bg-gradient-to-b from-zinc-50 to-white'} flex items-center justify-center border-b border-zinc-100 overflow-hidden`}>
+                  {selectedItem.image_url ? (
+                    <img
+                      src={getOptimizedImageUrl(selectedItem.image_url, 600)}
+                      alt={selectedItem.name}
+                      className="w-full h-full object-cover object-center"
+                    />
+                  ) : (
+                    <div className="w-16 h-16 rounded-2xl bg-zinc-100 flex items-center justify-center text-zinc-600 shadow-inner">
+                      <ChefHat size={34} strokeWidth={1.75} />
+                    </div>
+                  )}
                   <div className="absolute top-4 right-4 flex items-center gap-2">
                     <button
                       type="button"
