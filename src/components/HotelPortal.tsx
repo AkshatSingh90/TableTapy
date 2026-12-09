@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/utils/supabase/client';
 import { Loader2, Check, Plus, Minus, ChevronRight, X, ArrowLeft, Info, BedDouble, Droplets, Coffee, Sparkles, Shirt, Bath, ConciergeBell, Wrench, Wifi, Phone, Copy } from 'lucide-react';
+import { getOptimizedImageUrl } from '@/utils/imagekitUpload';
 
 const CATEGORY_LUCIDE: Record<string, any> = {
   'AMENITIES': Bath,
@@ -190,7 +191,7 @@ export function HotelPortal({ restaurantId, hotelName, logoUrl, items, theme, ro
       >
         <div className="flex-1 pr-4">
           {logoUrl
-            ? <img src={logoUrl} alt={hotelName} className="h-16 md:h-20 w-auto object-contain" />
+            ? <img src={getOptimizedImageUrl(logoUrl, 240)} alt={hotelName} className="h-16 md:h-20 w-auto object-contain" />
             : <h1 className="text-3xl font-black tracking-tight text-gray-900 truncate">{hotelName}</h1>
           }
         </div>

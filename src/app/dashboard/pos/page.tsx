@@ -1017,7 +1017,7 @@ export default function PosPage() {
       })
       .subscribe();
 
-    // Lightweight polling safety net (4s when visible & online) in case WebSocket drops
+    // Lightweight polling safety net (30s when visible & online) in case WebSocket drops
     const pollInterval = setInterval(() => {
       if (
         typeof document !== "undefined" &&
@@ -1027,7 +1027,7 @@ export default function PosPage() {
       ) {
         fetchActiveOrders(restaurantId);
       }
-    }, 4000);
+    }, 30000);
 
     const configGlobalChannel = supabase
       .channel("restaurant_config_global")

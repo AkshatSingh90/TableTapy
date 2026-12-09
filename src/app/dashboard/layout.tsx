@@ -28,6 +28,7 @@ import { useEffect, useState, useRef } from "react";
 import { WaterBottleSetupModal } from "@/components/WaterBottleSetupModal";
 import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
+import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -169,8 +170,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, []);
 
   const handleSignOut = async () => {
-    await supabase.auth.signOut();
-    router.push("/login");
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("tabletapy_restaurant_id");
+      localStorage.removeItem("tabletapy_last_active_restaurant_id");
+      localStorage.removeItem("tabletapy_admin_rest_id");
+      localStorage.removeItem("tabletapy_pos_terminal_uid");
+    }
+    await fetch("/api/pos/terminal-auth", { method: "DELETE" }).catch(() => {});
+    await supabase.auth.signOut().catch(() => {});
+    router.replace("/login");
     router.refresh();
   };
 
@@ -199,10 +207,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         // If OFFLINE, NEVER redirect to login (prevents kicking users during network drops).
         const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
         if (!sessionUser && !isOffline) {
-          router.push("/login");
+          const loginTarget = isDesktopAppRuntime()
+            ? "/login"
+            : `/login?next=${encodeURIComponent(pathname || APP_DEFAULT_PATH)}`;
+          router.replace(loginTarget);
           return;
         }
         setHasRestaurant(false);
+        if (sessionUser && !isOffline && pathname !== "/dashboard") {
+          router.replace("/dashboard");
+        }
         return;
       }
 
@@ -370,7 +384,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
           {/* Logo */}
           <Link
-            href="/dashboard"
+            href={isDesktopAppRuntime() && hasRestaurant ? APP_DEFAULT_PATH : "/dashboard"}
             className="flex items-center shrink-0 cursor-pointer select-none"
           >
             <img

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { createClient } from "@/utils/supabase/server";
+import { readTerminalSessionFromRequest } from "@/utils/terminalSession";
 
 export async function GET(req: NextRequest) {
   const privateKey = process.env.IMAGEKIT_PRIVATE_KEY;
@@ -14,21 +15,24 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Require an authenticated Supabase session (cookie or Bearer token) before issuing an upload signature
-  try {
-    const supabase = await createClient();
-    const authHeader = req.headers.get("authorization") || "";
-    const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
-      ? authHeader.slice(7).trim()
-      : "";
-    const {
-      data: { user },
-    } = bearerToken ? await supabase.auth.getUser(bearerToken) : await supabase.auth.getUser();
-    if (!user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  // Require either an authenticated Supabase user OR a verified Counter POS Terminal session
+  const terminalSession = readTerminalSessionFromRequest(req);
+  if (!terminalSession) {
+    try {
+      const supabase = await createClient();
+      const authHeader = req.headers.get("authorization") || "";
+      const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+      const {
+        data: { user },
+      } = bearerToken ? await supabase.auth.getUser(bearerToken) : await supabase.auth.getUser();
+      if (!user) {
+        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      }
+    } catch {
+      return NextResponse.json({ error: "Authentication check failed" }, { status: 401 });
     }
-  } catch {
-    return NextResponse.json({ error: "Authentication check failed" }, { status: 401 });
   }
 
   const token = crypto.randomUUID();

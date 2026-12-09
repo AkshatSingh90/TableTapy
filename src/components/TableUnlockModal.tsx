@@ -206,7 +206,7 @@ export function TableUnlockModal({
               </label>
               <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-600">
                 <Sparkles size={11} />
-                <span>Earn Stars & Live Bill</span>
+                <span>Earn Coins & Live Bill</span>
               </span>
             </div>
             <div className="relative flex items-center">

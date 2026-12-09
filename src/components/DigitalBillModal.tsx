@@ -823,14 +823,16 @@ export function DigitalBillModal({
     setTimeout(() => setStaffPinged(false), 5000);
   };
 
-  // ─── STANDARD TABLETAPY MODAL (BILL VIEW, UPI QR VIEW & CASH WAITING) ─────────
+  const coinBrandName = `${(restaurantName || '').trim() || 'Restaurant'} Coins`;
+
+  // ─── CLEAN RESTAURANT CHECK MODAL (BILL VIEW, UPI QR VIEW & CASH WAITING) ───
   return (
-    <div className="fixed inset-0 z-[110] bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-200">
-      <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl border border-zinc-200/80 flex flex-col max-h-[90vh] overflow-hidden">
+    <div className="fixed inset-0 z-[110] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-200">
+      <div className="bg-[#FAF9F6] w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl border border-zinc-200 flex flex-col max-h-[90vh] overflow-hidden">
         
         {/* MODAL HEADER */}
-        <div className="px-5 py-4 border-b border-zinc-100 flex items-center justify-between shrink-0 bg-white sticky top-0 z-10">
-          <div className="flex items-center gap-2.5">
+        <div className="px-5 py-4 border-b border-zinc-200/80 flex items-center justify-between shrink-0 bg-white sticky top-0 z-10">
+          <div className="flex items-center gap-2.5 min-w-0">
             {view !== 'BILL' && (
               <button 
                 onClick={async () => {
@@ -839,19 +841,21 @@ export function DigitalBillModal({
                   }
                   setView('BILL');
                 }} 
-                className="p-1 -ml-1 text-zinc-400 hover:text-zinc-700 rounded-lg hover:bg-zinc-100 transition-colors cursor-pointer"
-                title="Back to Bill Breakdown"
+                className="p-1.5 -ml-1 text-zinc-500 hover:text-zinc-900 rounded-lg hover:bg-zinc-100 transition-colors cursor-pointer"
+                title="Back to Table Check"
               >
                 <ArrowLeft size={18} />
               </button>
             )}
-            <div>
-              <h3 className="text-[15px] font-semibold text-zinc-900 tracking-tight flex items-center gap-2">
-                <Receipt size={16} className="text-zinc-600" />
-                {view === 'UPI' ? `UPI Payment • ${tableNo}` : view === 'CASH' ? (billingMode === 'STAFF_ASSISTED' ? `Bill Requested • ${tableNo}` : `Cash Payment • ${tableNo}`) : `Table Bill • ${tableNo}`}
+            <div className="min-w-0">
+              <h3 className="text-[15.5px] font-bold text-zinc-950 tracking-tight flex items-center gap-2 truncate">
+                <Receipt size={16} className="text-zinc-700 shrink-0" />
+                <span className="truncate">
+                  {view === 'UPI' ? `UPI Payment · ${tableNo}` : view === 'CASH' ? (billingMode === 'STAFF_ASSISTED' ? `Bill Requested · ${tableNo}` : `Cash Payment · ${tableNo}`) : `${restaurantName || 'Restaurant'} · Check`}
+                </span>
               </h3>
-              <p className="text-[11.5px] text-zinc-400">
-                {restaurantName || "TableTapy Restaurant"}
+              <p className="text-[11.5px] font-medium text-zinc-500">
+                Table {tableNo} · {orders.length} {orders.length === 1 ? 'order' : 'orders'} placed
               </p>
             </div>
           </div>
@@ -864,7 +868,7 @@ export function DigitalBillModal({
               setView('BILL');
               onClose();
             }} 
-            className="p-1.5 text-zinc-400 hover:text-zinc-700 rounded-full hover:bg-zinc-100 transition-colors cursor-pointer"
+            className="p-1.5 text-zinc-400 hover:text-zinc-800 rounded-full hover:bg-zinc-100 transition-colors cursor-pointer shrink-0"
           >
             <X size={18} />
           </button>
@@ -881,64 +885,44 @@ export function DigitalBillModal({
         {/* BODY CONTENT */}
         <div className="p-5 overflow-y-auto space-y-4 text-zinc-900 flex-1">
           
-          {/* VIEW: RUNNING BILL BREAKDOWN */}
+          {/* VIEW: RUNNING CHECK BREAKDOWN */}
           {view === 'BILL' && (
             <>
-              {/* Orders Placed List */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-400 uppercase tracking-wider px-0.5">
-                  <span>Orders Placed ({orders.length})</span>
-                  <span>Kitchen Status</span>
-                </div>
-
+              {/* Crisp Paper-Style Itemized Check */}
+              <div className="bg-white rounded-2xl border border-zinc-200/90 shadow-2xs overflow-hidden divide-y divide-dashed divide-zinc-200">
                 {orders.map((order, orderIdx) => {
                   const groupedItems = getGroupedItems(order.items_json);
+                  const orderTime = new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                  const kotLabel = order.status === 'SERVED' ? 'Served' : 'Sent to Kitchen';
+
                   return (
-                    <div 
-                      key={order.id} 
-                      className="p-3.5 rounded-2xl border border-zinc-200/80 bg-zinc-50/50 space-y-2.5"
-                    >
-                      {/* Order Header */}
-                      <div className="flex items-center justify-between pb-2 border-b border-zinc-200/60">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[12.5px] font-semibold text-zinc-900">
+                    <div key={order.id} className="p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11.5px] font-bold uppercase tracking-wider text-zinc-900">
                             Order #{orderIdx + 1}
                           </span>
                           <span className="text-[11px] text-zinc-400 tabular-nums">
-                            • {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            {orderTime}
                           </span>
                         </div>
-
-                        {/* Status Badge */}
-                        <span className={`text-[10.5px] font-medium px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${
-                          order.status === 'NEW' ? 'bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/20' :
-                          order.status === 'PREPARING' ? 'bg-amber-50 text-amber-700 border border-amber-200/60' :
-                          order.status === 'SERVED' ? 'bg-sky-50 text-sky-700 border border-sky-200/60' :
-                          'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
-                        }`}>
-                          {order.status === 'NEW' && <span className="w-1.5 h-1.5 rounded-full bg-[#E46254]" />}
-                          {order.status === 'PREPARING' && <ChefHat size={11} />}
-                          {order.status === 'SERVED' && <UtensilsCrossed size={11} />}
-                          {order.status === 'COMPLETED' && <CheckCircle2 size={11} />}
-                          {order.status === 'NEW' ? 'Order Received' :
-                           order.status === 'PREPARING' ? 'In Kitchen' :
-                           order.status === 'SERVED' ? 'Served' : 'Ready'}
+                        <span className={`text-[11px] font-medium ${order.status === 'SERVED' ? 'text-emerald-700' : 'text-zinc-400'}`}>
+                          {kotLabel}
                         </span>
                       </div>
 
-                      {/* Items */}
                       <div className="space-y-1.5">
                         {groupedItems.map((item, idx) => (
-                          <div key={idx} className="flex items-center justify-between text-[12.5px]">
-                            <div className="flex items-center gap-2 truncate pr-2">
-                              <span className="text-[11px] font-medium text-zinc-500 bg-white border border-zinc-200/70 px-1.5 py-0.2 rounded tabular-nums shrink-0">
+                          <div key={idx} className="flex items-baseline justify-between gap-3 text-[13px]">
+                            <div className="flex items-baseline gap-2 min-w-0">
+                              <span className="text-[11.5px] font-mono font-bold text-zinc-500 tabular-nums shrink-0">
                                 {item.count}×
                               </span>
-                              <span className="text-zinc-800 font-medium truncate">
+                              <span className="text-zinc-900 font-medium leading-snug break-words">
                                 {item.name}
                               </span>
                             </div>
-                            <span className="text-zinc-600 font-normal tabular-nums text-[12px] shrink-0">
+                            <span className="text-zinc-800 font-mono font-medium tabular-nums text-[12.5px] shrink-0">
                               {formatCurrency(item.price * item.count)}
                             </span>
                           </div>
@@ -947,109 +931,104 @@ export function DigitalBillModal({
                     </div>
                   );
                 })}
+
+                {/* Unified Bill Summary Inside Same Check */}
+                <div className="p-4 bg-zinc-50/60 space-y-2 text-[12.5px]">
+                  <div className="flex justify-between text-zinc-500">
+                    <span>Items Subtotal</span>
+                    <span className="tabular-nums font-mono font-medium text-zinc-800">{formatCurrency(subtotal)}</span>
+                  </div>
+
+                  {activeBoosterDiscount > 0 && (
+                    <div className="flex justify-between items-center text-emerald-700 font-semibold">
+                      <span>Privilege Discount (₹{promotionsConfig?.cartBoosterMinSpend || 1000}+)</span>
+                      <span className="tabular-nums font-mono">-₹{activeBoosterDiscount.toFixed(2)}</span>
+                    </div>
+                  )}
+
+                  {activeCoinsDiscount > 0 && (
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span>{coinBrandName} Redeemed ({maxCoinsRedeemable})</span>
+                      <span className="tabular-nums font-mono">-₹{activeCoinsDiscount.toFixed(2)}</span>
+                    </div>
+                  )}
+
+                  {serviceChargeAmount > 0 && (
+                    <div className="flex justify-between text-zinc-500">
+                      <span>Service Charge ({effectiveTaxSettings.serviceChargeRate}%)</span>
+                      <span className="tabular-nums font-mono font-medium text-zinc-800">{formatCurrency(serviceChargeAmount)}</span>
+                    </div>
+                  )}
+
+                  {isComposition ? (
+                    <div className="flex justify-between text-zinc-500 text-[12px]">
+                      <span>Tax (Composition Scheme)</span>
+                      <span className="font-medium text-zinc-600">₹0.00</span>
+                    </div>
+                  ) : isInclusive ? (
+                    <div className="flex justify-between text-zinc-500 text-[12px]">
+                      <span>Taxes Included ({effectiveTaxSettings.cgstRate + effectiveTaxSettings.sgstRate}% GST)</span>
+                      <span className="tabular-nums font-mono text-zinc-600">{formatCurrency(gstAmount)} incl.</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between text-zinc-500">
+                        <span>CGST ({billTaxCalc.effectiveCgstRate}%)</span>
+                        <span className="tabular-nums font-mono font-medium text-zinc-800">{formatCurrency(isSettledAndCleared ? (lastBillSnapshot?.cgstAmount || 0) : billTaxCalc.cgstAmount)}</span>
+                      </div>
+                      <div className="flex justify-between text-zinc-500">
+                        <span>SGST ({billTaxCalc.effectiveSgstRate}%)</span>
+                        <span className="tabular-nums font-mono font-medium text-zinc-800">{formatCurrency(isSettledAndCleared ? (lastBillSnapshot?.sgstAmount || 0) : billTaxCalc.sgstAmount)}</span>
+                      </div>
+                    </>
+                  )}
+
+                  <div className="flex justify-between items-baseline pt-2.5 border-t border-dashed border-zinc-300 text-[16px] font-black text-zinc-950">
+                    <span>Total Payable</span>
+                    <span className="tabular-nums font-mono text-[19px] text-zinc-950">{formatCurrency(grandTotal)}</span>
+                  </div>
+                </div>
               </div>
 
-              {/* TABLETAPY COINS REDEMPTION CHECKBOX (Zomato / Swiggy Style) */}
+              {/* RESTAURANT-BRANDED COINS REDEMPTION */}
               {loyaltyActive && cleanPhone.length === 10 && (
-                <div className="pt-1">
+                <div>
                   {userCoinsBalance > 0 ? (
-                    <label className="flex items-center justify-between p-3.5 bg-amber-50/70 border border-amber-200/80 rounded-2xl cursor-pointer hover:bg-amber-100/50 transition-colors">
+                    <label className="flex items-center justify-between p-3.5 bg-white border border-amber-300/80 rounded-2xl cursor-pointer hover:bg-amber-50/40 transition-colors shadow-2xs">
                       <div className="flex items-center gap-3">
                         <input
                           type="checkbox"
                           checked={redeemCoins}
                           onChange={e => setRedeemCoins(e.target.checked)}
-                          className="w-4 h-4 rounded text-zinc-900 accent-amber-600 border-zinc-300 cursor-pointer"
+                          className="w-4 h-4 rounded accent-amber-600 border-zinc-300 cursor-pointer"
                         />
                         <div>
                           <p className="text-xs font-bold text-zinc-900 flex items-center gap-1.5">
                             <Coins size={14} className="text-amber-600" />
-                            Redeem {maxCoinsRedeemable} TableTapy Coins
+                            Redeem {maxCoinsRedeemable} {coinBrandName}
                           </p>
-                          <p className="text-[11px] text-zinc-600">
-                            Available: {userCoinsBalance} Coins · 1 Coin = ₹1 (Max {maxCap} coins per bill)
+                          <p className="text-[11px] text-zinc-500">
+                            Balance: {userCoinsBalance} · 1 Coin = ₹1 (Max {maxCap}/bill)
                           </p>
                         </div>
                       </div>
-                      <span className="text-xs font-black text-emerald-700 tabular-nums">
+                      <span className="text-xs font-black text-emerald-700 tabular-nums font-mono">
                         -₹{maxCoinsRedeemable.toFixed(2)}
                       </span>
                     </label>
                   ) : (
                     coinsEarned > 0 ? (
-                      <div className="p-3 bg-emerald-50/70 border border-emerald-200/70 rounded-2xl flex items-center justify-between text-xs text-emerald-950">
+                      <div className="px-3.5 py-2.5 bg-white border border-zinc-200 rounded-2xl flex items-center justify-between text-xs text-zinc-800">
                         <div className="flex items-center gap-2">
-                          <Sparkles size={14} className="text-amber-500 shrink-0" />
-                          <span className="font-semibold">TableTapy Rewards</span>
+                          <Coins size={14} className="text-amber-500 shrink-0" />
+                          <span className="font-semibold">{coinBrandName}</span>
                         </div>
-                        <span className="font-bold text-emerald-700">+{coinsEarned} Coins will be earned!</span>
+                        <span className="font-bold text-emerald-700">+{coinsEarned} earned on this check</span>
                       </div>
                     ) : null
                   )}
                 </div>
               )}
-
-              {/* Bill Totals Summary */}
-              <div className="pt-2 border-t border-zinc-100 space-y-2 text-[13px]">
-                <div className="flex justify-between text-zinc-500">
-                  <span>Food & Beverage Subtotal</span>
-                  <span className="tabular-nums font-medium text-zinc-800">{formatCurrency(subtotal)}</span>
-                </div>
-
-                {/* Cart Privilege Applied on Total Bill */}
-                {activeBoosterDiscount > 0 && (
-                  <div className="flex justify-between items-center text-emerald-700 font-bold bg-emerald-50/80 px-2.5 py-1.5 rounded-xl border border-emerald-200/70">
-                    <span className="flex items-center gap-1.5 text-xs">
-                      <Sparkles size={13} className="text-emerald-600 shrink-0" />
-                      <span>Cart Privilege (Spend ₹{promotionsConfig?.cartBoosterMinSpend || 1000}+)</span>
-                    </span>
-                    <span className="tabular-nums font-mono">-₹{activeBoosterDiscount.toFixed(2)}</span>
-                  </div>
-                )}
-
-                {activeCoinsDiscount > 0 && (
-                  <div className="flex justify-between text-emerald-700 font-bold">
-                    <span>TableTapy Coins Redeemed ({maxCoinsRedeemable} coins)</span>
-                    <span className="tabular-nums">-₹{activeCoinsDiscount.toFixed(2)}</span>
-                  </div>
-                )}
-
-                {serviceChargeAmount > 0 && (
-                  <div className="flex justify-between text-zinc-500">
-                    <span>Dine-In Service Charge ({effectiveTaxSettings.serviceChargeRate}%)</span>
-                    <span className="tabular-nums font-medium text-zinc-800">{formatCurrency(serviceChargeAmount)}</span>
-                  </div>
-                )}
-
-                {/* GST Details dynamically formatted according to GST Scheme */}
-                {isComposition ? (
-                  <div className="flex justify-between items-center text-[12px] bg-zinc-50 px-2.5 py-1.5 rounded-xl border border-zinc-200/70 text-zinc-600 font-medium">
-                    <span>Composition Scheme</span>
-                    <span className="text-[11px] font-semibold text-zinc-500">No GST Charged</span>
-                  </div>
-                ) : isInclusive ? (
-                  <div className="flex justify-between items-center text-[12px] bg-zinc-50 px-2.5 py-1.5 rounded-xl border border-zinc-200/70 text-zinc-600 font-medium">
-                    <span>Prices Include GST ({effectiveTaxSettings.cgstRate + effectiveTaxSettings.sgstRate}%)</span>
-                    <span className="tabular-nums text-zinc-500 font-semibold">{formatCurrency(gstAmount)} included</span>
-                  </div>
-                ) : (
-                  <>
-                    <div className="flex justify-between text-zinc-500">
-                      <span>CGST ({billTaxCalc.effectiveCgstRate}%)</span>
-                      <span className="tabular-nums font-medium text-zinc-800">{formatCurrency(isSettledAndCleared ? (lastBillSnapshot?.cgstAmount || 0) : billTaxCalc.cgstAmount)}</span>
-                    </div>
-                    <div className="flex justify-between text-zinc-500">
-                      <span>SGST ({billTaxCalc.effectiveSgstRate}%)</span>
-                      <span className="tabular-nums font-medium text-zinc-800">{formatCurrency(isSettledAndCleared ? (lastBillSnapshot?.sgstAmount || 0) : billTaxCalc.sgstAmount)}</span>
-                    </div>
-                  </>
-                )}
-
-                <div className="flex justify-between items-baseline pt-2 border-t border-zinc-200/80 text-[16px] font-bold text-zinc-900">
-                  <span>Grand Total</span>
-                  <span className="tabular-nums text-[18px] text-zinc-950">{formatCurrency(grandTotal)}</span>
-                </div>
-              </div>
 
               {/* Settlement Options */}
               {isHeldByOtherGuest ? (

@@ -4,6 +4,9 @@ import { ArrowRight, Activity, Plus, Loader2, Store, ExternalLink, Building, Ute
 import { useEffect, useState } from "react";
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
+import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
+import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
+import { generateRandomFourDigitPin, generateRestaurantPosUid } from "@/utils/adminConfig";
 
 export default function DashboardOverview() {
   const [email, setEmail] = useState<string | null>(null);
@@ -50,6 +53,10 @@ export default function DashboardOverview() {
 
       const restId = activeUser?.user_metadata?.restaurant_id || (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
       if (restId) {
+        if (isDesktopAppRuntime()) {
+          router.replace(APP_DEFAULT_PATH);
+          return;
+        }
         // Fetch their specific restaurant
         const { data: rData } = await supabase.from('restaurants').select('*').eq('id', restId).single();
         if (rData) {
@@ -88,15 +95,23 @@ export default function DashboardOverview() {
 
     try {
       // 1. Create the restaurant row
+      const trialMeta = buildNewTrialSaasMetadata();
+      const posUid = generateRestaurantPosUid(storeName.trim());
+      const posPin = generateRandomFourDigitPin();
       const { data: newRest, error: insertError } = await supabase
         .from('restaurants')
         .insert({
-          name: storeName,
+          name: storeName.trim(),
           slug: storeSlug.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
           primary_color: '#111827',
           font: 'Inter, sans-serif',
           radius: 'rounded',
-          business_type: businessType
+          business_type: businessType,
+          bg_pattern: `POS_UID:${posUid}|POS_PIN:${posPin}`,
+          bg_image: JSON.stringify({
+            saasAccount: trialMeta,
+            posTerminalAccess: { uid: posUid, pin: posPin, updatedAt: new Date().toISOString() },
+          }),
         })
         .select()
         .single();
@@ -110,9 +125,20 @@ export default function DashboardOverview() {
 
       if (updateError) throw new Error(updateError.message);
 
+      if (typeof window !== "undefined") {
+        localStorage.setItem("tabletapy_restaurant_id", newRest.id);
+        localStorage.setItem("tabletapy_last_active_restaurant_id", newRest.id);
+        localStorage.setItem("tabletapy_admin_rest_id", newRest.id);
+      }
+
       setRestaurantData(newRest);
       setHasRestaurant(true);
-      window.location.reload();
+      if (isDesktopAppRuntime()) {
+        router.replace(APP_DEFAULT_PATH);
+        router.refresh();
+      } else {
+        window.location.reload();
+      }
     } catch (err: any) {
       console.error(err);
       setError(err.message || "Failed to create store. Slug might be taken.");
@@ -129,36 +155,36 @@ export default function DashboardOverview() {
   if (!hasRestaurant) {
     if (step === 1) {
       return (
-        <div className="p-8 max-w-2xl mx-auto text-zinc-50 mt-12 sm:mt-20">
+        <div className="p-8 max-w-2xl mx-auto text-zinc-900 mt-10 sm:mt-16">
           <div className="text-center mb-10">
-            <h1 className="text-3xl font-bold mb-3 tracking-tight">Welcome to TableTapy</h1>
-            <p className="text-zinc-400 text-lg">What type of business are you running?</p>
+            <h1 className="text-3xl font-bold mb-3 tracking-tight text-zinc-950">Welcome to TableTapy</h1>
+            <p className="text-zinc-500 text-base">What type of business are you running?</p>
           </div>
           
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
             <button 
               onClick={() => { setBusinessType('RESTAURANT'); setStep(2); }}
-              className="bg-zinc-900/50 hover:bg-zinc-800/80 border border-zinc-800/80 hover:border-[#E46254]/50 p-8 rounded-2xl flex flex-col items-center justify-center gap-4 transition-all group"
+              className="bg-white hover:bg-zinc-50 border border-zinc-200 hover:border-[#E46254]/60 p-8 rounded-2xl flex flex-col items-center justify-center gap-4 transition-all group shadow-xs cursor-pointer"
             >
               <div className="w-20 h-20 rounded-full bg-[#E46254]/10 text-[#E46254] flex items-center justify-center group-hover:scale-110 transition-transform">
                 <UtensilsCrossed size={40} />
               </div>
               <div className="text-center">
-                <h3 className="text-xl font-bold text-white mb-2">Restaurant / Cafe</h3>
-                <p className="text-sm text-zinc-400 leading-relaxed">Dine-in ordering, digital menus, and kitchen display systems.</p>
+                <h3 className="text-xl font-bold text-zinc-950 mb-2">Restaurant / Cafe</h3>
+                <p className="text-sm text-zinc-500 leading-relaxed">Dine-in ordering, digital menus, and kitchen display systems.</p>
               </div>
             </button>
             
             <button 
               onClick={() => { setBusinessType('HOTEL'); setStep(2); }}
-              className="bg-zinc-900/50 hover:bg-zinc-800/80 border border-zinc-800/80 hover:border-[#E46254]/50 p-8 rounded-2xl flex flex-col items-center justify-center gap-4 transition-all group"
+              className="bg-white hover:bg-zinc-50 border border-zinc-200 hover:border-[#E46254]/60 p-8 rounded-2xl flex flex-col items-center justify-center gap-4 transition-all group shadow-xs cursor-pointer"
             >
               <div className="w-20 h-20 rounded-full bg-[#E46254]/10 text-[#E46254] flex items-center justify-center group-hover:scale-110 transition-transform">
                 <Building size={40} />
               </div>
               <div className="text-center">
-                <h3 className="text-xl font-bold text-white mb-2">Hotel / Resort</h3>
-                <p className="text-sm text-zinc-400 leading-relaxed">In-room dining, guest amenities, and room charge billing.</p>
+                <h3 className="text-xl font-bold text-zinc-950 mb-2">Hotel / Resort</h3>
+                <p className="text-sm text-zinc-500 leading-relaxed">In-room dining, guest amenities, and room charge billing.</p>
               </div>
             </button>
           </div>
@@ -167,38 +193,38 @@ export default function DashboardOverview() {
     }
 
     return (
-      <div className="p-8 max-w-xl mx-auto text-zinc-50 mt-20">
-        <div className="bg-zinc-900/40 border border-zinc-800/80 p-8 rounded-2xl shadow-xl relative">
-          <button onClick={() => setStep(1)} className="absolute top-6 left-6 text-zinc-500 hover:text-white transition-colors text-sm font-medium">
+      <div className="p-8 max-w-xl mx-auto text-zinc-900 mt-10 sm:mt-16">
+        <div className="bg-white border border-zinc-200 p-8 rounded-3xl shadow-sm relative">
+          <button onClick={() => setStep(1)} className="absolute top-6 left-6 text-zinc-500 hover:text-zinc-900 transition-colors text-sm font-medium cursor-pointer">
             &larr; Back
           </button>
-          <div className="w-16 h-16 bg-[#E46254]/20 text-[#E46254] rounded-full flex items-center justify-center mb-6 mx-auto">
+          <div className="w-16 h-16 bg-[#E46254]/12 text-[#E46254] rounded-full flex items-center justify-center mb-6 mx-auto">
             {businessType === 'HOTEL' ? <Building size={32} /> : <Store size={32} />}
           </div>
-          <h1 className="text-2xl font-bold text-center mb-2">Create Your {businessType === 'HOTEL' ? 'Hotel' : 'Restaurant'}</h1>
-          <p className="text-zinc-400 text-center mb-8 text-sm">Let's set up your digital storefront.</p>
+          <h1 className="text-2xl font-bold text-center text-zinc-950 mb-2">Create Your {businessType === 'HOTEL' ? 'Hotel' : 'Restaurant'}</h1>
+          <p className="text-zinc-500 text-center mb-8 text-sm">Let's set up your digital storefront.</p>
           
           <form onSubmit={handleCreateStore} className="space-y-5">
             <div>
-              <label className="block text-xs font-bold text-zinc-400 mb-1">{businessType === 'HOTEL' ? 'Hotel' : 'Restaurant'} Name</label>
-              <input required type="text" value={storeName} onChange={e => setStoreName(e.target.value)} className="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-3 text-sm outline-none focus:border-[#E46254] text-white transition-colors" placeholder={businessType === 'HOTEL' ? "e.g. The Grand Plaza" : "e.g. Burger Palace"} />
+              <label className="block text-xs font-bold text-zinc-700 mb-1.5">{businessType === 'HOTEL' ? 'Hotel' : 'Restaurant'} Name</label>
+              <input required type="text" value={storeName} onChange={e => setStoreName(e.target.value)} className="w-full bg-zinc-50 focus:bg-white border border-zinc-200 rounded-xl p-3 text-sm outline-none focus:border-[#E46254] text-zinc-900 transition-colors" placeholder={businessType === 'HOTEL' ? "e.g. The Grand Plaza" : "e.g. Burger Palace"} />
             </div>
             
             <div>
-              <label className="block text-xs font-bold text-zinc-400 mb-1">Subdomain (URL)</label>
+              <label className="block text-xs font-bold text-zinc-700 mb-1.5">Subdomain (URL)</label>
               <div className="flex">
-                <input required type="text" value={storeSlug} onChange={e => setStoreSlug(e.target.value)} className="flex-1 bg-zinc-950 border border-r-0 border-zinc-800 rounded-l-lg p-3 text-sm outline-none focus:border-[#E46254] text-white transition-colors text-right" placeholder={businessType === 'HOTEL' ? "grand-plaza" : "burger-palace"} />
-                <div className="bg-zinc-900 border border-zinc-800 rounded-r-lg p-3 text-sm text-zinc-500 flex items-center font-mono">
+                <input required type="text" value={storeSlug} onChange={e => setStoreSlug(e.target.value)} className="flex-1 bg-zinc-50 focus:bg-white border border-r-0 border-zinc-200 rounded-l-xl p-3 text-sm outline-none focus:border-[#E46254] text-zinc-900 transition-colors text-right" placeholder={businessType === 'HOTEL' ? "grand-plaza" : "burger-palace"} />
+                <div className="bg-zinc-100 border border-zinc-200 rounded-r-xl p-3 text-sm text-zinc-500 flex items-center font-mono">
                   .tabletapy.online
                 </div>
               </div>
-              <p className="text-[10px] text-zinc-500 mt-1">This will be your customers' link.</p>
+              <p className="text-[11px] text-zinc-500 mt-1">This will be your customers' link.</p>
             </div>
 
-            {error && <p className="text-red-400 text-xs font-semibold">{error}</p>}
+            {error && <p className="text-rose-600 text-xs font-semibold">{error}</p>}
 
-            <button type="submit" disabled={isCreating} className="w-full py-3.5 bg-[#E46254] text-white font-bold rounded-xl hover:bg-[#c95346] transition-colors flex justify-center items-center gap-2 mt-4 disabled:opacity-50">
-              {isCreating ? <Loader2 size={18} className="animate-spin" /> : "Create Account"}
+            <button type="submit" disabled={isCreating} className="w-full py-3.5 bg-[#E46254] text-white font-bold rounded-xl hover:bg-[#d55446] transition-colors flex justify-center items-center gap-2 mt-4 disabled:opacity-50 cursor-pointer">
+              {isCreating ? <Loader2 size={18} className="animate-spin" /> : "Launch POS Terminal"}
             </button>
           </form>
         </div>

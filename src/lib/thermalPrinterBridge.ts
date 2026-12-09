@@ -305,6 +305,58 @@ export async function printDirectRaw(printerName: string, rawBytes: number[]): P
   }
 }
 
+export interface DiscoveredLanPrinter {
+  ip: string;
+  port: number;
+  subnet: string;
+  latencyMs: number;
+}
+
+export interface LanScanResult {
+  printers: DiscoveredLanPrinter[];
+  subnets: string[];
+}
+
+/**
+ * Scan active local subnets for Ethernet/LAN thermal printers listening on Port 9100.
+ * Uses native Rust async TCP probing in Desktop App, or `/api/hardware/scan-lan` on localhost.
+ */
+export async function discoverLanPrinters(port: number = 9100): Promise<LanScanResult> {
+  const cleanPort = port > 0 && port <= 65535 ? port : 9100;
+
+  if (isTauriEnvironment()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const res = await invoke<LanScanResult>('scan_lan_printers', { port: cleanPort });
+      if (res && Array.isArray(res.printers)) {
+        return {
+          printers: res.printers,
+          subnets: Array.isArray(res.subnets) ? res.subnets : [],
+        };
+      }
+    } catch (err) {
+      console.warn('[Thermal Bridge] Tauri scan_lan_printers fallback to local API:', err);
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    const res = await fetchWithTimeout(`/api/hardware/scan-lan?port=${cleanPort}&_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' },
+    }, 12000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not scan local network for printers');
+    }
+    return {
+      printers: Array.isArray(data.printers) ? data.printers : [],
+      subnets: Array.isArray(data.subnets) ? data.subnets : [],
+    };
+  }
+
+  return { printers: [], subnets: [] };
+}
+
 /**
  * Test connectivity to a Network printer (Port 9100)
  */

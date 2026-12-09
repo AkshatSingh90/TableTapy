@@ -46,6 +46,8 @@ import {
   testPrintBillingPrinter, 
   testPrintKitchenPrinter,
   PrinterDevice,
+  DiscoveredLanPrinter,
+  discoverLanPrinters,
   getStoredPrinterDevices,
   saveStoredPrinterDevices,
   testPrintSpecificDevice,
@@ -108,6 +110,10 @@ export default function SettingsPage() {
   const [deviceTestingId, setDeviceTestingId] = useState<string | null>(null);
   const [devicePingingId, setDevicePingingId] = useState<string | null>(null);
   const [modalPingResult, setModalPingResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [scanningLan, setScanningLan] = useState(false);
+  const [lanPrintersFound, setLanPrintersFound] = useState<DiscoveredLanPrinter[] | null>(null);
+  const [lanScanSubnets, setLanScanSubnets] = useState<string[]>([]);
+  const [showLanBanner, setShowLanBanner] = useState(false);
   const [availableCategories, setAvailableCategories] = useState<string[]>([
     'Starters', 'Main Course', 'Beverages', 'Bar', 'Drinks', 'Desserts', 'Breads & Tandoor', 'Chinese', 'Continental', 'Snacks'
   ]);
@@ -398,16 +404,20 @@ export default function SettingsPage() {
   const pickFirstPhysicalPrinter = () =>
     installedPrinters.find((p) => !isVirtualWindowsPrinter(p)) || installedPrinters[0] || '';
 
-  const handleOpenAddModal = () => {
+  const handleOpenAddModal = (initialNetwork?: { ip: string; port?: number }) => {
     setEditingDeviceId(null);
-    setModalPingResult(null);
+    setModalPingResult(
+      initialNetwork?.ip
+        ? { type: 'success', message: `Ready on ${initialNetwork.ip}:${initialNetwork.port || 9100}` }
+        : null
+    );
     setModalForm({
       id: `printer_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      name: '',
+      name: initialNetwork?.ip ? 'Kitchen KOT Printer' : '',
       type: 'NETWORK',
       windowsPrinterName: pickFirstPhysicalPrinter(),
-      ip: '127.0.0.1',
-      port: 9100,
+      ip: initialNetwork?.ip || '127.0.0.1',
+      port: initialNetwork?.port || 9100,
       roles: ['KOT'],
       routeAllCategories: true,
       categories: [],
@@ -418,6 +428,52 @@ export default function SettingsPage() {
     });
     setCustomCategoryInput('');
     setIsPrinterModalOpen(true);
+  };
+
+  const handleScanLan = async (fromModal: boolean = false) => {
+    setScanningLan(true);
+    if (!fromModal) setShowLanBanner(true);
+    try {
+      const scanPort = fromModal ? (modalForm.port || 9100) : 9100;
+      const result = await discoverLanPrinters(scanPort);
+      setLanPrintersFound(result.printers);
+      setLanScanSubnets(result.subnets);
+
+      if (fromModal) {
+        if (result.printers.length === 1) {
+          const first = result.printers[0];
+          setModalForm((prev) => ({ ...prev, ip: first.ip, port: first.port }));
+          setModalPingResult({
+            type: 'success',
+            message: `Detected and selected ${first.ip}:${first.port} (${first.latencyMs}ms)`,
+          });
+        } else if (result.printers.length > 1) {
+          setModalPingResult({
+            type: 'success',
+            message: `Found ${result.printers.length} network printer(s). Select one below.`,
+          });
+        }
+      } else {
+        setPrinterFeedback({
+          type: result.printers.length > 0 ? 'success' : 'error',
+          message:
+            result.printers.length > 0
+              ? `Found ${result.printers.length} LAN printer(s) listening on port 9100.`
+              : `No port-9100 LAN printers detected${result.subnets.length ? ` on ${result.subnets.join(', ')}` : ''}.`,
+        });
+        setTimeout(() => setPrinterFeedback(null), 5000);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'LAN printer scan failed';
+      if (fromModal) {
+        setModalPingResult({ type: 'error', message: msg });
+      } else {
+        setPrinterFeedback({ type: 'error', message: msg });
+        setTimeout(() => setPrinterFeedback(null), 5000);
+      }
+    } finally {
+      setScanningLan(false);
+    }
   };
 
   const handleApplyPreset = (presetType: 'BILLING' | 'KITCHEN' | 'BAR' | 'DESSERT') => {
@@ -1617,7 +1673,7 @@ export default function SettingsPage() {
                     type="button"
                     onClick={refreshPrinters}
                     disabled={loadingPrinters}
-                    className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-medium rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-medium rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw size={13} className={loadingPrinters ? 'animate-spin' : ''} />
                     <span>Scan USB</span>
@@ -1625,7 +1681,17 @@ export default function SettingsPage() {
 
                   <button
                     type="button"
-                    onClick={handleOpenAddModal}
+                    onClick={() => handleScanLan(false)}
+                    disabled={scanningLan}
+                    className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-xs font-medium rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {scanningLan ? <Loader2 size={13} className="animate-spin" /> : <Wifi size={13} />}
+                    <span>{scanningLan ? 'Scanning...' : 'Scan LAN'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleOpenAddModal()}
                     className="px-4 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all shadow-xs cursor-pointer active:scale-95"
                   >
                     <Plus size={14} strokeWidth={2.5} />
@@ -1633,6 +1699,77 @@ export default function SettingsPage() {
                   </button>
                 </div>
               </div>
+
+              {showLanBanner && (
+                <div className="px-6 py-3.5 bg-zinc-50/80 border-b border-zinc-100 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-800">
+                      {scanningLan ? (
+                        <>
+                          <Loader2 size={13} className="animate-spin text-zinc-500" />
+                          <span>Scanning local network on port 9100...</span>
+                        </>
+                      ) : lanPrintersFound && lanPrintersFound.length > 0 ? (
+                        <>
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          <span>
+                            {lanPrintersFound.length} LAN printer{lanPrintersFound.length === 1 ? '' : 's'} detected
+                            {lanScanSubnets.length > 0 ? ` (${lanScanSubnets.join(', ')})` : ''}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <AlertCircle size={13} className="text-zinc-400" />
+                          <span className="text-zinc-600 font-medium">
+                            No port-9100 printers found{lanScanSubnets.length > 0 ? ` on ${lanScanSubnets.join(', ')}` : ''}. Verify Ethernet cable, power, and same router.
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {!scanningLan && (
+                      <button
+                        type="button"
+                        onClick={() => setShowLanBanner(false)}
+                        className="text-[11px] font-medium text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+
+                  {!scanningLan && lanPrintersFound && lanPrintersFound.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {lanPrintersFound.map((candidate) => {
+                        const alreadyAdded = printerDevices.some(
+                          (d) => d.type === 'NETWORK' && d.ip === candidate.ip && (d.port || 9100) === candidate.port
+                        );
+                        return (
+                          <div
+                            key={`${candidate.ip}:${candidate.port}`}
+                            className="inline-flex items-center gap-3 px-3 py-1.5 bg-white border border-zinc-200 rounded-xl text-xs shadow-2xs"
+                          >
+                            <span className="font-mono font-semibold text-zinc-900">
+                              {candidate.ip}:{candidate.port}
+                            </span>
+                            <span className="text-[11px] text-zinc-400">{candidate.latencyMs}ms</span>
+                            {alreadyAdded ? (
+                              <span className="text-[11px] font-medium text-emerald-700">Configured</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenAddModal({ ip: candidate.ip, port: candidate.port })}
+                                className="text-[11px] font-semibold text-[#E46254] hover:underline cursor-pointer"
+                              >
+                                + Configure
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
@@ -1657,7 +1794,7 @@ export default function SettingsPage() {
                           </p>
                           <button
                             type="button"
-                            onClick={handleOpenAddModal}
+                            onClick={() => handleOpenAddModal()}
                             className="px-4 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-all shadow-xs cursor-pointer"
                           >
                             <Plus size={14} strokeWidth={2.5} />
@@ -2198,17 +2335,28 @@ export default function SettingsPage() {
             {/* 3. Driver or IP & Port */}
             {modalForm.type === 'NETWORK' ? (
               <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-zinc-800">Network Address</span>
-                  <button
-                    type="button"
-                    onClick={handleModalPing}
-                    disabled={testingPing || !modalForm.ip}
-                    className="text-[11px] font-semibold text-[#E46254] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    {testingPing ? <Loader2 size={11} className="animate-spin" /> : <Radio size={11} />}
-                    <span>Test Ping</span>
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => handleScanLan(true)}
+                      disabled={scanningLan}
+                      className="px-2.5 py-1 bg-white hover:bg-zinc-100 border border-zinc-200 text-zinc-700 text-[11px] font-medium rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {scanningLan ? <Loader2 size={11} className="animate-spin" /> : <Wifi size={11} />}
+                      <span>{scanningLan ? 'Scanning...' : 'Scan LAN'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleModalPing}
+                      disabled={testingPing || !modalForm.ip}
+                      className="text-[11px] font-semibold text-[#E46254] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      {testingPing ? <Loader2 size={11} className="animate-spin" /> : <Radio size={11} />}
+                      <span>Test Ping</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-3 gap-3">
@@ -2238,6 +2386,53 @@ export default function SettingsPage() {
                     />
                   </div>
                 </div>
+
+                {lanPrintersFound !== null && (
+                  <div className="pt-1 space-y-1.5">
+                    {lanPrintersFound.length === 0 ? (
+                      <p className="text-[11px] text-zinc-500">
+                        No port-9100 thermal printers detected{lanScanSubnets.length ? ` on ${lanScanSubnets.join(', ')}` : ''}. Check LAN cable, power, or enter IP from the printer self-test sheet.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Detected on Network
+                        </span>
+                        <div className="grid grid-cols-1 gap-1.5 max-h-28 overflow-y-auto">
+                          {lanPrintersFound.map((candidate) => {
+                            const isSelected = modalForm.ip === candidate.ip && modalForm.port === candidate.port;
+                            return (
+                              <button
+                                key={`${candidate.ip}:${candidate.port}`}
+                                type="button"
+                                onClick={() => {
+                                  setModalForm((prev) => ({ ...prev, ip: candidate.ip, port: candidate.port }));
+                                  setModalPingResult({
+                                    type: 'success',
+                                    message: `Selected ${candidate.ip}:${candidate.port} (${candidate.latencyMs}ms)`,
+                                  });
+                                }}
+                                className={`w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-white border-zinc-900 text-zinc-900'
+                                    : 'bg-white border-zinc-200 hover:border-zinc-300 text-zinc-700'
+                                }`}
+                              >
+                                <span className="inline-flex items-center gap-2 font-mono text-xs font-medium">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                                  {candidate.ip}:{candidate.port}
+                                </span>
+                                <span className="text-[11px] text-zinc-400">
+                                  {isSelected ? 'Selected' : `${candidate.latencyMs}ms · Select`}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {modalPingResult && (
                   <p className={`text-[11px] font-medium flex items-center gap-1.5 pt-1 ${

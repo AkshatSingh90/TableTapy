@@ -10,6 +10,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { RewardsCrestIcon } from './RewardsCrestIcon';
+import { getOptimizedImageUrl } from '@/utils/imagekitUpload';
 
 export interface SettlementData {
   settledAt: number;
@@ -182,7 +183,7 @@ export function ThankYouCelebrationView({
           <div className="flex items-center gap-2.5 min-w-0">
             {settlement.logoUrl ? (
               <img
-                src={settlement.logoUrl}
+                src={getOptimizedImageUrl(settlement.logoUrl, 160)}
                 alt={settlement.restaurantName}
                 className="w-7 h-7 rounded-full object-cover border border-zinc-300/80 shrink-0"
               />
@@ -429,21 +430,21 @@ export function ThankYouCelebrationView({
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="text-[13.5px] font-bold tracking-tight text-white truncate">
-                          {settlement.restaurantName || 'Restaurant'} Rewards
+                          {settlement.restaurantName || 'Restaurant'} Coins
                         </span>
                         <span className="px-2 py-0.5 rounded-full bg-amber-400/12 border border-amber-400/25 text-amber-300 text-[10px] font-bold tracking-wide shrink-0">
                           {journey.tierLabel}
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                        {maskedPhone ? `Saved to ${maskedPhone}` : '1 Star = ₹1 on future visits'}
+                        {maskedPhone ? `Saved to ${maskedPhone}` : '1 Coin = ₹1 on future visits'}
                       </p>
                     </div>
                   </div>
 
                   {earnedStars > 0 && (
                     <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[11px] font-bold tabular-nums shrink-0">
-                      +{earnedStars} ★
+                      +{earnedStars} Coins
                     </span>
                   )}
                 </div>
@@ -455,7 +456,7 @@ export function ThankYouCelebrationView({
                       <span className="text-[32px] font-black tracking-tight text-white tabular-nums leading-none">
                         {totalStars}
                       </span>
-                      <span className="text-[13px] font-bold text-amber-300">Stars</span>
+                      <span className="text-[13px] font-bold text-amber-300">Coins</span>
                     </div>
                     <p className="text-[11.5px] text-zinc-400 mt-1">
                       Redeemable worth <strong className="text-emerald-400 font-semibold">₹{totalStars}</strong>
@@ -469,7 +470,7 @@ export function ThankYouCelebrationView({
                       <span className="text-zinc-500">+</span>
                       <span className="text-amber-300 font-bold">{earnedStars}</span>
                       <span className="text-zinc-500">=</span>
-                      <span className="text-white font-bold">{totalStars} ★</span>
+                      <span className="text-white font-bold">{totalStars} Coins</span>
                     </span>
                   </div>
                 </div>
@@ -514,7 +515,7 @@ export function ThankYouCelebrationView({
                   <p className="text-[11px] text-zinc-400 text-center pt-0.5">
                     {journey.nextLabel ? (
                       <>
-                        <strong className="text-zinc-200 font-semibold">{journey.remainingToNext} stars</strong> away from{' '}
+                        <strong className="text-zinc-200 font-semibold">{journey.remainingToNext} coins</strong> away from{' '}
                         <span className="text-amber-300 font-semibold">{journey.nextLabel}</span> tier
                       </>
                     ) : (
@@ -527,7 +528,7 @@ export function ThankYouCelebrationView({
                   <div className="pt-2.5 border-t border-white/10 flex items-center justify-between text-[11.5px]">
                     <span className="text-zinc-400">Redeemed on this check</span>
                     <span className="font-mono font-bold text-emerald-400">
-                      -{Math.round(settlement.discount)} ★ ({formatCurrency(settlement.discount)} saved)
+                      -{Math.round(settlement.discount)} Coins ({formatCurrency(settlement.discount)} saved)
                     </span>
                   </div>
                 )}
@@ -539,9 +540,9 @@ export function ThankYouCelebrationView({
                   <div className="flex items-center gap-2.5 min-w-0">
                     <RewardsCrestIcon />
                     <div className="min-w-0">
-                      <p className="text-[11px] font-semibold text-zinc-400">Table Rewards</p>
+                      <p className="text-[11px] font-semibold text-zinc-400">{settlement.restaurantName || 'Restaurant'} Coins</p>
                       <h3 className="text-[13.5px] font-bold text-white truncate">
-                        +{earnedStars} ★ credited to {payerDisplayName}
+                        +{earnedStars} Coins credited to {payerDisplayName}
                       </h3>
                     </div>
                   </div>
@@ -555,7 +556,7 @@ export function ThankYouCelebrationView({
                 <div className="pt-2.5 border-t border-white/10 flex items-center justify-between text-[12px]">
                   <span className="text-zinc-400">Your Personal Balance</span>
                   <span className="font-mono font-bold text-amber-300 tabular-nums">
-                    {totalStars} ★ (Worth ₹{totalStars})
+                    {totalStars} Coins (Worth ₹{totalStars})
                   </span>
                 </div>
               </div>

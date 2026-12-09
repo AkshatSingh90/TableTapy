@@ -113,13 +113,20 @@ export async function compressImageToWebP(
   });
 }
 
+export interface ImageKitUploadOptions {
+  folder: string;
+  maxDimension?: number;
+  quality?: number;
+  fallbackName?: string;
+}
+
 /**
  * Requests a short-lived signed upload token from `/api/media/imagekit-auth`
- * and uploads the compressed dish photo straight from the browser to ImageKit.
+ * and uploads the WebP-compressed raster image straight from the browser to ImageKit.
  */
-export async function uploadDishImageToImageKit(
+export async function uploadImageToImageKit(
   file: File,
-  restaurantId: string
+  options: ImageKitUploadOptions
 ): Promise<{ url: string; fileId: string }> {
   await validateRasterImageFile(file);
 
@@ -142,9 +149,15 @@ export async function uploadDishImageToImageKit(
     throw new Error(authData?.error || "Could not authorize image upload.");
   }
 
-  const compressedBlob = await compressImageToWebP(file);
+  const compressedBlob = await compressImageToWebP(
+    file,
+    options.maxDimension ?? 900,
+    options.quality ?? 0.82
+  );
   const cleanBaseName =
-    file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 40) || "dish";
+    file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 40) ||
+    options.fallbackName ||
+    "image";
   const fileName = `${cleanBaseName}-${Date.now()}.webp`;
 
   const formData = new FormData();
@@ -155,7 +168,7 @@ export async function uploadDishImageToImageKit(
   formData.append("expire", String(authData.expire));
   formData.append("token", authData.token);
   formData.append("useUniqueFileName", "true");
-  formData.append("folder", `/restaurants/${restaurantId || "general"}/menu`);
+  formData.append("folder", options.folder);
 
   const uploadRes = await fetch("https://upload.imagekit.io/api/v1/files/upload", {
     method: "POST",
@@ -173,14 +186,91 @@ export async function uploadDishImageToImageKit(
 }
 
 /**
- * Appends ImageKit edge optimization (`f-auto`, `q-80`, width resize) cleanly
+ * Uploads a restaurant dish photo to `/restaurants/{restaurantId}/menu` on ImageKit.
+ */
+export async function uploadDishImageToImageKit(
+  file: File,
+  restaurantId: string
+): Promise<{ url: string; fileId: string }> {
+  return uploadImageToImageKit(file, {
+    folder: `/restaurants/${restaurantId || "general"}/menu`,
+    maxDimension: 900,
+    quality: 0.82,
+    fallbackName: "dish",
+  });
+}
+
+/**
+ * Uploads a restaurant brand asset (logo or menu background) to ImageKit WebP CDN
+ * so large base64 blobs are never stored inside Supabase Postgres.
+ */
+export async function uploadBrandAssetToImageKit(
+  file: File,
+  restaurantId: string,
+  assetType: "logo" | "background"
+): Promise<{ url: string; fileId: string }> {
+  return uploadImageToImageKit(file, {
+    folder: `/restaurants/${restaurantId || "general"}/${assetType}`,
+    maxDimension: assetType === "logo" ? 512 : 1400,
+    quality: assetType === "logo" ? 0.85 : 0.82,
+    fallbackName: assetType,
+  });
+}
+
+/**
+ * Returns true if the URL is an inline base64 data URI that must never be persisted to Postgres.
+ */
+export function isDataImageUrl(value?: string | null): boolean {
+  return typeof value === "string" && /^\s*data:image\//i.test(value);
+}
+
+/**
+ * Safely extracts an optional menu background image URL from `restaurants.bg_image`,
+ * ignoring JSON settings payloads (`saasAccount`, `zones`, `posTerminalAccess`, etc.).
+ */
+export function extractBackgroundImageUrl(bgImage: unknown, width: number = 1200): string {
+  if (!bgImage) return "";
+
+  if (typeof bgImage === "string") {
+    const trimmed = bgImage.trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed)) {
+      return getOptimizedImageUrl(trimmed, width);
+    }
+    if (trimmed.startsWith("{")) {
+      try {
+        return extractBackgroundImageUrl(JSON.parse(trimmed), width);
+      } catch {
+        return "";
+      }
+    }
+    return "";
+  }
+
+  if (typeof bgImage === "object") {
+    const obj = bgImage as Record<string, unknown>;
+    const candidate =
+      obj.themeBackgroundUrl ?? obj.menuBgUrl ?? obj.backgroundUrl ?? obj.imageUrl;
+    if (typeof candidate === "string" && /^https?:\/\//i.test(candidate.trim())) {
+      return getOptimizedImageUrl(candidate.trim(), width);
+    }
+  }
+
+  return "";
+}
+
+/**
+ * Appends ImageKit edge optimization (`f-auto`, `q-70`, width resize) cleanly
  * for ImageKit URLs while leaving external URLs untouched.
+ * If already transformed with `tr=w-...`, cleanly adjusts width when a larger/smaller size is requested.
  */
 export function getOptimizedImageUrl(url?: string | null, width: number = 400): string {
   if (!url) return "";
   const trimmed = url.trim();
   if (!trimmed.startsWith("https://ik.imagekit.io/")) return trimmed;
-  if (trimmed.includes("tr=")) return trimmed;
+  if (trimmed.includes("tr=")) {
+    return trimmed.replace(/([?&]tr=[^&]*\bw-)\d+/i, `$1${width}`);
+  }
   const joiner = trimmed.includes("?") ? "&" : "?";
-  return `${trimmed}${joiner}tr=w-${width},f-auto,q-80`;
+  return `${trimmed}${joiner}tr=w-${width},f-auto,q-70`;
 }

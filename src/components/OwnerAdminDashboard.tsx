@@ -8,10 +8,15 @@ import { normalizeTableIdentifier } from "@/utils/tableSessionPin";
 import { parseConfigFromRestaurant, calculateBillTaxes, DEFAULT_RESTAURANT_CONFIG, RestaurantConfig } from "@/utils/tax";
 import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
 import {
+  ensureRestaurantPosCredentials,
   formatInr,
+  generateRandomFourDigitPin,
+  generateRestaurantPosUid,
+  isWeakPosPin,
   loadRestaurantStaffRoster,
   loadRestaurantTables,
   resolveOwnerSessionAndRestaurant,
+  saveRestaurantPosPin,
 } from "@/utils/adminConfig";
 import { OrderAuditLogRow, readLocalAuditLogs } from "@/utils/auditLogger";
 import { extractOrderDiscount } from "@/utils/ownerIntelligence";
@@ -34,8 +39,11 @@ import {
   Clock,
   Copy,
   CreditCard,
+  Eye,
+  EyeOff,
   Flame,
   Heart,
+  KeyRound,
   Loader2,
   MessageCircle,
   Monitor,
@@ -128,6 +136,16 @@ export function OwnerAdminDashboard() {
   const [isDigestOpen, setIsDigestOpen] = useState(false);
   const [copiedDigest, setCopiedDigest] = useState(false);
 
+  // Counter POS Terminal UID & 4-Digit Random PIN
+  const [posTerminalUid, setPosTerminalUid] = useState("");
+  const [posTerminalPin, setPosTerminalPin] = useState("");
+  const [showPosPin, setShowPosPin] = useState(false);
+  const [copiedPosField, setCopiedPosField] = useState<"UID" | "PIN" | null>(null);
+  const [editingPosPin, setEditingPosPin] = useState(false);
+  const [posPinDraft, setPosPinDraft] = useState("");
+  const [posPinError, setPosPinError] = useState("");
+  const [savingPosPin, setSavingPosPin] = useState(false);
+
   const loadOperationalData = async (restId: string, selectedRange: DateRangeSelection, silent = false) => {
     if (!silent) setRefreshing(true);
     try {
@@ -169,8 +187,12 @@ export function OwnerAdminDashboard() {
       ]);
 
       if (restRes.data) {
-        setRestaurantData(restRes.data);
-        setRestConfig(parseConfigFromRestaurant(restRes.data));
+        const creds = await ensureRestaurantPosCredentials(supabase, restRes.data);
+        setPosTerminalUid(creds.uid);
+        setPosTerminalPin(creds.pin);
+        const enrichedRest = { ...restRes.data, bg_pattern: creds.bg_pattern || restRes.data.bg_pattern };
+        setRestaurantData(enrichedRest);
+        setRestConfig(parseConfigFromRestaurant(enrichedRest));
         setHasRestaurant(true);
       }
       setTables(tableList as TableRow[]);
@@ -321,7 +343,13 @@ export function OwnerAdminDashboard() {
 
     const cleanSlug = storeSlug.toLowerCase().trim().replace(/[^a-z0-9-]/g, "-");
     const trialMeta = buildNewTrialSaasMetadata(14);
-    const initialBgImage = JSON.stringify({ saasAccount: trialMeta });
+    const posUid = generateRestaurantPosUid(storeName.trim());
+    const posPin = generateRandomFourDigitPin();
+    const initialBgPattern = `POS_UID:${posUid}|POS_PIN:${posPin}`;
+    const initialBgImage = JSON.stringify({
+      saasAccount: trialMeta,
+      posTerminalAccess: { uid: posUid, pin: posPin, updatedAt: new Date().toISOString() },
+    });
 
     try {
       let createdRow: any = null;
@@ -337,6 +365,7 @@ export function OwnerAdminDashboard() {
           account_status: trialMeta.status,
           trial_ends_at: trialMeta.trialEndsAt,
           subscription_plan: trialMeta.plan,
+          bg_pattern: initialBgPattern,
           bg_image: initialBgImage,
         })
         .select()
@@ -354,6 +383,7 @@ export function OwnerAdminDashboard() {
             font: "Inter, sans-serif",
             radius: "rounded",
             business_type: businessType,
+            bg_pattern: initialBgPattern,
             bg_image: initialBgImage,
           })
           .select()
@@ -815,6 +845,167 @@ export function OwnerAdminDashboard() {
           </button>
         </div>
       </div>
+
+      {/* ── Counter POS Terminal Access (UID + Random 4-Digit PIN) ── */}
+      {posTerminalUid && (
+        <div className="bg-white border border-zinc-200/90 rounded-2xl p-4 sm:p-5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#E46254]/10 text-[#C85346] flex items-center justify-center shrink-0 mt-0.5">
+              <KeyRound size={18} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-[14px] font-bold text-zinc-950">Counter POS Terminal Access</h3>
+                <span className="px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-600 text-[10px] font-bold uppercase tracking-wider">
+                  No Email Needed
+                </span>
+              </div>
+              <p className="text-[12px] text-zinc-500 mt-0.5">
+                Enter this short Terminal ID and 4-digit PIN in the Windows POS App to open billing without sharing your owner email.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="px-3.5 py-2 rounded-xl bg-[#FCFBFA] border border-zinc-200 flex items-center gap-2.5">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Terminal ID</p>
+                <p className="text-[14px] font-black font-mono tracking-wider text-zinc-950">{posTerminalUid}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(posTerminalUid);
+                  setCopiedPosField("UID");
+                  setTimeout(() => setCopiedPosField(null), 1800);
+                }}
+                className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 cursor-pointer"
+                title="Copy Terminal ID"
+              >
+                {copiedPosField === "UID" ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+              </button>
+            </div>
+
+            {editingPosPin ? (
+              <div className="px-3 py-2 rounded-xl bg-[#FCFBFA] border border-zinc-200 flex items-center gap-2 flex-wrap">
+                <input
+                  type="text"
+                  maxLength={4}
+                  value={posPinDraft}
+                  onChange={(e) => setPosPinDraft(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                  placeholder="4 digits"
+                  className="w-20 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs font-mono font-bold text-zinc-900 outline-none focus:border-[#E46254]"
+                />
+                <button
+                  type="button"
+                  disabled={savingPosPin}
+                  onClick={async () => {
+                    setPosPinError("");
+                    if (isWeakPosPin(posPinDraft)) {
+                      setPosPinError("Choose a non-obvious 4-digit PIN (avoid 1234 or 0000).");
+                      return;
+                    }
+                    setSavingPosPin(true);
+                    const { error: pinErr, bg_pattern } = await saveRestaurantPosPin(
+                      supabase,
+                      restaurantData,
+                      posTerminalUid,
+                      posPinDraft
+                    );
+                    setSavingPosPin(false);
+                    if (pinErr) {
+                      setPosPinError(pinErr.message || "Could not update PIN.");
+                      return;
+                    }
+                    setPosTerminalPin(posPinDraft);
+                    setRestaurantData((prev: any) => (prev ? { ...prev, bg_pattern } : prev));
+                    setEditingPosPin(false);
+                    setShowPosPin(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#E46254] text-white text-[11.5px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingPosPin ? "Saving..." : "Save"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPosPin(false);
+                    setPosPinError("");
+                  }}
+                  className="px-2 py-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 text-[11.5px] font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                {posPinError && <p className="w-full text-[11px] font-semibold text-rose-600">{posPinError}</p>}
+              </div>
+            ) : (
+              <div className="px-3.5 py-2 rounded-xl bg-[#FCFBFA] border border-zinc-200 flex items-center gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">POS PIN</p>
+                  <p className="text-[14px] font-black font-mono tracking-widest text-zinc-950">
+                    {showPosPin ? posTerminalPin : "••••"}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPosPin((v) => !v)}
+                  className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 cursor-pointer"
+                  title={showPosPin ? "Hide PIN" : "Show PIN"}
+                >
+                  {showPosPin ? <EyeOff size={13} /> : <Eye size={13} />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(posTerminalPin);
+                    setCopiedPosField("PIN");
+                    setTimeout(() => setCopiedPosField(null), 1800);
+                  }}
+                  className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 cursor-pointer"
+                  title="Copy POS PIN"
+                >
+                  {copiedPosField === "PIN" ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                </button>
+                <button
+                  type="button"
+                  disabled={savingPosPin}
+                  onClick={async () => {
+                    const nextRandom = generateRandomFourDigitPin();
+                    setSavingPosPin(true);
+                    const { error: pinErr, bg_pattern } = await saveRestaurantPosPin(
+                      supabase,
+                      restaurantData,
+                      posTerminalUid,
+                      nextRandom
+                    );
+                    setSavingPosPin(false);
+                    if (!pinErr) {
+                      setPosTerminalPin(nextRandom);
+                      setRestaurantData((prev: any) => (prev ? { ...prev, bg_pattern } : prev));
+                      setShowPosPin(true);
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  title="Generate a new random 4-digit PIN"
+                >
+                  Rotate
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPosPinDraft(posTerminalPin);
+                    setPosPinError("");
+                    setEditingPosPin(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[11px] font-semibold cursor-pointer"
+                >
+                  Edit
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ── Launch Readiness Checklist (Shown only until store setup completes) ── */}
       {isSetupIncomplete && (

@@ -324,6 +324,168 @@ pub mod commands {
         .map_err(|e| format!("Printer ping task failed: {}", e))?
     }
 
+    #[derive(serde::Serialize, Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LanPrinterCandidate {
+        pub ip: String,
+        pub port: u16,
+        pub subnet: String,
+        pub latency_ms: u64,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LanScanResult {
+        pub printers: Vec<LanPrinterCandidate>,
+        pub subnets: Vec<String>,
+    }
+
+    fn is_private_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+        let [a, b, _, _] = ip.octets();
+        a == 192 && b == 168 || a == 10 || (a == 172 && (16..=31).contains(&b))
+    }
+
+    fn detect_local_lan_subnets() -> (Vec<[u8; 3]>, std::collections::HashSet<std::net::Ipv4Addr>) {
+        use std::collections::HashSet;
+        use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
+        let mut own_ips: HashSet<Ipv4Addr> = HashSet::new();
+
+        // 1. Cross-platform UDP outbound route probes (zero packets leave the host)
+        for target in [
+            "192.168.255.254:80",
+            "10.255.255.254:80",
+            "172.16.255.254:80",
+            "1.1.1.1:80",
+        ] {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                if sock.connect(target).is_ok() {
+                    if let Ok(local) = sock.local_addr() {
+                        if let IpAddr::V4(v4) = local.ip() {
+                            if is_private_lan_ipv4(v4) {
+                                own_ips.insert(v4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. On Windows, also inspect ipconfig silently to catch all active Ethernet/Wi-Fi adapters
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            if let Ok(output) = std::process::Command::new("ipconfig")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    if line.contains("IPv4") {
+                        if let Some(raw_ip) = line.split(':').nth(1) {
+                            let cleaned = raw_ip.split('(').next().unwrap_or("").trim();
+                            if let Ok(v4) = cleaned.parse::<Ipv4Addr>() {
+                                if is_private_lan_ipv4(v4) {
+                                    own_ips.insert(v4);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut prefixes: Vec<[u8; 3]> = Vec::new();
+        for ip in &own_ips {
+            let o = ip.octets();
+            let prefix = [o[0], o[1], o[2]];
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+
+        prefixes.sort_by_key(|p| if p[0] == 192 && p[1] == 168 { 0 } else { 1 });
+        prefixes.truncate(2);
+        (prefixes, own_ips)
+    }
+
+    /// Scan local /24 subnets concurrently for thermal printers listening on Port 9100 (non-blocking)
+    #[tauri::command]
+    pub async fn scan_lan_printers(port: Option<u16>) -> Result<LanScanResult, String> {
+        let target_port = match port.unwrap_or(9100) {
+            0 => 9100,
+            p => p,
+        };
+
+        let (prefixes, own_ips) = tokio::task::spawn_blocking(detect_local_lan_subnets)
+            .await
+            .map_err(|e| format!("Subnet detection failed: {}", e))?;
+
+        if prefixes.is_empty() {
+            return Ok(LanScanResult {
+                printers: Vec::new(),
+                subnets: Vec::new(),
+            });
+        }
+
+        let subnets: Vec<String> = prefixes
+            .iter()
+            .map(|p| format!("{}.{}.{}.0/24", p[0], p[1], p[2]))
+            .collect();
+
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+        let mut handles = Vec::new();
+
+        for prefix in prefixes {
+            let subnet_label = format!("{}.{}.{}.0/24", prefix[0], prefix[1], prefix[2]);
+            for host in 1u8..=254u8 {
+                let ip = std::net::Ipv4Addr::new(prefix[0], prefix[1], prefix[2], host);
+                if own_ips.contains(&ip) {
+                    continue;
+                }
+                let sem = semaphore.clone();
+                let subnet_str = subnet_label.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), target_port);
+                    let started = std::time::Instant::now();
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_millis(380),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await;
+
+                    if let Ok(Ok(_stream)) = res {
+                        Some(LanPrinterCandidate {
+                            ip: ip.to_string(),
+                            port: target_port,
+                            subnet: subnet_str,
+                            latency_ms: started.elapsed().as_millis().max(1) as u64,
+                        })
+                    } else {
+                        None
+                    }
+                }));
+            }
+        }
+
+        let mut printers = Vec::new();
+        for handle in handles {
+            if let Ok(Some(candidate)) = handle.await {
+                printers.push(candidate);
+            }
+        }
+
+        printers.sort_by(|a, b| {
+            let a_oct: u8 = a.ip.split('.').nth(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let b_oct: u8 = b.ip.split('.').nth(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            a.subnet.cmp(&b.subnet).then(a_oct.cmp(&b_oct))
+        });
+
+        Ok(LanScanResult { printers, subnets })
+    }
+
     /// Convert arbitrary UTF-8 string cleanly into ESC/POS-safe ASCII bytes (prevents garbled bytes or slice panics)
     fn sanitize_escpos_text(input: &str) -> String {
         let mut out = String::with_capacity(input.len());
@@ -699,6 +861,7 @@ pub fn run() {
             commands::print_raw_escpos,
             commands::print_network_escpos,
             commands::test_network_printer,
+            commands::scan_lan_printers,
             commands::print_receipt,
             commands::print_network_receipt
         ])

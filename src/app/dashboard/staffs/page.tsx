@@ -7,6 +7,7 @@ import {
   Trash2, X, AlertCircle
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
+import { mergePatternTokens } from "@/utils/adminConfig";
 
 export interface StaffRecord {
   id: string;
@@ -209,7 +210,15 @@ export default function StaffsDashboardPage() {
 
     try {
       setSavingPin(true);
-      const newPattern = `CODE:${restaurantCode}|PIN:${pinDraft}`;
+      const { data: latestRest } = await supabase
+        .from('restaurants')
+        .select('bg_pattern')
+        .eq('id', restaurantId)
+        .maybeSingle();
+      const newPattern = mergePatternTokens(latestRest?.bg_pattern, {
+        CODE: restaurantCode,
+        PIN: pinDraft,
+      });
       const { error } = await supabase
         .from('restaurants')
         .update({ bg_pattern: newPattern })

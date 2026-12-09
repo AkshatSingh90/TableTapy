@@ -1204,6 +1204,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         let loc: any = null;
 
+        let cachedMenuRows: any[] | null = null;
+
 
 
         const cleanDomain = (domain || '')
@@ -1213,11 +1215,29 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
           .replace('.tabletapy.com', '')
           .trim();
 
-        
+        // 0. Fast edge-cached single fetch for restaurant theme + location + active menu
+        if (locationCode && typeof navigator !== 'undefined' && navigator.onLine) {
+          try {
+            const cacheRes = await fetch(
+              `/api/public/menu?domain=${encodeURIComponent(cleanDomain || 'direct')}&locationCode=${encodeURIComponent(locationCode)}`
+            );
+            if (cacheRes.ok) {
+              const cachedPayload = await cacheRes.json();
+              if (cachedPayload?.restaurant && cachedPayload?.location) {
+                rest = cachedPayload.restaurant;
+                loc = cachedPayload.location;
+                cachedMenuRows = Array.isArray(cachedPayload.menuItems)
+                  ? cachedPayload.menuItems
+                  : [];
+              }
+            }
+          } catch {
+            // Silently fall back to direct Supabase fetch below
+          }
+        }
 
-        // 1. Try to fetch restaurant by domain slug if cleanDomain is valid
-
-        if (cleanDomain && cleanDomain !== 'localhost' && cleanDomain !== 'direct') {
+        // 1. Direct fallback: fetch restaurant by domain slug if cleanDomain is valid
+        if ((!rest || !loc) && cleanDomain && cleanDomain !== 'localhost' && cleanDomain !== 'direct') {
 
           const { data: r } = await supabase.from('restaurants').select('*').eq('slug', cleanDomain).maybeSingle();
 
@@ -1381,7 +1401,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           .from('orders')
 
-          .select('*')
+          .select('id, restaurant_id, table_no, items_json, total, status, payment_status, payment_method, customer_name, customer_phone, note, discount_amount, created_at')
 
           .eq('restaurant_id', rest.id)
 
@@ -1575,67 +1595,35 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           // ─── CASE B: TABLE IS SETTLED / VACANT ───
 
-          // Check if user was viewing the Thank You celebration page before refreshing / rescanning
+          // Refreshing or re-scanning after settlement always starts fresh on the menu
 
-          let wasViewingSettlement = false;
+          setSettlementSnapshot(null);
 
           try {
 
-            const savedSettlementRaw = localStorage.getItem(settlementStorageKey) || sessionStorage.getItem(settlementStorageKey);
+            localStorage.removeItem(settlementStorageKey);
 
-            if (savedSettlementRaw) {
-
-              const saved = JSON.parse(savedSettlementRaw);
-
-              // CHECK IF THE PIN CHANGED:
-
-              if (saved.sessionPin && expectedPin !== saved.sessionPin) {
-
-                // YES: The PIN changed! Session has reset for incoming guests.
-
-                clearStaleTableSession();
-
-                setSettlementSnapshot(null);
-
-                setIsTableUnlocked(false);
-
-                wasViewingSettlement = true;
-
-              } else if (saved.snapshot) {
-
-                // PIN has not changed: preserve Thank You receipt view
-
-                setSettlementSnapshot(saved.snapshot);
-
-                wasViewingSettlement = true;
-
-              }
-
-            }
+            sessionStorage.removeItem(settlementStorageKey);
 
           } catch {}
 
 
 
-          if (!wasViewingSettlement) {
+          const validUnlock = readPersistedUnlock();
 
-            const validUnlock = readPersistedUnlock();
+          if (validUnlock) {
 
-            if (validUnlock) {
+            if (validUnlock.name) setCustomerName(validUnlock.name);
 
-              if (validUnlock.name) setCustomerName(validUnlock.name);
+            if (validUnlock.phone) setCustomerPhone(validUnlock.phone);
 
-              if (validUnlock.phone) setCustomerPhone(validUnlock.phone);
+            setIsTableUnlocked(true);
 
-              setIsTableUnlocked(true);
+          } else {
 
-            } else {
+            clearStaleTableSession();
 
-              clearStaleTableSession();
-
-              setIsTableUnlocked(false);
-
-            }
+            setIsTableUnlocked(false);
 
           }
 
@@ -1839,28 +1827,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                       setSettlementSnapshot(snapshot);
 
-                      try {
-
-                        const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-
-                        localStorage.setItem(
-
-                          `tabletapy_settlement_${rest.id}_${cleanTable}`,
-
-                          JSON.stringify({
-
-                            snapshot,
-
-                            sessionPin: tableSessionPin || expectedPin,
-
-                            settledAt: Date.now()
-
-                          })
-
-                        );
-
-                      } catch {}
-
                     }
 
                     try {
@@ -1899,39 +1865,38 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-                  if (payload.new && payload.new.status === 'CANCELLED') {
+                  if (payload.eventType === 'DELETE' || (payload.new && payload.new.status === 'CANCELLED')) {
 
-                    setTableOrders(prev => prev.filter(o => o.id !== payload.new.id));
+                    const removedId = payload.new?.id || payload.old?.id;
+
+                    if (removedId) {
+
+                      setTableOrders(prev => prev.filter(o => o.id !== removedId));
+
+                    }
+
+                    return;
 
                   }
 
+                  // Patch active table orders directly from Realtime payload (avoids full table re-query on every phone)
+                  if (payload.new && payload.new.payment_status !== 'PAID' && payload.new.status !== 'CANCELLED') {
 
+                    setTableOrders(prev => {
 
-                  // Refresh active table orders for this table
+                      const nextMap = new Map(prev.map(o => [o.id, o]));
 
-                  supabase
+                      nextMap.set(payload.new.id, payload.new);
 
-                    .from('orders')
+                      return Array.from(nextMap.values()).sort(
 
-                    .select('*')
+                        (a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
 
-                    .eq('restaurant_id', rest.id)
-
-                    .ilike('table_no', loc.name)
-
-                    .neq('status', 'CANCELLED')
-
-                    .neq('payment_status', 'PAID')
-
-                    .order('created_at', { ascending: true })
-
-                    .then(({ data }) => {
-
-                      const valid = (data || []).filter(o => o.payment_status !== 'PAID' && o.status !== 'CANCELLED');
-
-                      setTableOrders(valid);
+                      );
 
                     });
+
+                  }
 
                 }
 
@@ -1943,11 +1908,13 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
             .on('broadcast', { event: 'food_ready' }, () => {
 
+              const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
               supabase
 
                 .from('orders')
 
-                .select('*')
+                .select('id, restaurant_id, table_no, items_json, total, status, payment_status, payment_method, customer_name, customer_phone, note, discount_amount, created_at')
 
                 .eq('restaurant_id', rest.id)
 
@@ -1957,7 +1924,11 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 .neq('payment_status', 'PAID')
 
+                .gte('created_at', sinceIso)
+
                 .order('created_at', { ascending: true })
+
+                .limit(20)
 
                 .then(({ data }) => {
 
@@ -2115,22 +2086,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
 
-                  localStorage.setItem(
-
-                    `tabletapy_settlement_${rest.id}_${cleanTable}`,
-
-                    JSON.stringify({
-
-                      snapshot,
-
-                      sessionPin: tableSessionPin || expectedPin,
-
-                      settledAt: Date.now()
-
-                    })
-
-                  );
-
                   const key = `tabletapy_unlock_${rest.id}_${cleanTable}`;
 
                   localStorage.removeItem(key);
@@ -2270,22 +2225,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                 try {
 
                   const cleanTable = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-
-                  localStorage.setItem(
-
-                    `tabletapy_settlement_${rest.id}_${cleanTable}`,
-
-                    JSON.stringify({
-
-                      snapshot,
-
-                      sessionPin: tableSessionPin || expectedPin,
-
-                      settledAt: Date.now()
-
-                    })
-
-                  );
 
                   const key = `tabletapy_unlock_${rest.id}_${cleanTable}`;
 
@@ -2470,7 +2409,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                     basePrice: Number(d.base_price || 0),
 
-                    img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
+                    img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 300),
 
                     category: d.category,
 
@@ -2750,15 +2689,17 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-        // 5. Fetch Menu Items strictly for this restaurant
-        const { data: menuRows } = await supabase
-          .from('menu_items_v2')
-          .select('*')
-          .eq('restaurant_id', rest.id)
-          .eq('is_available', true)
-          .order('created_at', { ascending: true });
-
-        const menuData = menuRows || [];
+        // 5. Fetch Menu Items strictly for this restaurant (use edge-cached payload if already fetched)
+        let menuData = cachedMenuRows;
+        if (!menuData) {
+          const { data: menuRows } = await supabase
+            .from('menu_items_v2')
+            .select('id, restaurant_id, name, category, subcategory, base_price, description, is_veg, is_available, created_at')
+            .eq('restaurant_id', rest.id)
+            .eq('is_available', true)
+            .order('created_at', { ascending: true });
+          menuData = menuRows || [];
+        }
 
 
 
@@ -2784,7 +2725,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               isVeg: d.is_veg,
 
-              img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
+              img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 300),
 
               variantsConfig: config,
 
@@ -2866,7 +2807,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 basePrice: Number(d.base_price || 0),
 
-                img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 600),
+                img: getOptimizedImageUrl(d.img_url || d.image_url || extractDishImageUrl(d.description), 300),
 
                 category: d.category,
 
@@ -2912,7 +2853,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     const heartbeatInterval = setInterval(() => {
 
-      if (activeChannel) {
+      if (activeChannel && typeof document !== 'undefined' && document.visibilityState === 'visible') {
 
         activeChannel.track({
 
@@ -2928,7 +2869,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       }
 
-    }, 15000);
+    }, 45000);
 
 
 
@@ -3054,19 +2995,43 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     const syncOrders = async () => {
 
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
       try {
 
-        const { data: latest } = await supabase
+        const hasActiveRunning = tableOrdersRef.current.length > 0;
+
+        const lookbackIso = new Date(Date.now() - (hasActiveRunning ? 18 : 24) * 60 * 60 * 1000).toISOString();
+
+        let query = supabase
 
           .from('orders')
 
-          .select('*')
+          .select('id, restaurant_id, table_no, items_json, total, status, payment_status, payment_method, customer_name, customer_phone, note, discount_amount, created_at')
 
           .eq('restaurant_id', restData.id)
 
           .ilike('table_no', locationName)
 
-          .order('created_at', { ascending: true });
+          .gte('created_at', lookbackIso)
+
+          .order('created_at', { ascending: true })
+
+          .limit(25);
+
+        if (!hasActiveRunning) {
+
+          query = query
+
+            .neq('status', 'CANCELLED')
+
+            .or('payment_status.is.null,payment_status.neq.PAID');
+
+        }
+
+        const { data: latest } = await query;
 
 
 
@@ -3117,28 +3082,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                   );
 
                   setSettlementSnapshot(snapshot);
-
-                  try {
-
-                    const cleanTable = (locationName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-
-                    localStorage.setItem(
-
-                      `tabletapy_settlement_${restData.id}_${cleanTable}`,
-
-                      JSON.stringify({
-
-                        snapshot,
-
-                        sessionPin: tableSessionPin,
-
-                        settledAt: Date.now(),
-
-                      })
-
-                    );
-
-                  } catch {}
 
                 }
 
@@ -3194,9 +3137,23 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-    const interval = setInterval(syncOrders, 3000);
+    // Realtime handles sub-second updates; 30s poll acts strictly as a safety net + visibility catch-up
+    const interval = setInterval(syncOrders, 30000);
+    const handleVisibilitySync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        syncOrders();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilitySync);
+    }
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilitySync);
+      }
+    };
 
   }, [restData?.id, locationName]);
 
@@ -3283,6 +3240,26 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         settlement={settlementSnapshot}
 
         primaryColor={theme.primary_color || '#E46254'}
+
+        onClose={() => {
+
+          setSettlementSnapshot(null);
+
+          try {
+
+            const cleanTable = (locationName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+
+            if (restData?.id && cleanTable) {
+
+              localStorage.removeItem(`tabletapy_settlement_${restData.id}_${cleanTable}`);
+
+              sessionStorage.removeItem(`tabletapy_settlement_${restData.id}_${cleanTable}`);
+
+            }
+
+          } catch {}
+
+        }}
 
       />
 
@@ -4091,13 +4068,13 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
     <div 
 
-      className="relative w-full h-[100dvh] overflow-y-auto no-scrollbar transition-colors flex justify-center bg-zinc-950/5 dark:bg-black"
+      className="relative w-full min-h-[100dvh] h-[100dvh] overflow-y-auto no-scrollbar transition-colors flex justify-center"
 
       style={{ backgroundColor: theme.bg_color || '#f9fafb' }}
 
     >
 
-      <div className="w-full max-w-md min-h-screen relative flex flex-col shadow-2xl transition-colors" style={{ backgroundColor: theme.bg_color || '#f9fafb' }}>
+      <div className="w-full max-w-md min-h-full relative flex flex-col transition-colors" style={{ backgroundColor: theme.bg_color || '#f9fafb' }}>
 
         <MenuTemplate {...templateProps} />
 
@@ -4277,7 +4254,7 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
 
-              <span>Shared table cart · {activeGuestsCount} guests connected</span>
+              <span>Shared table order · {activeGuestsCount} guests connected</span>
 
             </div>
 
@@ -4355,7 +4332,7 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
                       <span className="text-[14px] font-black tracking-tight block leading-tight">
 
-                        {hasActive ? 'View Cart & Add to Order' : `Review Order (${cart.length} ${cart.length === 1 ? 'item' : 'items'})`}
+                        {hasActive ? 'View Tray & Add to Order' : `Review Order (${cart.length} ${cart.length === 1 ? 'item' : 'items'})`}
 
                       </span>
 
@@ -4696,30 +4673,6 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
             if (snapshot) {
 
               setSettlementSnapshot(snapshot);
-
-              try {
-
-                if (targetRestId && cleanTable) {
-
-                  localStorage.setItem(
-
-                    `tabletapy_settlement_${targetRestId}_${cleanTable}`,
-
-                    JSON.stringify({
-
-                      snapshot,
-
-                      sessionPin: tableSessionPin,
-
-                      settledAt: Date.now(),
-
-                    })
-
-                  );
-
-                }
-
-              } catch {}
 
             }
 

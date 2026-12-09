@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
+import { DesktopAppBoundary } from "@/components/DesktopAppBoundary";
 
 // Injecting a crisp, enterprise-grade sans-serif font
 const inter = Inter({ 
@@ -33,6 +34,7 @@ export default function RootLayout({
         suppressHydrationWarning
         className={`${inter.className} bg-[#FBFBFC] text-zinc-900 antialiased selection:bg-[#E46254]/30`}
       >
+        <DesktopAppBoundary />
         {children}
 </body>
     </html>

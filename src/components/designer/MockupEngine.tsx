@@ -1,6 +1,7 @@
 import React from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { DesignState, PRODUCT_CATALOG } from '@/lib/catalog';
+import { getOptimizedImageUrl } from '@/utils/imagekitUpload';
 
 interface MockupEngineProps {
   design: DesignState;
@@ -32,7 +33,7 @@ export default function MockupEngine({ design, view }: MockupEngineProps) {
       {design.logoUrl ? (
         <div className="mb-6 w-32 h-32 flex items-center justify-center">
           <img 
-            src={design.logoUrl} 
+            src={getOptimizedImageUrl(design.logoUrl, 320)} 
             alt="Customer Logo" 
             className="max-w-full max-h-full object-contain drop-shadow-sm"
             style={design.removeBackground ? { mixBlendMode: 'multiply' } : {}} 

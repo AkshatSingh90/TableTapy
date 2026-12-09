@@ -210,3 +210,164 @@ export async function patchRestaurantBgConfig(
 
   return { error: writeErr, mergedConfig };
 }
+
+const POS_UID_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const WEAK_PINS = new Set([
+  "0000", "1111", "2222", "3333", "4444", "5555", "6666", "7777", "8888", "9999",
+  "1234", "4321", "0123", "3210", "1212", "2121", "1010", "2020", "2580", "1122",
+]);
+
+function randomCryptoIndex(max: number): number {
+  if (typeof globalThis !== "undefined" && globalThis.crypto?.getRandomValues) {
+    const arr = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(arr);
+    return arr[0] % max;
+  }
+  return Math.floor(Math.random() * max);
+}
+
+/**
+ * Generates a short, memorable, non-guessable POS Terminal UID tied to the restaurant name
+ * (e.g. "Kuch Bhi" -> "KUCH-7M4K").
+ */
+export function generateRestaurantPosUid(restaurantName?: string | null): string {
+  const words = (restaurantName || "")
+    .replace(/[^a-zA-Z0-9\s]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const meaningful = words.filter((w) => !["the", "a", "an"].includes(w.toLowerCase()));
+  const baseWord = (meaningful[0] || words[0] || "REST").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  let prefix = baseWord.slice(0, 4);
+  while (prefix.length < 3) {
+    prefix += POS_UID_ALPHABET[randomCryptoIndex(POS_UID_ALPHABET.length)];
+  }
+  let suffix = "";
+  for (let i = 0; i < 4; i++) {
+    suffix += POS_UID_ALPHABET[randomCryptoIndex(POS_UID_ALPHABET.length)];
+  }
+  return `${prefix}-${suffix}`;
+}
+
+export function isWeakPosPin(pin: string): boolean {
+  return !/^\d{4}$/.test(pin) || WEAK_PINS.has(pin);
+}
+
+/**
+ * Generates a cryptographically random 4-digit PIN (never 1234, 0000, or repeating digits).
+ */
+export function generateRandomFourDigitPin(): string {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const num = randomCryptoIndex(10000);
+    const pin = String(num).padStart(4, "0");
+    if (!WEAK_PINS.has(pin)) return pin;
+  }
+  return "4829";
+}
+
+export function extractPosTerminalCredentials(restaurant?: {
+  bg_pattern?: string | null;
+  bg_image?: any;
+} | null): { uid: string; pin: string } {
+  let uid = "";
+  let pin = "";
+
+  const pattern = restaurant?.bg_pattern || "";
+  if (pattern.includes("POS_UID:")) {
+    uid = pattern.split("POS_UID:")[1].split("|")[0].trim().toUpperCase();
+  }
+  if (pattern.includes("POS_PIN:")) {
+    const candidate = pattern.split("POS_PIN:")[1].split("|")[0].trim();
+    if (/^\d{4}$/.test(candidate)) pin = candidate;
+  }
+
+  if ((!uid || !pin) && restaurant?.bg_image) {
+    try {
+      const parsed =
+        typeof restaurant.bg_image === "string"
+          ? JSON.parse(restaurant.bg_image)
+          : restaurant.bg_image;
+      const access = parsed?.posTerminalAccess;
+      if (!uid && access?.uid) uid = String(access.uid).trim().toUpperCase();
+      if (!pin && access?.pin && /^\d{4}$/.test(String(access.pin))) {
+        pin = String(access.pin);
+      }
+    } catch {}
+  }
+
+  return { uid, pin };
+}
+
+export function mergePatternTokens(
+  existingPattern: string | null | undefined,
+  updates: Record<string, string>
+): string {
+  const keysToReplace = new Set(Object.keys(updates).map((k) => `${k}:`));
+  const preserved = (existingPattern || "")
+    .split("|")
+    .map((t) => t.trim())
+    .filter((t) => t && !Array.from(keysToReplace).some((prefix) => t.startsWith(prefix)));
+
+  const nextTokens = [
+    ...preserved,
+    ...Object.entries(updates).map(([k, v]) => `${k}:${v}`),
+  ];
+  return nextTokens.join("|");
+}
+
+/**
+ * Ensures the restaurant has both a short non-guessable POS Terminal UID and a random 4-digit PIN.
+ * Persists automatically if missing (never defaulting to 1234).
+ */
+export async function ensureRestaurantPosCredentials(
+  supabase: any,
+  restaurant: any
+): Promise<{ uid: string; pin: string; bg_pattern: string }> {
+  const existing = extractPosTerminalCredentials(restaurant);
+  if (existing.uid && existing.pin) {
+    return {
+      uid: existing.uid,
+      pin: existing.pin,
+      bg_pattern: restaurant?.bg_pattern || "",
+    };
+  }
+
+  const uid = existing.uid || generateRestaurantPosUid(restaurant?.name);
+  const pin = existing.pin || generateRandomFourDigitPin();
+  const nextPattern = mergePatternTokens(restaurant?.bg_pattern, {
+    POS_UID: uid,
+    POS_PIN: pin,
+  });
+
+  if (restaurant?.id) {
+    await Promise.all([
+      supabase.from("restaurants").update({ bg_pattern: nextPattern }).eq("id", restaurant.id),
+      patchRestaurantBgConfig(supabase, restaurant.id, {
+        posTerminalAccess: { uid, pin, updatedAt: new Date().toISOString() },
+      }),
+    ]);
+  }
+
+  return { uid, pin, bg_pattern: nextPattern };
+}
+
+export async function saveRestaurantPosPin(
+  supabase: any,
+  restaurant: any,
+  uid: string,
+  newPin: string
+): Promise<{ error: any | null; bg_pattern: string }> {
+  const nextPattern = mergePatternTokens(restaurant?.bg_pattern, {
+    POS_UID: uid,
+    POS_PIN: newPin,
+  });
+
+  const [{ error: patErr }, { error: bgErr }] = await Promise.all([
+    supabase.from("restaurants").update({ bg_pattern: nextPattern }).eq("id", restaurant.id),
+    patchRestaurantBgConfig(supabase, restaurant.id, {
+      posTerminalAccess: { uid, pin: newPin, updatedAt: new Date().toISOString() },
+    }),
+  ]);
+
+  return { error: patErr || bgErr || null, bg_pattern: nextPattern };
+}
