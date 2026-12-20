@@ -4,9 +4,17 @@ export function formatInr(amount: number): string {
   return `₹${Math.round(amount || 0).toLocaleString("en-IN")}`;
 }
 
+export function extractPatternToken(pattern: string | null | undefined, key: string): string {
+  if (!pattern || !key) return "";
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = pattern.match(new RegExp(`(?:^|\\|)${escaped}:([^|]*)`));
+  return match?.[1]?.trim() || "";
+}
+
 export function formatRestaurantCode(restId: string, bgPattern?: string | null): string {
-  if (bgPattern && bgPattern.includes("CODE:")) {
-    return bgPattern.split("CODE:")[1].split("|")[0].trim().toUpperCase();
+  const existingCode = extractPatternToken(bgPattern, "CODE");
+  if (existingCode) {
+    return existingCode.toUpperCase();
   }
   const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
   let hash = 0;
@@ -92,9 +100,10 @@ export async function loadRestaurantTables(supabase: any, restId: string): Promi
 export interface AdminStaffRecord {
   id: string;
   name: string;
-  role: "CAPTAIN" | "WAITER" | "STEWARD";
+  role: "CAPTAIN" | "WAITER" | "STEWARD" | "CHEF" | "MANAGER";
   phone?: string;
   assigned_tables: string[];
+  created_at?: string;
 }
 
 const isLegacyMockStaff = (s: any) =>
@@ -114,14 +123,16 @@ const isLegacyMockStaff = (s: any) =>
  * restaurant-scoped entries in `tabletapy_custom_staff_${restId}`.
  */
 export async function loadRestaurantStaffRoster(supabase: any, restId: string): Promise<AdminStaffRecord[]> {
-  const { data: staffData } = await supabase
+  if (!restId) return [];
+  const { data: staffData, error: staffErr } = await supabase
     .from("inventory_items")
     .select("*")
     .eq("category", "STAFF_ROSTER")
+    .or(`restaurant_id.eq.${restId},and(restaurant_id.is.null,name.ilike.%${restId}%)`)
     .order("created_at", { ascending: false });
 
   let roster: AdminStaffRecord[] = [];
-  if (staffData && staffData.length > 0) {
+  if (!staffErr && staffData && staffData.length > 0) {
     roster = staffData
       .map((item: any) => {
         let meta: any = {};
@@ -132,10 +143,13 @@ export async function loadRestaurantStaffRoster(supabase: any, restId: string): 
         } catch {}
         return {
           id: item.id,
-          name: meta.name || String(item.name || "").replace("STAFF:", ""),
+          name: meta.name || String(item.name || "").replace("STAFF:", "").trim() || "Staff Member",
           role: (meta.role || "CAPTAIN") as AdminStaffRecord["role"],
           phone: meta.phone || "",
-          assigned_tables: meta.assigned_tables || ["ALL"],
+          assigned_tables: Array.isArray(meta.assigned_tables) && meta.assigned_tables.length > 0
+            ? meta.assigned_tables
+            : ["ALL"],
+          created_at: meta.created_at || item.created_at || new Date().toISOString(),
           _restId: item.restaurant_id || meta.restaurant_id || null,
         };
       })
@@ -150,16 +164,21 @@ export async function loadRestaurantStaffRoster(supabase: any, restId: string): 
         const localList: any[] = JSON.parse(localRaw);
         const existingIds = new Set(roster.map((s) => s.id));
         localList.forEach((ls) => {
-          if (!isLegacyMockStaff(ls) && !existingIds.has(ls.id)) {
+          const isUnsyncedOrOffline = Boolean(staffErr) || String(ls.id || "").startsWith("stf_");
+          if (isUnsyncedOrOffline && !isLegacyMockStaff(ls) && !existingIds.has(ls.id)) {
             roster.push({
               id: ls.id,
               name: ls.name,
               role: ls.role || "CAPTAIN",
               phone: ls.phone || "",
               assigned_tables: ls.assigned_tables || ["ALL"],
+              created_at: ls.created_at,
             });
           }
         });
+      }
+      if (!staffErr) {
+        localStorage.setItem(`tabletapy_custom_staff_${restId}`, JSON.stringify(roster));
       }
     } catch {}
   }
@@ -273,13 +292,10 @@ export function extractPosTerminalCredentials(restaurant?: {
   let pin = "";
 
   const pattern = restaurant?.bg_pattern || "";
-  if (pattern.includes("POS_UID:")) {
-    uid = pattern.split("POS_UID:")[1].split("|")[0].trim().toUpperCase();
-  }
-  if (pattern.includes("POS_PIN:")) {
-    const candidate = pattern.split("POS_PIN:")[1].split("|")[0].trim();
-    if (/^\d{4}$/.test(candidate)) pin = candidate;
-  }
+  const uidToken = extractPatternToken(pattern, "POS_UID");
+  if (uidToken) uid = uidToken.toUpperCase();
+  const pinToken = extractPatternToken(pattern, "POS_PIN");
+  if (/^\d{4}$/.test(pinToken)) pin = pinToken;
 
   if ((!uid || !pin) && restaurant?.bg_image) {
     try {

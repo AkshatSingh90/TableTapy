@@ -55,6 +55,16 @@ import {
 } from "@/utils/tax";
 import { SyncBus } from "@/utils/syncBus";
 import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
+import {
+  CollaborativeCartEntry,
+  generateBatchUuid,
+  getCartLineSignature,
+  ensureCartLineIds,
+  subtractWinningItemsFromCart,
+  mergeIncomingAddedItems,
+  applyIncomingRemovals,
+  isDuplicateOrderKeyError,
+} from "@/utils/cartBatchSync";
 
 function readCookieValue(name: string): string | null {
   if (typeof document === 'undefined') return null;
@@ -508,7 +518,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   const [isCartOpen, setIsCartOpen] = useState(false);
 
-  const [cart, setCart] = useState<{ item: MenuItem; price: number }[]>([]);
+  const [cart, setCart] = useState<CollaborativeCartEntry[]>([]);
+
+  const [partnerSubmittingBy, setPartnerSubmittingBy] = useState<string | null>(null);
 
 
 
@@ -814,7 +826,17 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   const localBcRef = React.useRef<BroadcastChannel | null>(null);
 
-  const cartRef = React.useRef<{ item: MenuItem; price: number }[]>([]);
+  const cartRef = React.useRef<CollaborativeCartEntry[]>([]);
+
+  const cartBatchIdRef = React.useRef<string>(generateBatchUuid());
+
+  const completedBatchIdsRef = React.useRef<Set<string>>(new Set());
+
+  const lastClearedAtRef = React.useRef<number>(0);
+
+  const placingOrderLockRef = React.useRef<boolean>(false);
+
+  const partnerSubmitTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clientIdRef = React.useRef<string>('');
 
@@ -837,6 +859,14 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
   const tableOrdersRef = React.useRef<any[]>([]);
 
   const lastActiveOrdersRef = React.useRef<any[]>([]);
+
+  const shownRejectedOrderIdsRef = React.useRef<Set<string>>(new Set());
+
+  const extractRejectionReason = (note?: string | null): string => {
+    if (!note) return '';
+    const match = note.match(/\[REJECT_REASON:\s*([^\]]+)\]/i);
+    return match?.[1]?.trim() || '';
+  };
 
   const promotionsConfigRef = React.useRef<any>(promotionsConfig);
 
@@ -936,125 +966,184 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
+  const persistCompletedBatch = React.useCallback((batchId: string | null | undefined, rId?: string, lName?: string) => {
+    if (!batchId) return;
+    completedBatchIdsRef.current.add(batchId);
+    try {
+      const targetRestId = rId || restDataRef.current?.id;
+      const targetLoc = lName || locationNameRef.current;
+      if (typeof window !== 'undefined' && targetRestId && targetLoc) {
+        const cleanTbl = targetLoc.toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+        const key = `tabletapy_completed_batches_${targetRestId}_${cleanTbl}`;
+        const existing = Array.from(completedBatchIdsRef.current).slice(-25);
+        localStorage.setItem(key, JSON.stringify(existing));
+      }
+    } catch {}
+  }, []);
+
+  const clearPartnerSubmitBanner = React.useCallback(() => {
+    if (partnerSubmitTimerRef.current) {
+      clearTimeout(partnerSubmitTimerRef.current);
+      partnerSubmitTimerRef.current = null;
+    }
+    setPartnerSubmittingBy(null);
+  }, []);
+
   // Real-time collaborative cart receiver (shared across BroadcastChannel, storage events, and Supabase Realtime)
 
   const applyIncomingCart = React.useCallback((payload: any) => {
 
     if (!payload || payload.senderId === clientIdRef.current) return;
 
-    
+    const rId = restDataRef.current?.id;
+    const lName = locationNameRef.current;
+
+    if (payload.action === 'submitting') {
+      if (payload.batchId && completedBatchIdsRef.current.has(payload.batchId)) return;
+      if (!payload.batchId || payload.batchId === cartBatchIdRef.current) {
+        if (partnerSubmitTimerRef.current) clearTimeout(partnerSubmitTimerRef.current);
+        setPartnerSubmittingBy(payload.senderName || 'Table partner');
+        partnerSubmitTimerRef.current = setTimeout(() => {
+          setPartnerSubmittingBy(null);
+          partnerSubmitTimerRef.current = null;
+        }, 8000);
+      }
+      return;
+    }
+
+    if (payload.action === 'submit_failed') {
+      clearPartnerSubmitBanner();
+      return;
+    }
 
     if (payload.action === 'order_placed') {
+      clearPartnerSubmitBanner();
+      const completedId = payload.completedBatchId || payload.batchId;
+      persistCompletedBatch(completedId, rId, lName);
+      lastClearedAtRef.current = Date.now();
+      const nextBatchId = payload.nextBatchId || generateBatchUuid();
+      cartBatchIdRef.current = nextBatchId;
 
       setCart([]);
-
       cartRef.current = [];
-
       setIsCartOpen(false);
-
       setSyncToast(`Table guest sent order to kitchen!`);
 
       try {
-
-        const rId = restDataRef.current?.id;
-
-        const lName = locationNameRef.current;
-
         if (rId && lName) {
-
           localStorage.removeItem(`tabletapy_cart_${rId}_${lName}`);
-
+          localStorage.setItem(`tabletapy_cart_batch_${rId}_${lName}`, nextBatchId);
         }
-
       } catch {}
 
-      return;
-
-    }
-
-
-
-    const incomingCart = Array.isArray(payload.cart) ? payload.cart : [];
-
-    
-
-    // Fast check: if cart is already identical, do not trigger re-render
-
-    const curCart = cartRef.current;
-
-    if (
-
-      incomingCart.length === curCart.length &&
-
-      JSON.stringify(incomingCart) === JSON.stringify(curCart)
-
-    ) {
+      channelRef.current?.track({
+        clientId: clientIdRef.current,
+        deviceId: clientIdRef.current,
+        onlineAt: Date.now(),
+        cart: [],
+        cartBatchId: null,
+        isSubmitting: false,
+      }).catch(() => {});
 
       return;
-
     }
 
+    if (payload.action === 'clear') {
+      clearPartnerSubmitBanner();
+      const clearedId = payload.clearedBatchId || payload.batchId;
+      if (clearedId) persistCompletedBatch(clearedId, rId, lName);
+      lastClearedAtRef.current = Date.now();
+      const nextBatchId = payload.nextBatchId || generateBatchUuid();
+      cartBatchIdRef.current = nextBatchId;
 
-
-    setCart(incomingCart);
-
-    cartRef.current = incomingCart;
-
-
-
-    // Cache to local storage
-
-    try {
-
-      const rId = restDataRef.current?.id;
-
-      const lName = locationNameRef.current;
-
-      if (rId && lName) {
-
-        if (incomingCart.length === 0) {
-
+      setCart([]);
+      cartRef.current = [];
+      try {
+        if (rId && lName) {
           localStorage.removeItem(`tabletapy_cart_${rId}_${lName}`);
-
-        } else {
-
-          localStorage.setItem(`tabletapy_cart_${rId}_${lName}`, JSON.stringify(incomingCart));
-
+          localStorage.setItem(`tabletapy_cart_batch_${rId}_${lName}`, nextBatchId);
         }
-
-      }
-
-    } catch {}
-
-
-
-    // Immediate user-friendly toast notification
+      } catch {}
+      setSyncToast(`Table cart cleared`);
+      return;
+    }
 
     if (payload.action === 'guest_joined' && payload.senderName) {
-
       setSyncToast(`${payload.senderName} connected to Table ${locationNameRef.current || 'your table'}!`);
-
       return;
-
     }
 
+    // Ignore stale cart packets belonging to an already-ordered batch or predating our last clear
+    if (payload.batchId && completedBatchIdsRef.current.has(payload.batchId)) {
+      return;
+    }
+    if (payload.action === 'initial_sync' && payload.timestamp && payload.timestamp <= lastClearedAtRef.current) {
+      return;
+    }
 
+    const curCart = cartRef.current;
+    let nextCart: CollaborativeCartEntry[] = curCart;
 
+    if (payload.action === 'add' && Array.isArray(payload.addedItems) && payload.addedItems.length > 0) {
+      nextCart = mergeIncomingAddedItems(curCart, payload.addedItems);
+      if (payload.batchId) {
+        cartBatchIdRef.current = curCart.length === 0
+          ? payload.batchId
+          : (payload.batchId < cartBatchIdRef.current ? payload.batchId : cartBatchIdRef.current);
+      }
+    } else if (payload.action === 'remove') {
+      nextCart = applyIncomingRemovals(
+        curCart,
+        Array.isArray(payload.removedLineIds) ? payload.removedLineIds : [],
+        Array.isArray(payload.removedSignatures) ? payload.removedSignatures : []
+      );
+    } else {
+      const incomingCart = ensureCartLineIds(Array.isArray(payload.cart) ? payload.cart : []);
+      if (curCart.length === 0) {
+        nextCart = incomingCart;
+        if (payload.batchId && incomingCart.length > 0) {
+          cartBatchIdRef.current = payload.batchId;
+        }
+      } else if (payload.action === 'initial_sync') {
+        nextCart = mergeIncomingAddedItems(curCart, incomingCart);
+        if (payload.batchId && payload.batchId < cartBatchIdRef.current) {
+          cartBatchIdRef.current = payload.batchId;
+        }
+      } else {
+        if (incomingCart.length === curCart.length && JSON.stringify(incomingCart) === JSON.stringify(curCart)) {
+          return;
+        }
+        nextCart = incomingCart;
+      }
+    }
+
+    if (nextCart.length === curCart.length && JSON.stringify(nextCart) === JSON.stringify(curCart)) {
+      return;
+    }
+
+    setCart(nextCart);
+    cartRef.current = nextCart;
+
+    // Cache to local storage
+    try {
+      if (rId && lName) {
+        if (nextCart.length === 0) {
+          localStorage.removeItem(`tabletapy_cart_${rId}_${lName}`);
+        } else {
+          localStorage.setItem(`tabletapy_cart_${rId}_${lName}`, JSON.stringify(nextCart));
+          localStorage.setItem(`tabletapy_cart_batch_${rId}_${lName}`, cartBatchIdRef.current);
+        }
+      }
+    } catch {}
+
+    // Immediate user-friendly toast notification
     if (payload.action === 'add' && payload.itemName) {
-
       setSyncToast(`${payload.senderName || 'Table guest'} added ${payload.itemName}`);
-
     } else if (payload.action === 'remove' && payload.itemName) {
-
       setSyncToast(`${payload.senderName || 'Table guest'} removed ${payload.itemName}`);
-
-    } else if (payload.action === 'clear') {
-
-      setSyncToast(`Table cart cleared`);
-
     }
 
-  }, []);
+  }, [clearPartnerSubmitBanner, persistCompletedBatch]);
 
 
 
@@ -1371,51 +1460,60 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-        // Load local cart cache if present
-
+        // Load completed batch IDs + active cart batch ID & local cart cache if present
+        const cleanTblForBatch = (loc.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
         try {
-
-          const cached = localStorage.getItem(`tabletapy_cart_${rest.id}_${loc.name}`);
-
-          if (cached) {
-
-            const parsed = JSON.parse(cached);
-
-            if (Array.isArray(parsed) && parsed.length > 0) {
-
-              setCart(parsed);
-
-              cartRef.current = parsed;
-
+          const completedRaw = localStorage.getItem(`tabletapy_completed_batches_${rest.id}_${cleanTblForBatch}`);
+          if (completedRaw) {
+            const parsedIds = JSON.parse(completedRaw);
+            if (Array.isArray(parsedIds)) {
+              parsedIds.forEach((bid: string) => {
+                if (typeof bid === 'string' && bid) completedBatchIdsRef.current.add(bid);
+              });
             }
-
           }
-
+          const savedBatchId = localStorage.getItem(`tabletapy_cart_batch_${rest.id}_${loc.name}`);
+          if (savedBatchId && !completedBatchIdsRef.current.has(savedBatchId)) {
+            cartBatchIdRef.current = savedBatchId;
+          }
+          const cached = localStorage.getItem(`tabletapy_cart_${rest.id}_${loc.name}`);
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length > 0 && !completedBatchIdsRef.current.has(cartBatchIdRef.current)) {
+              const hydrated = ensureCartLineIds(parsed, clientIdRef.current);
+              setCart(hydrated);
+              cartRef.current = hydrated;
+            }
+          }
         } catch {}
 
-
-
         // 3. Check for active running table orders (Shared Table State)
+        const normLoc = normalizeTableIdentifier(loc.name);
 
         const { data: activeOrders } = await supabase
-
           .from('orders')
-
           .select('id, restaurant_id, table_no, items_json, total, status, payment_status, payment_method, customer_name, customer_phone, note, discount_amount, created_at')
-
           .eq('restaurant_id', rest.id)
-
-          .ilike('table_no', loc.name)
-
           .neq('status', 'CANCELLED')
-
           .or('payment_status.is.null,payment_status.neq.PAID')
-
           .order('created_at', { ascending: true });
 
+        const validActive = activeOrders
+          ? activeOrders.filter((o: any) => normalizeTableIdentifier(o.table_no) === normLoc && o.payment_status !== 'PAID' && o.status !== 'CANCELLED')
+          : [];
 
-
-        const validActive = activeOrders ? activeOrders.filter(o => o.payment_status !== 'PAID' && o.status !== 'CANCELLED') : [];
+        // If the cached cartBatchId already exists in Postgres activeOrders, it was placed while offline -> clear & rotate
+        if (validActive.some((o: any) => o.id === cartBatchIdRef.current)) {
+          persistCompletedBatch(cartBatchIdRef.current, rest.id, loc.name);
+          const freshBatch = generateBatchUuid();
+          cartBatchIdRef.current = freshBatch;
+          setCart([]);
+          cartRef.current = [];
+          try {
+            localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
+            localStorage.setItem(`tabletapy_cart_batch_${rest.id}_${loc.name}`, freshBatch);
+          } catch {}
+        }
 
         if (validActive.length > 0) {
 
@@ -1440,28 +1538,17 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
         // 3b. Fetch latest settled order specifically for this table & compute active Table PIN
-
         const { data: settledOrders } = await supabase
-
           .from('orders')
-
           .select('id, table_no, created_at, payment_status')
-
           .eq('restaurant_id', rest.id)
-
           .eq('payment_status', 'PAID')
-
-          .ilike('table_no', loc.name)
-
           .order('created_at', { ascending: false })
+          .limit(150);
 
-          .limit(5);
-
-
-
-        const normLoc = normalizeTableIdentifier(loc.name);
-
-        const tableSettled = (settledOrders || []).filter((o: any) => normalizeTableIdentifier(o.table_no) === normLoc);
+        const tableSettled = (settledOrders || [])
+          .filter((o: any) => normalizeTableIdentifier(o.table_no) === normLoc)
+          .sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
 
         const { pin: expectedPin, seed: sessionSeed } = resolveTablePinAndSeed(loc.name, validActive, tableSettled);
 
@@ -1871,7 +1958,20 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                     if (removedId) {
 
+                      const wasTrackedActive = tableOrdersRef.current.some(o => o.id === removedId);
+
                       setTableOrders(prev => prev.filter(o => o.id !== removedId));
+
+                      if (wasTrackedActive && !shownRejectedOrderIdsRef.current.has(removedId)) {
+                        shownRejectedOrderIdsRef.current.add(removedId);
+                        const reasonText = extractRejectionReason(payload.new?.note);
+                        setGuestAlertModal({
+                          title: 'Order Not Confirmed',
+                          message: reasonText
+                            ? `Floor staff could not confirm this order: ${reasonText}. Please call your server or place a new order.`
+                            : 'Floor staff declined this order. Please check with your server or place a new order.',
+                        });
+                      }
 
                     }
 
@@ -1881,6 +1981,29 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   // Patch active table orders directly from Realtime payload (avoids full table re-query on every phone)
                   if (payload.new && payload.new.payment_status !== 'PAID' && payload.new.status !== 'CANCELLED') {
+
+                    const prevTracked = tableOrdersRef.current.find(o => o.id === payload.new.id);
+                    if (prevTracked && prevTracked.status === 'NEW' && payload.new.status === 'PREPARING') {
+                      setSyncToast('Order confirmed! Sent to the kitchen.');
+                      setTimeout(() => setSyncToast(null), 4000);
+                    }
+
+                    if (payload.new.id && payload.new.id === cartBatchIdRef.current && cartRef.current.length > 0) {
+                      clearPartnerSubmitBanner();
+                      persistCompletedBatch(payload.new.id, rest.id, loc.name);
+                      lastClearedAtRef.current = Date.now();
+                      const leftover = subtractWinningItemsFromCart(cartRef.current, payload.new.items_json || []);
+                      const nextBatchId = generateBatchUuid();
+                      cartBatchIdRef.current = nextBatchId;
+                      setCart(leftover);
+                      cartRef.current = leftover;
+                      if (leftover.length === 0) setIsCartOpen(false);
+                      try {
+                        if (leftover.length === 0) localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
+                        else localStorage.setItem(`tabletapy_cart_${rest.id}_${loc.name}`, JSON.stringify(leftover));
+                        localStorage.setItem(`tabletapy_cart_batch_${rest.id}_${loc.name}`, nextBatchId);
+                      } catch {}
+                    }
 
                     setTableOrders(prev => {
 
@@ -2285,11 +2408,13 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
             .on('broadcast', { event: 'request_cart_state' }, ({ payload }: any) => {
 
-              if (payload && payload.requesterId !== clientIdRef.current && cartRef.current.length > 0) {
+              if (payload && payload.requesterId !== clientIdRef.current && cartRef.current.length > 0 && !completedBatchIdsRef.current.has(cartBatchIdRef.current)) {
 
                 const syncPayload = {
 
                   cart: cartRef.current,
+
+                  batchId: cartBatchIdRef.current,
 
                   senderId: clientIdRef.current,
 
@@ -2517,9 +2642,11 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               const activeDeviceKeys = new Set<string>();
 
-              let latestPeerCart: any[] | null = null;
+              let latestPeerCart: CollaborativeCartEntry[] | null = null;
 
               let latestPeerCartTime = 0;
+
+              let latestPeerBatchId: string | null = null;
 
 
 
@@ -2537,15 +2664,25 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                     activeDeviceKeys.add(key);
 
-                    // Check if peer has cart
+                    // Only hydrate from peers with a live, uncompleted batch (prevents ghost-resurrection after order_placed)
 
-                    if (key !== clientIdRef.current && Array.isArray(e?.cart) && e.cart.length > 0) {
+                    const peerBatchId = typeof e?.cartBatchId === 'string' ? e.cartBatchId : null;
+
+                    const isPeerBatchValid =
+                      Boolean(peerBatchId) &&
+                      !completedBatchIdsRef.current.has(peerBatchId!) &&
+                      onlineAt > lastClearedAtRef.current &&
+                      !e?.isSubmitting;
+
+                    if (key !== clientIdRef.current && isPeerBatchValid && Array.isArray(e?.cart) && e.cart.length > 0) {
 
                       if (onlineAt >= latestPeerCartTime) {
 
                         latestPeerCartTime = onlineAt;
 
                         latestPeerCart = e.cart;
+
+                        latestPeerBatchId = peerBatchId;
 
                       }
 
@@ -2561,11 +2698,15 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               // Hydrate empty cart from active peer if present
 
-              if (cartRef.current.length === 0 && latestPeerCart && latestPeerCart.length > 0) {
+              if (cartRef.current.length === 0 && latestPeerCart && latestPeerCart.length > 0 && latestPeerBatchId) {
 
-                setCart(latestPeerCart);
+                const hydrated = ensureCartLineIds(latestPeerCart, clientIdRef.current);
 
-                cartRef.current = latestPeerCart;
+                cartBatchIdRef.current = latestPeerBatchId;
+
+                setCart(hydrated);
+
+                cartRef.current = hydrated;
 
                 try {
 
@@ -2575,7 +2716,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   if (rId && lName) {
 
-                    localStorage.setItem(`tabletapy_cart_${rId}_${lName}`, JSON.stringify(latestPeerCart));
+                    localStorage.setItem(`tabletapy_cart_${rId}_${lName}`, JSON.stringify(hydrated));
+
+                    localStorage.setItem(`tabletapy_cart_batch_${rId}_${lName}`, latestPeerBatchId);
 
                   }
 
@@ -2608,6 +2751,10 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                   onlineAt: Date.now(),
 
                   cart: cartRef.current,
+
+                  cartBatchId: cartRef.current.length > 0 ? cartBatchIdRef.current : null,
+
+                  isSubmitting: placingOrderLockRef.current,
 
                 }).catch(() => {});
 
@@ -3037,6 +3184,24 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         if (latest) {
 
+          const newlyCancelled = latest.filter(
+            (o: any) =>
+              o.status === 'CANCELLED' &&
+              !shownRejectedOrderIdsRef.current.has(o.id) &&
+              tableOrdersRef.current.some(prevOrd => prevOrd.id === o.id)
+          );
+          if (newlyCancelled.length > 0) {
+            const latestCancelled = newlyCancelled[newlyCancelled.length - 1];
+            shownRejectedOrderIdsRef.current.add(latestCancelled.id);
+            const reasonText = extractRejectionReason(latestCancelled.note);
+            setGuestAlertModal({
+              title: 'Order Not Confirmed',
+              message: reasonText
+                ? `Floor staff could not confirm this order: ${reasonText}. Please call your server or place a new order.`
+                : 'Floor staff declined this order. Please check with your server or place a new order.',
+            });
+          }
+
           const activeOnly = latest.filter(o => o.payment_status !== 'PAID' && o.status !== 'CANCELLED');
 
           setTableOrders(prev => {
@@ -3156,6 +3321,63 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
     };
 
   }, [restData?.id, locationName]);
+
+  // Keep Table Unlock Modal PIN synced live with POS & Captain whenever table is locked/cleared
+  useEffect(() => {
+    if (!restData?.id || !locationName || isTableUnlocked) return;
+    let cancelled = false;
+    const normLoc = normalizeTableIdentifier(locationName);
+
+    const refreshPinForLockedTable = async () => {
+      try {
+        const [{ data: activeOrd }, { data: paidOrd }] = await Promise.all([
+          supabase
+            .from('orders')
+            .select('id, table_no, note, status, payment_status, created_at')
+            .eq('restaurant_id', restData.id)
+            .neq('status', 'CANCELLED')
+            .or('payment_status.is.null,payment_status.neq.PAID')
+            .order('created_at', { ascending: true }),
+          supabase
+            .from('orders')
+            .select('id, table_no, created_at, payment_status')
+            .eq('restaurant_id', restData.id)
+            .eq('payment_status', 'PAID')
+            .order('created_at', { ascending: false })
+            .limit(150),
+        ]);
+
+        if (cancelled) return;
+        const tActive = (activeOrd || []).filter(
+          (o: any) => normalizeTableIdentifier(o.table_no) === normLoc && o.payment_status !== 'PAID' && o.status !== 'CANCELLED'
+        );
+        const tSettled = (paidOrd || [])
+          .filter((o: any) => normalizeTableIdentifier(o.table_no) === normLoc)
+          .sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+        const { pin: freshPin } = resolveTablePinAndSeed(locationName, tActive, tSettled);
+        setTableSessionPin(freshPin);
+      } catch {
+        // Keep current expected PIN on transient offline error
+      }
+    };
+
+    void refreshPinForLockedTable();
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshPinForLockedTable();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onFocusOrVisible);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onFocusOrVisible);
+      }
+    };
+  }, [isTableUnlocked, restData?.id, locationName, tableOrders]);
 
 
 
@@ -3321,13 +3543,22 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   const updateCartAndBroadcast = (
 
-    updater: (prev: { item: MenuItem; price: number }[]) => { item: MenuItem; price: number }[],
+    updater: (prev: CollaborativeCartEntry[]) => CollaborativeCartEntry[],
 
-    meta?: { action: 'add' | 'remove' | 'clear' | 'order_placed'; itemName?: string }
+    meta?: {
+      action: 'add' | 'remove' | 'clear' | 'order_placed';
+      itemName?: string;
+      completedBatchId?: string;
+      nextBatchId?: string;
+    }
 
   ) => {
 
-    const nextCart = updater(cartRef.current);
+    const prevCart = cartRef.current;
+
+    const rawNextCart = updater(prevCart);
+
+    const nextCart = ensureCartLineIds(rawNextCart, clientIdRef.current);
 
     cartRef.current = nextCart;
 
@@ -3338,6 +3569,46 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
     const rId = restDataRef.current?.id || restData?.id || theme?.id;
 
     const lName = locationNameRef.current || locationName;
+
+    const action = meta?.action || 'update';
+
+
+
+    const currentBatchId = cartBatchIdRef.current || generateBatchUuid();
+
+    if (action === 'order_placed' || action === 'clear') {
+
+      const finishedBatchId = meta?.completedBatchId || currentBatchId;
+
+      persistCompletedBatch(finishedBatchId, rId, lName);
+
+      lastClearedAtRef.current = Date.now();
+
+      const freshBatchId = meta?.nextBatchId || generateBatchUuid();
+
+      cartBatchIdRef.current = freshBatchId;
+
+    } else if (nextCart.length > 0 && (!cartBatchIdRef.current || completedBatchIdsRef.current.has(cartBatchIdRef.current))) {
+
+      cartBatchIdRef.current = generateBatchUuid();
+
+    }
+
+
+
+    const activeBatchId = cartBatchIdRef.current;
+
+    const prevIds = new Set(prevCart.map((c) => c._lineId).filter(Boolean));
+
+    const nextIds = new Set(nextCart.map((c) => c._lineId).filter(Boolean));
+
+    const addedItems = nextCart.filter((c) => !c._lineId || !prevIds.has(c._lineId));
+
+    const removedItems = prevCart.filter((c) => c._lineId && !nextIds.has(c._lineId));
+
+    const removedLineIds = removedItems.map((c) => c._lineId!).filter(Boolean);
+
+    const removedSignatures = removedItems.map((c) => getCartLineSignature(c));
 
 
 
@@ -3357,6 +3628,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         }
 
+        localStorage.setItem(`tabletapy_cart_batch_${rId}_${lName}`, activeBatchId);
+
       }
 
     } catch {}
@@ -3367,11 +3640,25 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       cart: nextCart,
 
+      batchId: action === 'order_placed' || action === 'clear' ? (meta?.completedBatchId || currentBatchId) : activeBatchId,
+
+      completedBatchId: action === 'order_placed' ? (meta?.completedBatchId || currentBatchId) : undefined,
+
+      clearedBatchId: action === 'clear' ? currentBatchId : undefined,
+
+      nextBatchId: action === 'order_placed' || action === 'clear' ? activeBatchId : undefined,
+
+      addedItems: action === 'add' ? addedItems : undefined,
+
+      removedLineIds: action === 'remove' ? removedLineIds : undefined,
+
+      removedSignatures: action === 'remove' ? removedSignatures : undefined,
+
       senderId: clientIdRef.current,
 
       senderName: customerName || 'Table guest',
 
-      action: meta?.action || 'update',
+      action,
 
       itemName: meta?.itemName,
 
@@ -3409,7 +3696,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-        // Track presence with latest cart
+        // Track presence with latest cart + batchId
 
         channelRef.current.track({
 
@@ -3420,6 +3707,10 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
           onlineAt: Date.now(),
 
           cart: nextCart,
+
+          cartBatchId: nextCart.length > 0 ? activeBatchId : null,
+
+          isSubmitting: placingOrderLockRef.current,
 
         }).catch(() => {});
 
@@ -3441,17 +3732,19 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       if (delta > 0) {
 
-        return [...prev, { item, price: item.basePrice }];
+        return [...prev, { item, price: item.basePrice, _lineId: generateBatchUuid(), _addedBy: clientIdRef.current }];
 
       }
 
-      const idx = prev.findIndex(c => c.item.id === item.id);
+      const idx = prev.findIndex(c => c.item.id === item.id && (c.item.notes || '') === (item.notes || '') && (c.item.portionName || '') === (item.portionName || ''));
 
-      if (idx !== -1) {
+      const fallbackIdx = idx !== -1 ? idx : prev.findIndex(c => c.item.id === item.id);
+
+      if (fallbackIdx !== -1) {
 
         const next = [...prev];
 
-        next.splice(idx, 1);
+        next.splice(fallbackIdx, 1);
 
         return next;
 
@@ -3465,55 +3758,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-function areItemListsIdentical(listA: any[], listB: any[]): boolean {
-
-  if (!Array.isArray(listA) || !Array.isArray(listB)) return false;
-
-  if (listA.length === 0 || listB.length === 0) return false;
-
-
-
-  const countA = new Map<string, number>();
-
-  const countB = new Map<string, number>();
-
-
-
-  listA.forEach(entry => {
-
-    const key = entry?.item?.id || entry?.item?.name || 'item';
-
-    countA.set(key, (countA.get(key) || 0) + (entry.quantity || 1));
-
-  });
-
-
-
-  listB.forEach(entry => {
-
-    const key = entry?.item?.id || entry?.item?.name || 'item';
-
-    countB.set(key, (countB.get(key) || 0) + (entry.quantity || 1));
-
-  });
-
-
-
-  if (countA.size !== countB.size) return false;
-
-  for (const [key, val] of countA.entries()) {
-
-    if (countB.get(key) !== val) return false;
-
-  }
-
-  return true;
-
-}
-
-
-
-  // Place order round to the active table session
+  // Place order round to the active table session (Idempotent per cartBatchId in Postgres)
 
   const handlePlaceOrder = async (checkoutData: any) => {
 
@@ -3527,9 +3772,15 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
     }
 
+    if (placingOrderLockRef.current) {
 
+      return false;
 
-    if (!cart || cart.length === 0) {
+    }
+
+    const currentCart = cartRef.current && cartRef.current.length > 0 ? cartRef.current : cart;
+
+    if (!currentCart || currentCart.length === 0) {
 
       setGuestAlertModal({ title: "Cart Empty", message: "Your cart is empty or was already submitted by your table partner!" });
 
@@ -3538,10 +3789,6 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
       return false;
 
     }
-
-
-
-    // Anti-Fraud check: Ensure table session is not already settled
 
     // Anti-Fraud check: Ensure active celebration modal is not currently open
 
@@ -3559,13 +3806,125 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
     }
 
-    
+    const activeBatchId = cartBatchIdRef.current || generateBatchUuid();
+
+    cartBatchIdRef.current = activeBatchId;
+
+    // If this exact batch was already submitted locally or via peer broadcast, don't double-insert
+
+    if (completedBatchIdsRef.current.has(activeBatchId)) {
+
+      const nextBatchId = generateBatchUuid();
+
+      cartBatchIdRef.current = nextBatchId;
+
+      setCart([]);
+
+      cartRef.current = [];
+
+      setIsCartOpen(false);
+
+      return true;
+
+    }
+
+    placingOrderLockRef.current = true;
+
+    const senderDisplay = checkoutData?.name || customerName || 'Table partner';
+
+    // Notify table partners immediately (<50ms) so their submit button shows in-flight status
+
+    try {
+
+      const submitSignal = {
+
+        action: 'submitting',
+
+        batchId: activeBatchId,
+
+        senderId: clientIdRef.current,
+
+        senderName: senderDisplay,
+
+        timestamp: Date.now(),
+
+      };
+
+      localBcRef.current?.postMessage(submitSignal);
+
+      channelRef.current?.send({
+
+        type: 'broadcast',
+
+        event: 'cart_change',
+
+        payload: submitSignal,
+
+      }).catch(() => {});
+
+      channelRef.current?.track({
+
+        clientId: clientIdRef.current,
+
+        deviceId: clientIdRef.current,
+
+        onlineAt: Date.now(),
+
+        cart: currentCart,
+
+        cartBatchId: activeBatchId,
+
+        isSubmitting: true,
+
+      }).catch(() => {});
+
+    } catch {}
+
+    const emitSubmitFailed = () => {
+
+      try {
+
+        const failSignal = {
+
+          action: 'submit_failed',
+
+          batchId: activeBatchId,
+
+          senderId: clientIdRef.current,
+
+          timestamp: Date.now(),
+
+        };
+
+        localBcRef.current?.postMessage(failSignal);
+
+        channelRef.current?.send({ type: 'broadcast', event: 'cart_change', payload: failSignal }).catch(() => {});
+
+        channelRef.current?.track({
+
+          clientId: clientIdRef.current,
+
+          deviceId: clientIdRef.current,
+
+          onlineAt: Date.now(),
+
+          cart: cartRef.current,
+
+          cartBatchId: activeBatchId,
+
+          isSubmitting: false,
+
+        }).catch(() => {});
+
+      } catch {}
+
+    };
 
     try {
 
       // 0. Pre-flight check: Verify items in cart are not sold out (86'd)
 
-      const cartItemIds = Array.from(new Set(cart.map(c => c.item.id).filter(Boolean)));
+      const cartItemIds = Array.from(new Set(currentCart.map(c => c.item.id).filter(Boolean)));
 
       if (cartItemIds.length > 0) {
 
@@ -3577,17 +3936,15 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
           .in('id', cartItemIds);
 
-
-
         const soldOutItems = (stockCheck || []).filter(item => !item.is_available);
 
         if (soldOutItems.length > 0) {
 
           const soldOutNames = soldOutItems.map(i => i.name).join(', ');
 
-          setGuestAlertModal({ title: "Item Sold Out", message: `${soldOutNames} just sold out and cannot be prepared. We have removed it from your cart.` });
+          emitSubmitFailed();
 
-          // Remove sold out items from cart
+          setGuestAlertModal({ title: "Item Sold Out", message: `${soldOutNames} just sold out and cannot be prepared. We have removed it from your cart.` });
 
           const soldOutIds = new Set(soldOutItems.map(i => i.id));
 
@@ -3599,85 +3956,33 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
       }
 
+      // 1. Determine active unpaid dining session ID (using normalized table filter if local state is empty)
 
+      let activeExistingOrders = tableOrdersRef.current.filter(o => o.payment_status !== 'PAID' && o.status !== 'CANCELLED');
 
-      // 1. Table Concurrency Guard: If multiple table guests click "Fire to Kitchen" at once
+      if (activeExistingOrders.length === 0) {
 
-      const { data: recentOrders } = await supabase
+        const normLoc = normalizeTableIdentifier(locationName);
 
-        .from('orders')
+        const { data: openOrders } = await supabase
 
-        .select('*')
+          .from('orders')
 
-        .eq('restaurant_id', targetRestId)
+          .select('*')
 
-        .eq('table_no', locationName)
+          .eq('restaurant_id', targetRestId)
 
-        .neq('status', 'CANCELLED')
+          .neq('status', 'CANCELLED')
 
-        .order('created_at', { ascending: false })
+          .or('payment_status.is.null,payment_status.neq.PAID')
 
-        .limit(4);
+          .order('created_at', { ascending: true });
 
-
-
-      if (recentOrders && recentOrders.length > 0) {
-
-        const latestOrder = recentOrders[0];
-
-        const ageSecs = (Date.now() - new Date(latestOrder.created_at).getTime()) / 1000;
-
-
-
-        // If an order was placed for this table within 6 seconds, or identical items within 120s:
-
-        const isRapidDuplicate = ageSecs < 6;
-
-        const isIdenticalItems = ageSecs < 120 && areItemListsIdentical(latestOrder.items_json, cart);
-
-
-
-        if (isRapidDuplicate || isIdenticalItems) {
-
-          // Clear duplicate local cart and attach to latest table orders
-
-          setCart([]);
-
-          cartRef.current = [];
-
-          setIsCartOpen(false);
-
-          try {
-
-            if (restData?.id) localStorage.removeItem(`tabletapy_cart_${restData.id}_${locationName}`);
-
-            if (theme?.id) localStorage.removeItem(`tabletapy_cart_${theme.id}_${locationName}`);
-
-          } catch {}
-
-          setTableOrders(recentOrders.filter(o => o.status !== 'CANCELLED'));
-
-          setGuestAlertModal({ 
-
-            title: "Order Already Fired", 
-
-            message: "Your table partner just sent this order to the kitchen! Only 1 KOT was printed to prevent double ordering." 
-
-          });
-
-          return latestOrder.id;
-
-        }
+        activeExistingOrders = (openOrders || []).filter(
+          (o: any) => normalizeTableIdentifier(o.table_no) === normLoc && o.payment_status !== 'PAID' && o.status !== 'CANCELLED'
+        );
 
       }
-
-
-
-      // Determine session ID:
-
-      // If table already has active, unpaid orders, this order is Round 2+ of the ongoing dining session!
-
-      const activeExistingOrders = tableOrders.filter(o => o.payment_status !== 'PAID' && o.status !== 'CANCELLED');
 
       let currentSessionId: string;
 
@@ -3689,13 +3994,9 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
       } else {
 
-        // Table is empty or previous visit was settled: generate a fresh unique session ID!
-
         currentSessionId = generateSessionId();
 
       }
-
-
 
       const noteWithSession = attachSessionToNote(checkoutData.note, currentSessionId);
 
@@ -3705,11 +4006,11 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         : noteWithSession;
 
-
+      const cartSubtotal = currentCart.reduce((acc, c) => acc + Number(c.price || 0), 0);
 
       const cartBillCalc = calculateBillTaxes({
 
-        subtotal: cartTotal,
+        subtotal: cartSubtotal,
 
         isDineIn: true,
 
@@ -3719,9 +4020,15 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
       const roundTotal = cartBillCalc.grandTotal;
 
+      const approvalScope = restaurantConfig.qrApprovalScope || 'FIRST_ORDER_ONLY';
 
+      const hasVerifiedActiveSession = activeExistingOrders.some(
+        (o: any) => o.status !== 'NEW' && o.status !== 'CANCELLED' && o.payment_status !== 'PAID'
+      );
 
-      const isApprovalMode = restaurantConfig.qrOrderMode === 'OPEN_STAFF_APPROVAL';
+      const isApprovalMode =
+        restaurantConfig.qrOrderMode === 'OPEN_STAFF_APPROVAL' &&
+        (approvalScope === 'EVERY_ORDER' || !hasVerifiedActiveSession);
 
       const orderStatus = isApprovalMode ? 'NEW' : 'PREPARING';
 
@@ -3731,8 +4038,6 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         : finalNoteWithPin;
 
-
-
       const locId = locationIdRef.current || locationId;
 
       const finalNoteWithTid = locId
@@ -3741,9 +4046,11 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         : finalNote;
 
-
+      // Primary-key idempotency (`id = activeBatchId`): concurrent clicks on 2 devices collide atomically in Postgres (23505)
 
       const payload = {
+
+        id: activeBatchId,
 
         restaurant_id: targetRestId,
 
@@ -3753,7 +4060,7 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         note: finalNoteWithTid,
 
-        items_json: cart,
+        items_json: currentCart,
 
         table_no: locationName,
 
@@ -3767,13 +4074,113 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
       };
 
-      
-
       const response = await supabase.from('orders').insert(payload).select();
 
-      
-
       if (response.error) {
+
+        // 2. Concurrent collision on the SAME batchId (23505 / HTTP 409): Partner already inserted it atomically!
+
+        if (isDuplicateOrderKeyError(response.error)) {
+
+          const { data: winningOrder } = await supabase
+
+            .from('orders')
+
+            .select('*')
+
+            .eq('id', activeBatchId)
+
+            .maybeSingle();
+
+          persistCompletedBatch(activeBatchId, targetRestId, locationName);
+
+          lastClearedAtRef.current = Date.now();
+
+          if (winningOrder && winningOrder.status !== 'CANCELLED' && winningOrder.payment_status !== 'PAID') {
+
+            setTableOrders(prev => {
+
+              const map = new Map(prev.map(o => [o.id, o]));
+
+              map.set(winningOrder.id, winningOrder);
+
+              return Array.from(map.values()).sort(
+
+                (a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+
+              );
+
+            });
+
+          }
+
+          const leftoverItems = winningOrder
+
+            ? subtractWinningItemsFromCart(cartRef.current, winningOrder.items_json || [])
+
+            : [];
+
+          const freshBatchId = generateBatchUuid();
+
+          cartBatchIdRef.current = freshBatchId;
+
+          if (leftoverItems.length === 0) {
+
+            updateCartAndBroadcast(() => [], {
+
+              action: 'order_placed',
+
+              completedBatchId: activeBatchId,
+
+              nextBatchId: freshBatchId,
+
+            });
+
+            setIsCartOpen(false);
+
+            setGuestAlertModal({
+
+              title: "Order Sent by Table Partner",
+
+              message: "Your table partner submitted this tray just ahead of you! Only 1 KOT was created to prevent double ordering."
+
+            });
+
+            return winningOrder?.id || activeBatchId;
+
+          } else {
+
+            // Preserve items added locally on this phone right before partner hit fire
+
+            emitSubmitFailed();
+
+            setCart(leftoverItems);
+
+            cartRef.current = leftoverItems;
+
+            try {
+
+              localStorage.setItem(`tabletapy_cart_${targetRestId}_${locationName}`, JSON.stringify(leftoverItems));
+
+              localStorage.setItem(`tabletapy_cart_batch_${targetRestId}_${locationName}`, freshBatchId);
+
+            } catch {}
+
+            setGuestAlertModal({
+
+              title: "Partner's Items Fired — Extra Items Kept",
+
+              message: "Your table partner's items were already sent to the kitchen. Your extra items are still in the tray if you want to fire them separately."
+
+            });
+
+            return false;
+
+          }
+
+        }
+
+        emitSubmitFailed();
 
         console.error("Order Insert Error:", response.error);
 
@@ -3785,41 +4192,35 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         const insertedOrder = response.data[0];
 
-        setTableOrders(prev => [...prev, insertedOrder]);
+        setTableOrders(prev => {
 
-        
+          const map = new Map(prev.map(o => [o.id, o]));
 
-        // Explicitly clear local cart state, storage, and broadcast
+          map.set(insertedOrder.id, insertedOrder);
 
-        setCart([]);
+          return Array.from(map.values()).sort(
 
-        cartRef.current = [];
+            (a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+
+          );
+
+        });
+
+        // Clear local cart, rotate to a brand-new batchId, and broadcast order_placed once
+
+        const freshBatchId = generateBatchUuid();
 
         setIsCartOpen(false);
 
-        try {
+        updateCartAndBroadcast(() => [], {
 
-          if (typeof window !== 'undefined' && locationName) {
+          action: 'order_placed',
 
-            if (restData?.id) localStorage.removeItem(`tabletapy_cart_${restData.id}_${locationName}`);
+          completedBatchId: activeBatchId,
 
-            if (theme?.id) localStorage.removeItem(`tabletapy_cart_${theme.id}_${locationName}`);
+          nextBatchId: freshBatchId,
 
-          }
-
-        } catch {}
-
-        updateCartAndBroadcast(() => [], { action: 'order_placed' });
-
-        channelRef.current?.track({
-
-          clientId: clientIdRef.current,
-
-          onlineAt: Date.now(),
-
-          cart: []
-
-        }).catch(() => {});
+        });
 
         // Notify live POS terminal immediately via broadcast + cross-tab SyncBus
         try {
@@ -3841,8 +4242,6 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
           });
         } catch {}
 
-        
-
         // Show confirmation toast
 
         if (isApprovalMode) {
@@ -3857,19 +4256,23 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         setTimeout(() => setOrderToast(null), 4500);
 
-
-
         return insertedOrder.id;
 
       }
 
     } catch (err: any) {
 
+      emitSubmitFailed();
+
       console.error("System Error:", err);
 
       setGuestAlertModal({ title: "System Exception", message: err.message });
 
       return false;
+
+    } finally {
+
+      placingOrderLockRef.current = false;
 
     }
 
@@ -4494,13 +4897,19 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
                           ? 'Verifying UPI Payment'
 
+                          : activeTableOrders.some(o => o.status === 'NEW')
+
+                          ? 'Awaiting Server Confirmation'
+
                           : 'View Table Bill'}
 
                       </h4>
 
                       <p className="text-[11.5px] text-zinc-400 font-medium truncate mt-0.5">
 
-                        Table {locationName} • {totalOrderedDishesCount} {totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} ordered • Tap to settle
+                        {activeTableOrders.some(o => o.status === 'NEW')
+                          ? `Table ${locationName} • ${totalOrderedDishesCount} ${totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} • Kitchen starts once confirmed`
+                          : `Table ${locationName} • ${totalOrderedDishesCount} ${totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} ordered • Tap to settle`}
 
                       </p>
 
@@ -4558,7 +4967,7 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
 
         onAddToCart={(item: MenuItem, price: number) => { 
 
-          updateCartAndBroadcast(prev => [...prev, { item, price }], { action: 'add', itemName: item.name }); 
+          updateCartAndBroadcast(prev => [...prev, { item, price, _lineId: generateBatchUuid(), _addedBy: clientIdRef.current }], { action: 'add', itemName: item.name }); 
 
           setSelectedItem(null); 
 
@@ -4617,6 +5026,10 @@ function areItemListsIdentical(listA: any[], listB: any[]): boolean {
         activeRoundsCount={tableOrders.length}
 
         taxSettings={restaurantConfig.taxSettings}
+
+        partnerSubmittingBy={partnerSubmittingBy}
+
+        skipClearOnPlaceSuccess={true}
 
       />
 

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import QRCode from "react-qr-code";
 import { 
   Users, KeyRound, ArrowRight, CheckCircle2, 
@@ -9,7 +9,7 @@ import {
   Volume2, VolumeX, Clock, ChevronRight, Check,
   X, Coffee, Flame, ShieldAlert, Sparkle, Banknote, HandPlatter,
   User, Phone, Star, Heart, FileText, ChevronDown, ChevronUp, History,
-  GlassWater, Droplets, BellRing, Smartphone, Eye, AlertOctagon, Trash2, Octagon, RotateCcw,
+  GlassWater, Droplets, BellRing, Smartphone, Eye, AlertOctagon, Trash2, Octagon,
   CreditCard, QrCode
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
@@ -22,6 +22,7 @@ import {
 } from "@/utils/audioAlerts";
 import { generateSessionId, extractSessionId, attachSessionToNote, extractUserNote } from "@/utils/orderSession";
 import { generateTablePin, getTableSessionSeed, normalizeTableIdentifier, resolveTablePinAndSeed } from "@/utils/tableSessionPin";
+import { generateBatchUuid, isDuplicateOrderKeyError } from "@/utils/cartBatchSync";
 import { parseConfigFromRestaurant, calculateBillTaxes, RestaurantConfig, DEFAULT_RESTAURANT_CONFIG } from "@/utils/tax";
 import { evaluateRestaurantAccount } from "@/utils/accountGate";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
@@ -31,7 +32,7 @@ import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 interface StaffMember {
   id: string;
   name: string;
-  role: 'CAPTAIN' | 'WAITER' | 'STEWARD';
+  role: 'CAPTAIN' | 'WAITER' | 'STEWARD' | 'CHEF' | 'MANAGER';
   phone?: string;
   assigned_tables?: string[]; // e.g. ['ALL'] or ['Table 01', 'Table 02']
 }
@@ -41,8 +42,9 @@ const isMockStaffRecord = (s: any) =>
   s.name === 'Rahul Sharma' || s.name === 'Vikram Singh' || s.name === 'Amit Patel' || s.name === 'Suresh Kumar' || s.name === 'Manager on Duty';
 
 const extractConfiguredPin = (rest: { id?: string; bg_pattern?: string | null }): string => {
-  if (rest?.bg_pattern && rest.bg_pattern.includes('PIN:')) {
-    return rest.bg_pattern.split('PIN:')[1].split('|')[0].trim();
+  if (rest?.bg_pattern) {
+    const match = rest.bg_pattern.match(/(?:^|\|)PIN:([^|]+)/);
+    if (match?.[1]?.trim()) return match[1].trim();
   }
   if (typeof window !== 'undefined' && rest?.id) {
     const localPin = localStorage.getItem(`tabletapy_staff_pin_${rest.id}`);
@@ -68,7 +70,8 @@ const matchesTableOrder = (order: { table_no?: string; note?: string | null }, t
 };
 
 const isTableAssignedToStaff = (staff: StaffMember | null, tableName: string): boolean => {
-  if (!staff || staff.role === 'CAPTAIN' || !staff.assigned_tables || staff.assigned_tables.length === 0 || staff.assigned_tables.includes('ALL')) {
+  const roleUpper = String(staff?.role || '').toUpperCase();
+  if (!staff || roleUpper === 'CAPTAIN' || roleUpper === 'MANAGER' || !staff.assigned_tables || staff.assigned_tables.length === 0 || staff.assigned_tables.includes('ALL')) {
     return true;
   }
   const targetNorm = normalizeTableIdentifier(tableName);
@@ -190,6 +193,11 @@ export default function CaptainAppPage() {
   const [tableWaterBottles, setTableWaterBottles] = useState<Record<string, number>>({});
   const [editingWaterCount, setEditingWaterCount] = useState<number>(0);
   const [waterSaveSuccess, setWaterSaveSuccess] = useState<boolean>(false);
+  const submittingOrderRef = useRef<boolean>(false);
+  const captainOrderIdRef = useRef<string | null>(null);
+  const acceptingKotIdsRef = useRef<Set<string>>(new Set());
+  const [rejectRoundModal, setRejectRoundModal] = useState<TableOrder | null>(null);
+  const [rejectRoundReason, setRejectRoundReason] = useState<string>('Wrong table / unverified');
 
   // Load water bottle counts on mount
   useEffect(() => {
@@ -284,8 +292,8 @@ export default function CaptainAppPage() {
     const { data: staffData } = await supabase
       .from('inventory_items')
       .select('id, name, restaurant_id')
-      .eq('restaurant_id', restId)
-      .eq('category', 'STAFF_ROSTER');
+      .eq('category', 'STAFF_ROSTER')
+      .or(`restaurant_id.eq.${restId},and(restaurant_id.is.null,name.ilike.%${restId}%)`);
 
     let dynamicRoster: StaffMember[] = [];
     if (staffData && staffData.length > 0) {
@@ -546,6 +554,7 @@ export default function CaptainAppPage() {
         .from('orders')
         .select('id, table_no, customer_name, customer_phone, total, items_json, note, created_at, status, payment_status')
         .eq('restaurant_id', restaurant.id)
+        .eq('payment_status', 'PAID')
         .order('created_at', { ascending: false })
         .limit(250);
 
@@ -1192,8 +1201,13 @@ export default function CaptainAppPage() {
   };
 
   const handleSubmitCaptainOrder = async () => {
+    if (submittingOrderRef.current) return;
     if (!restaurant || !selectedTable || orderCart.length === 0) return;
+    submittingOrderRef.current = true;
     setSubmittingOrder(true);
+
+    const idempotencyOrderId = captainOrderIdRef.current || generateBatchUuid();
+    captainOrderIdRef.current = idempotencyOrderId;
 
     try {
       const itemsPayload: any[] = [];
@@ -1240,11 +1254,15 @@ export default function CaptainAppPage() {
         : generateSessionId();
 
       const noteWithSession = attachSessionToNote(compositeNote, sessionId);
-      const finalNote = targetTableObj?.id
+      const taggedWithTable = targetTableObj?.id
         ? `${noteWithSession} [tid:${targetTableObj.id}]`.trim()
         : noteWithSession;
+      const finalNote = restaurantConfig.kitchenRoutingMode === 'KOT_ONLY'
+        ? `${taggedWithTable} [KDS_SKIP]`.trim()
+        : taggedWithTable;
 
-      const { data, error } = await supabase.from('orders').insert({
+      const { error } = await supabase.from('orders').insert({
+        id: idempotencyOrderId,
         restaurant_id: restaurant.id,
         table_no: selectedTable,
         total: grandTotal,
@@ -1256,19 +1274,25 @@ export default function CaptainAppPage() {
         note: finalNote
       }).select().single();
 
-      if (error) throw error;
+      if (error && !isDuplicateOrderKeyError(error)) throw error;
 
+      captainOrderIdRef.current = null;
       setIsOrderModalOpen(false);
       setOrderCart([]);
       setGuestNameInput('');
       setGuestPhoneInput('');
       setGuestSpecialNoteInput('');
-      setBellNotice(`KOT fired directly to kitchen for ${selectedTable}!`);
+      setBellNotice(
+        error && isDuplicateOrderKeyError(error)
+          ? `Order already synced for ${selectedTable}!`
+          : `KOT fired directly to kitchen for ${selectedTable}!`
+      );
       setTimeout(() => setBellNotice(null), 4000);
     } catch (err: any) {
       setBellNotice("❌ Order error: " + err.message);
       setTimeout(() => setBellNotice(null), 5000);
     } finally {
+      submittingOrderRef.current = false;
       setSubmittingOrder(false);
     }
   };
@@ -1420,18 +1444,37 @@ export default function CaptainAppPage() {
 
   // Direct Floor Action: Captain accepts new table order request and fires KOT to kitchen
   const handleAcceptAndFireKot = async (round: TableOrder) => {
+    if (acceptingKotIdsRef.current.has(round.id)) return;
+    acceptingKotIdsRef.current.add(round.id);
     setDetailActionLoading(true);
     try {
-      const { error } = await supabase
+      const cleanedBaseNote = (round.note || '').replace(/\[QR_PENDING_APPROVAL\]/gi, '').trim();
+      const nextNote =
+        restaurantConfig.kitchenRoutingMode === 'KOT_ONLY' && !cleanedBaseNote.includes('[KDS_SKIP]')
+          ? `${cleanedBaseNote} [KDS_SKIP]`.trim()
+          : cleanedBaseNote;
+
+      const { data: claimed, error } = await supabase
         .from('orders')
-        .update({ status: 'PREPARING' })
-        .eq('id', round.id);
+        .update({
+          status: 'PREPARING',
+          ...(nextNote !== (round.note || '') ? { note: nextNote } : {}),
+        })
+        .eq('id', round.id)
+        .eq('status', 'NEW')
+        .select('id');
 
       if (!error) {
-        setActiveOrders(prev => prev.map(o => o.id === round.id ? { ...o, status: 'PREPARING' } : o));
-        setBellNotice(`✅ KOT Fired! Order for Table ${round.table_no} sent to Kitchen.`);
+        setActiveOrders(prev =>
+          prev.map(o => o.id === round.id ? { ...o, status: 'PREPARING', note: nextNote } : o)
+        );
+        if (claimed && claimed.length > 0) {
+          setBellNotice(`✅ KOT Fired! Order for Table ${round.table_no} sent to Kitchen.`);
+          playNewOrderChime(soundEnabled);
+        } else {
+          setBellNotice(`ℹ️ Order for Table ${round.table_no} was already fired by POS.`);
+        }
         setTimeout(() => setBellNotice(null), 4000);
-        playNewOrderChime(soundEnabled);
       } else {
         setBellNotice(`❌ Failed to fire KOT: ${error.message}`);
         setTimeout(() => setBellNotice(null), 5000);
@@ -1439,20 +1482,23 @@ export default function CaptainAppPage() {
     } catch (err: any) {
       console.error(err);
     } finally {
+      acceptingKotIdsRef.current.delete(round.id);
       setDetailActionLoading(false);
     }
   };
 
-  // Direct Floor Action: Captain rejects an unverified or fake table order request
-  const handleRejectRound = async (round: TableOrder) => {
-    if (!confirm(`Reject order for Table ${round.table_no}? This will cancel the order ticket.`)) return;
+  // Direct Floor Action: Captain declines an unverified or out-of-stock table order request with reason
+  const handleConfirmRejectRound = async (round: TableOrder, reasonInput?: string) => {
+    const cleanReason = (reasonInput || rejectRoundReason || 'Declined by floor captain').trim();
+    setRejectRoundModal(null);
     setDetailActionLoading(true);
     try {
       const captainName = activeStaff?.name || 'Captain';
       const captainRole = activeStaff?.role || 'CAPTAIN';
       const totalPortions = (round.items_json || []).reduce((s, it) => s + Math.max(1, Number(it.quantity || 1)), 0);
-      const voidNoteTag = `[VOID_ROUND:${totalPortions}items|₹${Math.round(Number(round.total || 0))}|${captainName}|${round.status}]`;
-      const nextNote = [round.note, voidNoteTag].filter(Boolean).join(' ').trim();
+      const cleanedBaseNote = (round.note || '').replace(/\[QR_PENDING_APPROVAL\]/gi, '').trim();
+      const voidNoteTag = `[VOID_ROUND:${totalPortions}items|₹${Math.round(Number(round.total || 0))}|${captainName}|${round.status}] [REJECT_REASON: ${cleanReason}]`;
+      const nextNote = [cleanedBaseNote, voidNoteTag].filter(Boolean).join(' ').trim();
 
       const { error } = await supabase
         .from('orders')
@@ -1471,7 +1517,7 @@ export default function CaptainAppPage() {
             amount: Number(round.total || 0),
             actorName: captainName,
             actorRole: captainRole,
-            reason: 'Rejected / cancelled from Captain terminal',
+            reason: cleanReason,
             metadata: {
               source: 'CAPTAIN_TERMINAL',
               captainName,
@@ -1487,10 +1533,10 @@ export default function CaptainAppPage() {
           });
         }
         setActiveOrders(prev => prev.filter(o => o.id !== round.id));
-        setBellNotice(`🚫 Order for Table ${round.table_no} rejected and cancelled.`);
+        setBellNotice(`🚫 Order for Table ${round.table_no} declined (${cleanReason}).`);
         setTimeout(() => setBellNotice(null), 4000);
       } else {
-        setBellNotice(`❌ Failed to reject order: ${error.message}`);
+        setBellNotice(`❌ Failed to decline order: ${error.message}`);
         setTimeout(() => setBellNotice(null), 5000);
       }
     } catch (err: any) {
@@ -1792,17 +1838,20 @@ export default function CaptainAppPage() {
         }
       }
 
-      // Update local state strictly AFTER confirmed DB success
-      const settledRecords = (matchedOrders.length > 0 ? matchedOrders : [order]).map(o => ({
-        ...o,
-        status: 'COMPLETED',
-        payment_status: 'PAID',
-        payment_method: paymentMethodVal,
-        created_at: new Date().toISOString(),
-      }));
+      // Update local state strictly AFTER confirmed DB success, preserving real DB created_at order for PIN sync
+      const settledRecords = (matchedOrders.length > 0 ? matchedOrders : [order])
+        .map(o => ({
+          ...o,
+          status: 'COMPLETED',
+          payment_status: 'PAID',
+          payment_method: paymentMethodVal,
+          created_at: o.created_at || new Date().toISOString(),
+        }))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
       setPastOrdersHistory(prev => {
         const settledIds = new Set(settledRecords.map(r => r.id));
-        return [...settledRecords, ...prev.filter(p => !settledIds.has(p.id))];
+        return [...settledRecords, ...prev.filter(p => !settledIds.has(p.id))]
+          .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
       });
 
       const settledIdSet = new Set(targetIds);
@@ -2314,13 +2363,25 @@ export default function CaptainAppPage() {
                   if (floorFilter === 'VACANT') return !hasTableOrders;
                   return true;
                 })
+                .sort((a, b) => {
+                  const rank = (tbl: typeof a) => {
+                    const ords = activeOrders.filter(o => matchesTableOrder(o, tbl.name, tbl.id));
+                    if (ords.some(o => o.status === 'NEW')) return 4;
+                    if (ords.some(o => isCallWaiterOrder(o) || o.payment_status === 'CASH_REQUESTED')) return 3;
+                    if (ords.some(o => o.status === 'SERVED')) return 2;
+                    if (ords.length > 0) return 1;
+                    return 0;
+                  };
+                  return rank(b) - rank(a);
+                })
                 .map(table => {
                   const tableOrders = activeOrders.filter(o => matchesTableOrder(o, table.name, table.id));
                   const tableOrder = tableOrders[0];
                   const isOccupied = tableOrders.length > 0;
                   const isCashCall = tableOrders.some(o => o.payment_status === 'CASH_REQUESTED');
                   const isFoodReady = tableOrders.some(o => o.status === 'SERVED');
-                  const hasNewRequest = tableOrders.some(o => o.status === 'NEW');
+                  const pendingNewOrder = tableOrders.find(o => o.status === 'NEW');
+                  const hasNewRequest = Boolean(pendingNewOrder);
                   const servedCount = tableOrders.filter(o => o.status === 'COMPLETED').length;
                   const cookingCount = tableOrders.filter(o => o.status === 'PREPARING').length;
                   const isMultiRoundMixed = isOccupied && servedCount > 0 && cookingCount > 0 && !isFoodReady && !isCashCall && !hasNewRequest;
@@ -2345,7 +2406,7 @@ export default function CaptainAppPage() {
                           : isFoodReady
                           ? 'border-emerald-300 ring-2 ring-emerald-400/20 bg-emerald-50/40'
                           : hasNewRequest
-                          ? 'border-blue-400 ring-2 ring-blue-500/30 bg-blue-50/25'
+                          ? 'border-[#E46254]/80 ring-1 ring-[#E46254]/20'
                           : isMultiRoundMixed
                           ? 'border-amber-200/90 bg-amber-50/15'
                           : isCooking
@@ -2382,7 +2443,7 @@ export default function CaptainAppPage() {
                               : isFoodReady
                               ? 'bg-emerald-100 text-emerald-800'
                               : hasNewRequest
-                              ? 'bg-blue-600 text-white font-extrabold animate-pulse'
+                              ? 'bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/25 font-bold'
                               : isMultiRoundMixed
                               ? 'bg-amber-50 text-amber-900 border border-amber-300'
                               : isCooking
@@ -2395,7 +2456,7 @@ export default function CaptainAppPage() {
                               ? 'bg-sky-100 text-sky-800 border border-sky-300 ring-2 ring-sky-400/20'
                               : 'bg-zinc-100 text-zinc-400'
                           }`}>
-                            {hasNewRequest && <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />}
+                            {hasNewRequest && <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />}
                             {isBrowsing && !isOccupied && !hasNewRequest && <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-ping" />}
                             <span>
                               {isCashCall 
@@ -2403,7 +2464,7 @@ export default function CaptainAppPage() {
                                 : isFoodReady 
                                 ? 'Ready' 
                                 : hasNewRequest
-                                ? 'New Order · Verify'
+                                ? 'Verify'
                                 : isMultiRoundMixed 
                                 ? `R${servedCount} Served · R${tableOrders.length} Cooking` 
                                 : isCooking 
@@ -2509,28 +2570,56 @@ export default function CaptainAppPage() {
                         )}
                       </div>
 
-                      {/* Bottom Action: Big, easy touch target with zero overflow */}
+                      {/* Bottom Action: 1-tap Confirm/Decline for pending QR orders, otherwise standard seat/add */}
                       <div className="pt-2 sm:pt-2.5 border-t border-zinc-100 flex items-center gap-1.5" onClick={e => e.stopPropagation()}>
-                        <button
-                          onClick={() => handleOpenOrderModal(table.name)}
-                          className={`flex-1 min-w-0 py-2 px-2 sm:px-3 rounded-xl font-semibold text-[11.5px] sm:text-[12px] transition-all flex items-center justify-center gap-1 cursor-pointer active:scale-95 truncate ${
-                            isOccupied
-                              ? 'bg-zinc-50 hover:bg-zinc-100 text-zinc-700 border border-zinc-200/80'
-                              : 'bg-[#E46254] text-white hover:bg-[#d04e41] shadow-2xs'
-                          }`}
-                        >
-                          <Plus size={12} strokeWidth={2.2} className="shrink-0" />
-                          <span className="truncate">{isOccupied ? 'Add' : 'Seat & Order'}</span>
-                        </button>
+                        {pendingNewOrder ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={detailActionLoading}
+                              onClick={() => handleAcceptAndFireKot(pendingNewOrder)}
+                              className="flex-1 min-w-0 py-2 px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white font-semibold text-[11.5px] transition-all flex items-center justify-center gap-1 cursor-pointer active:scale-95"
+                            >
+                              <Check size={12} strokeWidth={2.5} className="shrink-0" />
+                              <span>Confirm</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={detailActionLoading}
+                              onClick={() => {
+                                setRejectRoundReason('Wrong table / unverified');
+                                setRejectRoundModal(pendingNewOrder);
+                              }}
+                              title="Decline order"
+                              className="w-8 h-8 rounded-xl bg-zinc-50 hover:bg-rose-50 text-zinc-400 hover:text-rose-600 transition-colors cursor-pointer active:scale-95 shrink-0 flex items-center justify-center border border-zinc-200/80 hover:border-rose-200"
+                            >
+                              <X size={13} strokeWidth={2.25} />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              onClick={() => handleOpenOrderModal(table.name)}
+                              className={`flex-1 min-w-0 py-2 px-2 sm:px-3 rounded-xl font-semibold text-[11.5px] sm:text-[12px] transition-all flex items-center justify-center gap-1 cursor-pointer active:scale-95 truncate ${
+                                isOccupied
+                                  ? 'bg-zinc-50 hover:bg-zinc-100 text-zinc-700 border border-zinc-200/80'
+                                  : 'bg-[#E46254] text-white hover:bg-[#d04e41] shadow-2xs'
+                              }`}
+                            >
+                              <Plus size={12} strokeWidth={2.2} className="shrink-0" />
+                              <span className="truncate">{isOccupied ? 'Add' : 'Seat & Order'}</span>
+                            </button>
 
-                        {(isOccupied || isBrowsing) && (
-                          <button
-                            onClick={() => setDetailTable(table)}
-                            title="View Details"
-                            className="w-8 h-8 rounded-xl bg-zinc-50 text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer active:scale-95 shrink-0 flex items-center justify-center border border-zinc-200/80"
-                          >
-                            <ChevronRight size={13} strokeWidth={2} />
-                          </button>
+                            {(isOccupied || isBrowsing) && (
+                              <button
+                                onClick={() => setDetailTable(table)}
+                                title="View Details"
+                                className="w-8 h-8 rounded-xl bg-zinc-50 text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer active:scale-95 shrink-0 flex items-center justify-center border border-zinc-200/80"
+                              >
+                                <ChevronRight size={13} strokeWidth={2} />
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -2588,46 +2677,10 @@ export default function CaptainAppPage() {
                       const detailActive = activeOrders.filter(o => normalizeTableIdentifier(o.table_no) === normDetail);
                       const { pin: detailPin } = resolveTablePinAndSeed(detailTable.name, detailActive, detailPast);
                       return (
-                        <div className="flex items-center gap-1.5">
-                          <span className="px-2 py-0.5 rounded-lg bg-zinc-900 text-white font-mono text-[11px] font-bold flex items-center gap-1 shadow-xs" title="Give this PIN to seated guests">
-                            <KeyRound size={11} className="text-amber-400" />
-                            <span>PIN: {detailPin}</span>
-                          </span>
-                          <button
-                            type="button"
-                            title="Regenerate & Cycle Table PIN"
-                            onClick={() => {
-                              const newPastOrder = {
-                                id: `reset_${Date.now()}`,
-                                table_no: detailTable.name,
-                                status: 'COMPLETED',
-                                payment_status: 'PAID',
-                                created_at: new Date().toISOString(),
-                              };
-                              setPastOrdersHistory(prev => [newPastOrder, ...prev]);
-                              triggerHaptic([60, 40, 60]);
-                              try {
-                                const cleanTable = (detailTable.name || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
-                                const ch = supabase.channel(`table_session_${restaurant?.id}_${cleanTable}`);
-                                ch.subscribe((status: string) => {
-                                  if (status === 'SUBSCRIBED') {
-                                    ch.send({
-                                      type: 'broadcast',
-                                      event: 'pin_changed',
-                                      payload: { tableName: detailTable.name, timestamp: Date.now() }
-                                    });
-                                    setTimeout(() => supabase.removeChannel(ch), 1000);
-                                  }
-                                });
-                              } catch {}
-                              setBellNotice(`Table ${detailTable.name} PIN cycled!`);
-                              setTimeout(() => setBellNotice(null), 3000);
-                            }}
-                            className="p-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-600 transition-colors cursor-pointer"
-                          >
-                            <RotateCcw size={12} />
-                          </button>
-                        </div>
+                        <span className="px-2 py-0.5 rounded-lg bg-zinc-900 text-white font-mono text-[11px] font-bold flex items-center gap-1 shadow-xs" title="Give this PIN to seated guests (shared with POS)">
+                          <KeyRound size={11} className="text-amber-400" />
+                          <span>PIN: {detailPin}</span>
+                        </span>
                       );
                     })()}
                     {(() => {
@@ -3017,10 +3070,10 @@ export default function CaptainAppPage() {
                                         : rnd.status === 'PREPARING'
                                         ? 'bg-amber-100 text-amber-800' 
                                         : rnd.status === 'NEW'
-                                        ? 'bg-blue-100 text-blue-800'
+                                        ? 'bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/20'
                                         : 'bg-zinc-100 text-zinc-600'
                                     }`}>
-                                      {isRndReady ? 'Ready' : rnd.status === 'COMPLETED' ? 'Served ✓' : rnd.status === 'PREPARING' ? 'Cooking' : rnd.status === 'NEW' ? 'New Order' : rnd.status}
+                                      {isRndReady ? 'Ready' : rnd.status === 'COMPLETED' ? 'Served ✓' : rnd.status === 'PREPARING' ? 'Cooking' : rnd.status === 'NEW' ? 'Verify' : rnd.status}
                                     </span>
                                   </div>
 
@@ -3061,31 +3114,33 @@ export default function CaptainAppPage() {
                                     })}
                                   </div>
 
-                                  {/* NEW TABLE REQUEST: Captain verification gate before kitchen cooks */}
+                                  {/* NEW TABLE REQUEST: Clean monochrome confirmation bar */}
                                   {rnd.status === 'NEW' && (
-                                    <div className="pt-2.5 border-t border-blue-100/80 bg-blue-50/40 -mx-3 -mb-3 p-3 rounded-b-2xl flex flex-col gap-2">
-                                      <div className="flex items-center gap-1.5 text-blue-900 text-[11px] font-bold">
-                                        <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
-                                        <span>New Guest Request · Awaiting Verification</span>
+                                    <div className="pt-2.5 border-t border-zinc-100 bg-zinc-50/70 -mx-3 -mb-3 px-3 py-2.5 rounded-b-2xl flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 text-zinc-700 text-[11px] font-semibold">
+                                        <span className="w-2 h-2 rounded-full bg-[#E46254] animate-pulse" />
+                                        <span>Awaiting confirmation</span>
                                       </div>
-                                      <div className="flex items-center gap-2">
+                                      <div className="flex items-center gap-1.5">
                                         <button
                                           type="button"
                                           disabled={detailActionLoading}
                                           onClick={() => handleAcceptAndFireKot(rnd)}
-                                          className="flex-1 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white font-extrabold text-[12px] rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                                          className="py-1.5 px-3 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.98] text-white font-semibold text-[11.5px] rounded-lg flex items-center gap-1 transition-all cursor-pointer"
                                         >
-                                          <Check size={14} strokeWidth={3} />
-                                          <span>Accept & Fire KOT</span>
+                                          <Check size={12} strokeWidth={2.5} />
+                                          <span>Confirm</span>
                                         </button>
                                         <button
                                           type="button"
                                           disabled={detailActionLoading}
-                                          onClick={() => handleRejectRound(rnd)}
-                                          className="py-2.5 px-3 bg-white hover:bg-red-50 active:scale-[0.98] text-red-600 font-bold text-[12px] rounded-xl flex items-center justify-center gap-1 border border-red-200 transition-all cursor-pointer"
+                                          onClick={() => {
+                                            setRejectRoundReason('Wrong table / unverified');
+                                            setRejectRoundModal(rnd);
+                                          }}
+                                          className="py-1.5 px-2.5 text-zinc-500 hover:text-rose-600 hover:bg-rose-50 font-medium text-[11.5px] rounded-lg transition-all cursor-pointer"
                                         >
-                                          <X size={14} strokeWidth={2.5} />
-                                          <span>Reject</span>
+                                          Decline
                                         </button>
                                       </div>
                                     </div>
@@ -3996,6 +4051,78 @@ export default function CaptainAppPage() {
           </div>
         );
       })()}
+
+      {/* ── DECLINE PENDING QR ORDER MODAL (Mobile-first 1-tap reasons) ── */}
+      {rejectRoundModal && (
+        <div className="fixed inset-0 z-[90] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-t-3xl sm:rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+              <div>
+                <h3 className="font-black text-[15px] text-zinc-900">
+                  Decline Request · {rejectRoundModal.table_no}
+                </h3>
+                <p className="text-[11px] text-zinc-500">
+                  Guest phone will be notified with this reason
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRejectRoundModal(null)}
+                className="w-8 h-8 flex items-center justify-center rounded-full bg-zinc-100 hover:bg-zinc-200 text-zinc-500 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[10.5px] font-bold text-zinc-400 uppercase tracking-wider block">
+                Select Reason (Audit Logged)
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {['Wrong table / unverified', 'Item out of stock', 'Duplicate order', 'Kitchen closed'].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setRejectRoundReason(r)}
+                    className={`px-3 py-1.5 rounded-xl text-[11.5px] font-bold border cursor-pointer transition-colors ${
+                      rejectRoundReason === r
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-zinc-50 text-zinc-700 border-zinc-200'
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={rejectRoundReason}
+                onChange={(e) => setRejectRoundReason(e.target.value)}
+                placeholder="Custom reason for guest..."
+                className="w-full px-3 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setRejectRoundModal(null)}
+                className="flex-1 py-2.5 rounded-xl border border-zinc-200 text-zinc-600 font-bold text-xs cursor-pointer"
+              >
+                Keep Order
+              </button>
+              <button
+                type="button"
+                disabled={detailActionLoading}
+                onClick={() => handleConfirmRejectRound(rejectRoundModal, rejectRoundReason)}
+                className="flex-2 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs cursor-pointer"
+              >
+                Decline & Notify Guest
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

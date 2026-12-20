@@ -5,9 +5,11 @@ import { createClient } from "@/utils/supabase/client";
 import {
   AdminStaffRecord,
   AdminTableRecord,
+  extractPatternToken,
   formatRestaurantCode,
   loadRestaurantStaffRoster,
   loadRestaurantTables,
+  mergePatternTokens,
   resolveOwnerSessionAndRestaurant,
 } from "@/utils/adminConfig";
 import { Check, Copy, Eye, EyeOff, Loader2, Plus, Trash2, X } from "lucide-react";
@@ -19,6 +21,7 @@ export default function AdminStaffPage() {
   const [restaurantCode, setRestaurantCode] = useState("");
   const [existingBgPattern, setExistingBgPattern] = useState("");
   const [staffPin, setStaffPin] = useState("1234");
+  const [showCode, setShowCode] = useState(true);
   const [showPin, setShowPin] = useState(false);
   const [editingPin, setEditingPin] = useState(false);
   const [pinDraft, setPinDraft] = useState("");
@@ -51,8 +54,9 @@ export default function AdminStaffPage() {
         setRestaurantId(restId);
         setRestaurantCode(formatRestaurantCode(restId, restaurant.bg_pattern));
         setExistingBgPattern(restaurant.bg_pattern || "");
-        if (restaurant.bg_pattern?.includes("PIN:")) {
-          setStaffPin(restaurant.bg_pattern.split("PIN:")[1].split("|")[0].trim());
+        const tokenPin = extractPatternToken(restaurant.bg_pattern, "PIN");
+        if (tokenPin) {
+          setStaffPin(tokenPin);
         } else if (typeof window !== "undefined") {
           const localPin = localStorage.getItem(`tabletapy_staff_pin_${restId}`);
           if (localPin) setStaffPin(localPin);
@@ -73,11 +77,10 @@ export default function AdminStaffPage() {
     }
     setSavingPin(true);
     try {
-      const otherTokens = (existingBgPattern || "")
-        .split("|")
-        .map((t) => t.trim())
-        .filter((t) => t && !t.startsWith("CODE:") && !t.startsWith("PIN:"));
-      const nextPattern = [`CODE:${restaurantCode}`, `PIN:${pinDraft}`, ...otherTokens].join("|");
+      const nextPattern = mergePatternTokens(existingBgPattern, {
+        CODE: restaurantCode,
+        PIN: pinDraft,
+      });
 
       const { error } = await supabase
         .from("restaurants")
@@ -175,20 +178,35 @@ export default function AdminStaffPage() {
   return (
     <div className="px-4 sm:px-7 py-6 max-w-5xl mx-auto space-y-5">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="bg-white border border-zinc-200/80 rounded-2xl p-5 flex items-center justify-between">
+        <div className="bg-white border border-zinc-200/80 rounded-2xl p-5 flex items-center justify-between gap-3">
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">Captain Terminal ID</p>
-            <p className="text-2xl font-black font-mono tracking-widest text-zinc-950 mt-1">{restaurantCode || "—"}</p>
+            <div className="flex items-center gap-2.5 mt-1">
+              <p className="text-2xl font-black font-mono tracking-widest text-zinc-950">
+                {restaurantCode ? (showCode ? restaurantCode : "•••••") : "—"}
+              </p>
+              {restaurantCode && (
+                <button
+                  type="button"
+                  onClick={() => setShowCode((v) => !v)}
+                  className="p-1 text-zinc-400 hover:text-zinc-800 cursor-pointer"
+                  title={showCode ? "Hide Terminal ID" : "Show Terminal ID"}
+                >
+                  {showCode ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              )}
+            </div>
             <p className="text-[11.5px] text-zinc-500 mt-1">Staff enter this at captain.tabletapy.online</p>
           </div>
           <button
             type="button"
+            disabled={!restaurantCode}
             onClick={() => {
               navigator.clipboard?.writeText(restaurantCode);
               setCopiedCode(true);
               setTimeout(() => setCopiedCode(false), 2000);
             }}
-            className="p-2.5 rounded-xl border border-zinc-200 hover:bg-zinc-50 cursor-pointer"
+            className="p-2.5 rounded-xl border border-zinc-200 hover:bg-zinc-50 cursor-pointer disabled:opacity-40"
           >
             {copiedCode ? <Check size={16} className="text-emerald-600" /> : <Copy size={16} />}
           </button>

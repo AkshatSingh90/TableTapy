@@ -7,6 +7,18 @@ import IntelligenceDashboard from './IntelligenceDashboard';
 import { createClient } from "@/utils/supabase/client";
 import { LocalSqliteStore, getCanonicalRestaurantId, LocalInventoryItem } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
+import {
+  formatStockQty,
+  formatRecipeQty,
+  formatCleanInr,
+  formatCleanNumber,
+  computeMaterialEconomics,
+} from "@/utils/inventoryFormat";
+import {
+  dismissDashboardAlertByKey,
+  LOW_STOCK_DISMISSED_PREFIX,
+  showDashboardAlert,
+} from "@/utils/toastAlert";
 
 // --- DATA MODEL ---
 interface StockLog {
@@ -69,6 +81,7 @@ export default function InventoryPage() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [selectedMasterProfile, setSelectedMasterProfile] = useState<InventoryItem | null>(null);
   const [isAddingMode, setIsAddingMode] = useState(false);
+  const [editingMaterialId, setEditingMaterialId] = useState<string | null>(null);
   const [dateRange, setDateRange] = useState('Last 30 Days');
   const [isDateDropdownOpen, setIsDateDropdownOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('Intelligence');
@@ -101,9 +114,55 @@ export default function InventoryPage() {
   // Form State
   const [newMaterial, setNewMaterial] = useState({
     name: '', category: 'Meat & Poultry', stock: '', threshold: '',
-    storageUnit: 'kg', vendorUnit: 'carton', vendorToStorage: '20', costPerVendorUnit: '4800', prepLoss: '10',
+    storageUnit: 'kg', vendorUnit: 'kg', vendorToStorage: '1', costPerVendorUnit: '', prepLoss: '0',
     expiryDate: '', isSemiFinished: false
   });
+
+  const mapRowToInventoryItem = (row: any): InventoryItem => {
+    const cleanName = String(row.name || '').replace(/^\[REST:[^\]]+\]\s*/, '');
+    return {
+      id: row.id,
+      name: cleanName,
+      category: row.category || 'Dry Goods',
+      stock: Number(row.stock ?? 0),
+      threshold: row.threshold != null ? Number(row.threshold) : (null as any),
+      vendorUnit: row.vendorUnit ?? row.vendor_unit ?? 'unit',
+      storageUnit: row.storageUnit ?? row.storage_unit ?? 'kg',
+      yieldPercentage: Number(row.yieldPercentage ?? row.yield_percentage ?? 100),
+      isSemiFinished: Boolean(row.isSemiFinished ?? row.is_semi_finished),
+      expiryDate: row.expiryDate ?? row.expiry_date ?? '',
+      costPerVendorUnit: Number(row.costPerVendorUnit ?? row.cost_per_vendor_unit ?? 0),
+      priceLastMonth: Number(row.priceLastMonth ?? row.price_last_month ?? row.cost_per_vendor_unit ?? 0),
+      lastOrderedDate: row.lastOrderedDate ?? row.last_ordered_date ?? 'Today',
+      nextOrderDate: row.nextOrderDate ?? row.next_order_date ?? 'Not Scheduled',
+      dailyBurnRate: Number(row.dailyBurnRate ?? row.daily_burn_rate ?? 0),
+      estimatedDaysLeft: Number(row.estimatedDaysLeft ?? row.estimated_days_left ?? 999),
+      vendorToStorage: Number(row.vendorToStorage ?? row.vendor_to_storage ?? 1) || 1,
+      recipeUnit: row.recipeUnit ?? row.recipe_unit ?? 'g',
+      lastCountedAt: row.lastCountedAt ?? row.last_counted_at ?? 'Just Now',
+      posExpected: Number(row.posExpected ?? row.pos_expected ?? row.stock ?? 0),
+      actualCounted: Number(row.actualCounted ?? row.actual_counted ?? row.stock ?? 0),
+      usedInRecipes: Array.isArray(row.usedInRecipes)
+        ? row.usedInRecipes.map((r: any) => ({
+            name: r.name,
+            amountPerOrder: Number(r.amountPerOrder ?? r.amount_per_order ?? r.amount ?? 0),
+            timesOrdered: Number(r.timesOrdered ?? r.times_ordered ?? 0),
+            ingredientCostPerOrder: Number(r.ingredientCostPerOrder ?? r.ingredient_cost_per_order ?? 0),
+            dishPrice: Number(r.dishPrice ?? r.dish_price ?? 0),
+            profitImpact: r.profitImpact ?? r.profit_impact ?? ''
+          }))
+        : [],
+      ledger: Array.isArray(row.ledger)
+        ? row.ledger.map((l: any) => ({
+            id: l.id,
+            date: l.date,
+            type: l.type as any,
+            amount: Number(l.amount ?? 0),
+            note: l.note
+          }))
+        : []
+    };
+  };
 
   // Fetch Inventory from Supabase
   const fetchInventory = async () => {
@@ -120,7 +179,7 @@ export default function InventoryPage() {
     // Instant 0ms hydration from local SQLite
     const localInv = await LocalSqliteStore.getInventoryItems(restId);
     if (localInv && localInv.length > 0) {
-      setItems(localInv as any);
+      setItems(localInv.filter((r: any) => r.category !== 'STAFF_ROSTER').map(mapRowToInventoryItem));
       setIsLoadingData(false);
     }
 
@@ -133,59 +192,19 @@ export default function InventoryPage() {
 
     if (!restScopedErr && restScopedData && restScopedData.length > 0) {
       invRows = restScopedData;
-    } else {
-      // Strictly isolated to restaurant_id
     }
 
     if (invRows) {
       const mapped: InventoryItem[] = invRows
         .filter((row: any) => row.category !== 'STAFF_ROSTER')
-        .map((row: any) => {
-          const cleanName = row.name.replace(/^\[REST:[^\]]+\]\s*/, '');
-          return {
-            id: row.id,
-            name: cleanName,
-            category: row.category,
-            stock: Number(row.stock),
-            threshold: Number(row.threshold),
-            vendorUnit: row.vendor_unit,
-            storageUnit: row.storage_unit,
-            yieldPercentage: Number(row.yield_percentage || 100),
-            isSemiFinished: Boolean(row.is_semi_finished),
-            expiryDate: row.expiry_date || '',
-            costPerVendorUnit: Number(row.cost_per_vendor_unit),
-            priceLastMonth: Number(row.price_last_month),
-            lastOrderedDate: row.last_ordered_date || 'Today',
-            nextOrderDate: row.next_order_date || 'Not Scheduled',
-            dailyBurnRate: Number(row.daily_burn_rate),
-            estimatedDaysLeft: Number(row.estimated_days_left),
-            vendorToStorage: Number(row.vendor_to_storage),
-            recipeUnit: row.recipe_unit,
-            lastCountedAt: row.last_counted_at || 'Just Now',
-            posExpected: Number(row.pos_expected),
-            actualCounted: Number(row.actual_counted),
-            usedInRecipes: (row.usedInRecipes || []).map((r: any) => ({
-              name: r.name,
-              amountPerOrder: Number(r.amount_per_order),
-              timesOrdered: Number(r.times_ordered),
-              ingredientCostPerOrder: Number(r.ingredient_cost_per_order),
-              dishPrice: Number(r.dish_price),
-              profitImpact: r.profit_impact
-            })),
-            ledger: (row.ledger || []).map((l: any) => ({
-              id: l.id,
-              date: l.date,
-              type: l.type as any,
-              amount: Number(l.amount),
-              note: l.note
-            }))
-          };
-        });
-      const localInv = await LocalSqliteStore.getInventoryItems(restId);
+        .map(mapRowToInventoryItem);
+      const freshLocalInv = await LocalSqliteStore.getInventoryItems(restId);
       const combined = [...mapped];
-      for (const li of localInv) {
-        if (!combined.some(c => c.id === li.id || c.name.trim().toLowerCase() === li.name.trim().toLowerCase())) {
-          combined.push(li as any);
+      for (const li of freshLocalInv) {
+        if (li.category === 'STAFF_ROSTER') continue;
+        const mappedLi = mapRowToInventoryItem(li);
+        if (!combined.some(c => c.id === mappedLi.id || c.name.trim().toLowerCase() === mappedLi.name.trim().toLowerCase())) {
+          combined.push(mappedLi);
         }
       }
       setItems(combined);
@@ -197,9 +216,9 @@ export default function InventoryPage() {
       }
     } else {
       // If offline / cloud returns null, NEVER wipe out items!
-      const localInv = await LocalSqliteStore.getInventoryItems(restId);
-      if (localInv && localInv.length > 0) {
-        setItems(localInv as any);
+      const fallbackLocal = await LocalSqliteStore.getInventoryItems(restId);
+      if (fallbackLocal && fallbackLocal.length > 0) {
+        setItems(fallbackLocal.filter((r: any) => r.category !== 'STAFF_ROSTER').map(mapRowToInventoryItem));
       }
     }
     setIsLoadingData(false);
@@ -213,6 +232,24 @@ export default function InventoryPage() {
     window.addEventListener("tabletapy_sync_completed", handleSyncCompleted);
     return () => window.removeEventListener("tabletapy_sync_completed", handleSyncCompleted);
   }, []);
+
+  // Live cloud sync when POS orders auto-deduct or restore inventory
+  useEffect(() => {
+    if (!restaurantId) return;
+    const channel = supabase
+      .channel(`inv_live_${restaurantId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'inventory_items', filter: `restaurant_id=eq.${restaurantId}` },
+        () => {
+          fetchInventory();
+        }
+      )
+      .subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [restaurantId]);
 
   const lowStockCount = items.filter(i => i.threshold != null && i.stock <= i.threshold).length;
 
@@ -236,7 +273,7 @@ export default function InventoryPage() {
     if (!adjustingItem) return;
     const qty = parseFloat(adjustAmount);
     if (isNaN(qty) || qty <= 0) {
-      alert("Please enter a valid amount greater than 0.");
+      showDashboardAlert("Please enter a valid amount greater than 0.", "warning");
       return;
     }
 
@@ -286,6 +323,42 @@ export default function InventoryPage() {
     setAdjustAmount('');
     setAdjustNote('');
     setIsAdjusting(false);
+    if (activeRestId) {
+      try {
+        const dKey = `${LOW_STOCK_DISMISSED_PREFIX}${activeRestId}`;
+        const raw = sessionStorage.getItem(dKey);
+        if (raw) {
+          const map = JSON.parse(raw);
+          if (targetItem.id in map) {
+            delete map[targetItem.id];
+            sessionStorage.setItem(dKey, JSON.stringify(map));
+          }
+        }
+      } catch {}
+    }
+    if (targetItem.threshold != null && newStock <= targetItem.threshold) {
+      showDashboardAlert(
+        `${targetItem.name} is at ${formatStockQty(newStock, targetItem.storageUnit)} (Limit: ${formatStockQty(targetItem.threshold, targetItem.storageUnit)})`,
+        newStock <= 0 ? "error" : "warning",
+        0,
+        activeRestId
+          ? {
+              alertKey: `low_stock_${targetItem.id}`,
+              meta: {
+                type: "LOW_STOCK",
+                restaurantId: activeRestId,
+                items: [{ id: targetItem.id, stock: newStock }],
+              },
+            }
+          : undefined
+      );
+    } else {
+      dismissDashboardAlertByKey(`low_stock_${targetItem.id}`);
+      showDashboardAlert(
+        `${targetItem.name}: Stock updated to ${formatStockQty(newStock, targetItem.storageUnit)}`,
+        "success"
+      );
+    }
 
     // 2. INSTANT 0ms write to local SQLite store
     if (activeRestId) {
@@ -414,31 +487,75 @@ export default function InventoryPage() {
     })();
   };
 
+  const handleStartEditMaterial = (item: InventoryItem) => {
+    setEditingMaterialId(item.id);
+    const prepLoss = Math.max(0, 100 - (item.yieldPercentage || 100));
+    setNewMaterial({
+      name: item.name,
+      category: item.category || 'Meat & Poultry',
+      stock: String(item.stock ?? ''),
+      threshold: item.threshold != null ? String(item.threshold) : '',
+      storageUnit: item.storageUnit || 'kg',
+      vendorUnit: item.vendorUnit || 'carton',
+      vendorToStorage: String(item.vendorToStorage || 1),
+      costPerVendorUnit: String(item.costPerVendorUnit ?? 0),
+      prepLoss: String(Number(prepLoss.toFixed(2))),
+      expiryDate: item.expiryDate || '',
+      isSemiFinished: Boolean(item.isSemiFinished)
+    });
+    setIsAddingMode(true);
+  };
+
+  const filterLedgerByDateRange = (ledger: StockLog[] = []) => {
+    if (!dateRange || dateRange === 'Last 30 Days') {
+      const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+      return ledger.filter(l => !l.date || new Date(l.date).getTime() >= cutoff);
+    }
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+    if (dateRange === 'Today') {
+      return ledger.filter(l => (l.date || '').startsWith(todayStr));
+    }
+    if (dateRange === 'Yesterday') {
+      const y = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      return ledger.filter(l => (l.date || '').startsWith(y));
+    }
+    if (dateRange === 'Last 7 Days') {
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      return ledger.filter(l => !l.date || new Date(l.date).getTime() >= cutoff);
+    }
+    if (dateRange === 'This Month') {
+      const monthPrefix = todayStr.slice(0, 7);
+      return ledger.filter(l => (l.date || '').startsWith(monthPrefix));
+    }
+    return ledger;
+  };
+
   const handleAddMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
     
     const trimmedName = newMaterial.name.trim();
     if (!trimmedName) {
-       alert("Item name is required.");
+       showDashboardAlert("Item name is required.", "warning");
        return;
     }
     
     const conversion = parseFloat(newMaterial.vendorToStorage) || 0;
     if (conversion <= 0) {
-      alert("Conversion factor must be greater than 0.");
+      showDashboardAlert("Conversion factor must be greater than 0.", "warning");
       return;
     }
     
     const lossPct = parseFloat(newMaterial.prepLoss) || 0;
     const yieldPct = 100 - lossPct;
     if (lossPct < 0 || lossPct >= 100) {
-      alert("Preparation loss must be between 0 and 99.");
+      showDashboardAlert("Preparation loss must be between 0 and 99.", "warning");
       return;
     }
 
     const price = parseFloat(newMaterial.costPerVendorUnit) || 0;
     if (price < 0) {
-      alert("Purchase price cannot be negative.");
+      showDashboardAlert("Purchase price cannot be negative.", "warning");
       return;
     }
 
@@ -450,9 +567,95 @@ export default function InventoryPage() {
       setRestaurantId(activeRestId);
     }
 
-    const newItemId = crypto.randomUUID();
     const recipeUnit = newMaterial.storageUnit === 'kg' ? 'g' : newMaterial.storageUnit === 'L' ? 'ml' : newMaterial.storageUnit;
     const nowIso = new Date().toISOString();
+
+    if (editingMaterialId) {
+      const existing = items.find(i => i.id === editingMaterialId);
+      if (!existing) {
+        setEditingMaterialId(null);
+        setIsAddingMode(false);
+        return;
+      }
+
+      const updatedItem: InventoryItem = {
+        ...existing,
+        name: trimmedName,
+        category: newMaterial.category,
+        threshold: !isNaN(threshNum) ? threshNum : (null as any),
+        vendorUnit: newMaterial.vendorUnit,
+        storageUnit: newMaterial.storageUnit,
+        yieldPercentage: yieldPct,
+        isSemiFinished: newMaterial.isSemiFinished,
+        expiryDate: newMaterial.expiryDate || '',
+        priceLastMonth: existing.costPerVendorUnit !== price ? existing.costPerVendorUnit : existing.priceLastMonth,
+        costPerVendorUnit: price,
+        vendorToStorage: conversion,
+        recipeUnit,
+      };
+
+      setItems(prev => prev.map(i => i.id === editingMaterialId ? updatedItem : i));
+      if (selectedMasterProfile && selectedMasterProfile.id === editingMaterialId) {
+        setSelectedMasterProfile(updatedItem);
+      }
+
+      if (activeRestId) {
+        await LocalSqliteStore.saveSingleInventoryItem({
+          id: updatedItem.id,
+          restaurant_id: activeRestId,
+          name: trimmedName,
+          category: updatedItem.category,
+          stock: updatedItem.stock,
+          threshold: updatedItem.threshold != null ? updatedItem.threshold : undefined,
+          vendor_unit: updatedItem.vendorUnit,
+          storage_unit: updatedItem.storageUnit,
+          cost_per_vendor_unit: price,
+          yield_percentage: yieldPct,
+          vendor_to_storage: conversion,
+          is_semi_finished: updatedItem.isSemiFinished,
+          expiry_date: updatedItem.expiryDate || undefined,
+          recipe_unit: recipeUnit,
+          synced: 0,
+        });
+      }
+
+      const targetId = editingMaterialId;
+      setEditingMaterialId(null);
+      setIsAddingMode(false);
+      setIsSubmitting(false);
+      setNewMaterial({
+        name: '', category: 'Meat & Poultry', stock: '', threshold: '',
+        storageUnit: 'kg', vendorUnit: 'carton', vendorToStorage: '20', costPerVendorUnit: '4800', prepLoss: '10',
+        expiryDate: '', isSemiFinished: false
+      });
+
+      (async () => {
+        try {
+          await supabase
+            .from('inventory_items')
+            .update({
+              name: activeRestId ? `[REST:${activeRestId}] ${trimmedName}` : trimmedName,
+              category: updatedItem.category,
+              threshold: updatedItem.threshold,
+              storage_unit: updatedItem.storageUnit,
+              vendor_unit: updatedItem.vendorUnit,
+              vendor_to_storage: conversion,
+              cost_per_vendor_unit: price,
+              price_last_month: updatedItem.priceLastMonth,
+              yield_percentage: yieldPct,
+              is_semi_finished: updatedItem.isSemiFinished,
+              expiry_date: updatedItem.expiryDate || null,
+              recipe_unit: recipeUnit,
+            })
+            .eq('id', targetId);
+        } catch (err) {
+          console.warn("[Inventory] Edit material cloud update deferred:", err);
+        }
+      })();
+      return;
+    }
+
+    const newItemId = crypto.randomUUID();
 
     const newLocalItem: InventoryItem = {
       id: newItemId,
@@ -610,7 +813,19 @@ export default function InventoryPage() {
       <div className="flex-1 px-6 md:px-10 w-full pb-10">
         
         {activeTab === 'Intelligence' ? (
-          <IntelligenceDashboard />
+          <IntelligenceDashboard
+            items={items}
+            onSelectItem={(item) => setSelectedMasterProfile(item as any)}
+            onAddMaterial={() => {
+              setEditingMaterialId(null);
+              handleTabSelect('Materials');
+              setIsAddingMode(true);
+            }}
+            onOpenMaterialsTab={(lowOnly) => {
+              setFilterLowStockOnly(Boolean(lowOnly));
+              handleTabSelect('Materials');
+            }}
+          />
         ) : (
           <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
 
@@ -618,16 +833,19 @@ export default function InventoryPage() {
         <div className="sticky top-0 z-20 pt-4 pb-1 bg-white/95 backdrop-blur-2xl flex flex-col md:flex-row items-center justify-between gap-4 border-b border-gray-100">
           
           {isAddingMode ? (
-            // HEADER - ADD MATERIAL VIEW
+            // HEADER - ADD / EDIT MATERIAL VIEW
             <div className="flex items-center gap-4 w-full justify-between">
               <div className="flex items-center gap-4">
                 <button 
-                  onClick={() => setIsAddingMode(false)}
+                  onClick={() => { setIsAddingMode(false); setEditingMaterialId(null); }}
                   className="p-1.5 -ml-1.5 text-gray-500 hover:text-gray-900 hover:bg-gray-50 rounded-lg transition-colors flex items-center gap-1.5"
                 >
                   <ArrowLeft size={16} />
                   <span className="text-[13px] font-medium">Back to List</span>
                 </button>
+                <span className="text-[13px] font-semibold text-gray-900">
+                  {editingMaterialId ? 'Edit Material Details' : 'Add Raw Material'}
+                </span>
               </div>
             </div>
           ) : selectedMasterProfile ? (
@@ -663,7 +881,7 @@ export default function InventoryPage() {
                   
                   {isDateDropdownOpen && (
                     <div className="absolute right-0 top-full mt-1 w-40 bg-white border border-gray-200 rounded-lg shadow-xl z-50 overflow-hidden animate-in fade-in slide-in-from-top-2">
-                      {['Today', 'Yesterday', 'Last 7 Days', 'Last 30 Days', 'This Month', 'Oct 1 - Oct 15'].map(range => (
+                      {['Today', 'Yesterday', 'Last 7 Days', 'Last 30 Days', 'This Month', 'All Time'].map(range => (
                         <div 
                           key={range}
                           onClick={() => { setDateRange(range); setIsDateDropdownOpen(false); }}
@@ -675,6 +893,13 @@ export default function InventoryPage() {
                     </div>
                   )}
                 </div>
+
+                <button
+                  onClick={() => handleStartEditMaterial(selectedMasterProfile)}
+                  className="px-3 py-1.5 border border-gray-200 text-[13px] font-medium text-gray-700 bg-white hover:bg-gray-50 hover:border-gray-300 rounded-md transition-all flex items-center gap-1.5 cursor-pointer"
+                >
+                  Edit Details
+                </button>
 
                 <button 
                   onClick={() => {
@@ -721,7 +946,7 @@ export default function InventoryPage() {
                     className="w-full bg-white border border-gray-200 rounded-lg pl-9 pr-3 py-1.5 text-[13px] font-medium text-gray-900 placeholder:text-gray-400 outline-none focus:border-[#E46254] transition-all"
                   />
                 </div>
-                <button onClick={() => setIsAddingMode(true)} className="shrink-0 bg-[#E46254] hover:bg-[#D35546] text-white px-3.5 py-1.5 rounded-lg active:scale-95 transition-all font-medium text-[13px] flex items-center justify-center gap-1.5">
+                <button onClick={() => { setEditingMaterialId(null); setNewMaterial({ name: '', category: 'Meat & Poultry', stock: '', threshold: '', storageUnit: 'kg', vendorUnit: 'kg', vendorToStorage: '1', costPerVendorUnit: '', prepLoss: '0', expiryDate: '', isSemiFinished: false }); setIsAddingMode(true); }} className="shrink-0 bg-[#E46254] hover:bg-[#D35546] text-white px-3.5 py-1.5 rounded-lg active:scale-95 transition-all font-medium text-[13px] flex items-center justify-center gap-1.5">
                   <Plus size={16} /> Add Material
                 </button>
               </div>
@@ -754,98 +979,237 @@ export default function InventoryPage() {
          </div>
       </div>
 
-      {/* 2. Costing Profile */}
-      <div className="bg-white rounded-xl p-5 border border-gray-100 shadow-sm">
-         <h3 className="text-[11px] font-bold text-gray-500 uppercase tracking-widest mb-4">2. Costing & Conversion</h3>
-         
-         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-            <div>
-              <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Purchase Unit <span className="text-[#E46254]">*</span></label>
-              <input required type="text" value={newMaterial.vendorUnit} onChange={e => {
-                const isSame = e.target.value.toLowerCase() === newMaterial.storageUnit.toLowerCase();
-                setNewMaterial({...newMaterial, vendorUnit: e.target.value, vendorToStorage: isSame ? '1' : newMaterial.vendorToStorage});
-              }} placeholder="e.g. carton" className="w-full text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none transition-all" />
-            </div>
-            <div>
-              <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Base Stock Unit <span className="text-[#E46254]">*</span></label>
-              <select required value={newMaterial.storageUnit} onChange={e => {
-                const isSame = e.target.value.toLowerCase() === newMaterial.vendorUnit.toLowerCase();
-                setNewMaterial({...newMaterial, storageUnit: e.target.value, vendorToStorage: isSame ? '1' : newMaterial.vendorToStorage});
-              }} className="w-full text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none bg-white cursor-pointer transition-all">
-                <option value="kg">Kilograms (kg)</option><option value="g">Grams (g)</option><option value="L">Liters (L)</option><option value="ml">Milliliters (ml)</option><option value="pcs">Pieces (pcs)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Purchase Price <span className="text-[#E46254]">*</span></label>
-              <div className="relative">
-                <span className="absolute left-3 top-2.5 text-gray-500 font-medium text-[13px]">₹</span>
-                <input required type="number" step="any" min="0" value={newMaterial.costPerVendorUnit} onChange={e => setNewMaterial({...newMaterial, costPerVendorUnit: e.target.value})} className="w-full pl-7 text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none transition-all" />
-              </div>
-            </div>
-            
-            <div className="md:col-span-3 flex items-center gap-3 bg-red-50/50 p-3 rounded-lg border border-red-100">
-               <div className="flex-1">
-                 <label className="block text-[12px] font-bold text-gray-800 mb-0.5">Conversion Factor <span className="text-[#E46254]">*</span></label>
-                 <p className="text-[11px] text-gray-500 font-medium">How many base units are in one purchase unit?</p>
-               </div>
-               <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-md border border-gray-200 shadow-sm">
-                 <span className="font-semibold text-gray-700 text-[13px]">1 {newMaterial.vendorUnit || '[Unit]'} =</span>
-                 <input required type="number" step="any" min="0.001" value={newMaterial.vendorToStorage} onChange={e => setNewMaterial({...newMaterial, vendorToStorage: e.target.value})} className="w-16 text-center text-[14px] border-b-2 border-gray-300 px-1 py-1 focus:border-[#E46254] font-bold focus:outline-none bg-transparent" />
-                 <span className="font-semibold text-[#E46254] text-[13px]">{newMaterial.storageUnit}</span>
-               </div>
-            </div>
-         </div>
+      {/* 2. Buying, Pack Size & Trim Yield */}
+      <div className="bg-white rounded-xl p-5 border border-gray-100 shadow-sm space-y-5">
+         {(() => {
+           const isDirectUnit =
+             Number(newMaterial.vendorToStorage) === 1 &&
+             newMaterial.vendorUnit.trim().toLowerCase() === newMaterial.storageUnit.trim().toLowerCase();
+           const lossPct = Math.max(0, Math.min(99, parseFloat(newMaterial.prepLoss) || 0));
+           const yieldPct = Math.max(1, 100 - lossPct);
+           const conversion = parseFloat(newMaterial.vendorToStorage) || 0;
+           const price = parseFloat(newMaterial.costPerVendorUnit) || 0;
+           const rawCost = conversion > 0 ? price / conversion : 0;
+           const usableCost = yieldPct > 0 ? rawCost / (yieldPct / 100) : 0;
+           const usablePerUnit = Number(((yieldPct / 100) * (newMaterial.storageUnit === 'kg' || newMaterial.storageUnit === 'L' ? 1000 : 1)).toFixed(0));
+           const usableSmallUnit = newMaterial.storageUnit === 'kg' ? 'g' : newMaterial.storageUnit === 'L' ? 'ml' : newMaterial.storageUnit;
 
-         {/* Preparation Loss & Live Cost */}
-         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-end border-t border-gray-100 pt-5">
-            <div>
-              <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Preparation Loss % <span className="text-[#E46254]">*</span></label>
-              <div className="relative">
-                <input required type="number" step="any" min="0" max="99" value={newMaterial.prepLoss} onChange={e => setNewMaterial({...newMaterial, prepLoss: e.target.value})} className="w-full text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none transition-all" />
-                <span className="absolute right-3 top-2.5 text-gray-400 font-bold text-[13px]">%</span>
-              </div>
-              <p className="text-[10px] text-gray-400 mt-1 font-medium">Yield will be {100 - (parseFloat(newMaterial.prepLoss) || 0)}%</p>
-            </div>
-            
-            <div className="md:col-span-2">
-               {(() => {
-                  const lossPct = parseFloat(newMaterial.prepLoss) || 0;
-                  const yieldPct = Math.max(0.1, 100 - lossPct);
-                  const conversion = parseFloat(newMaterial.vendorToStorage) || 0;
-                  const price = parseFloat(newMaterial.costPerVendorUnit) || 0;
-                  
-                  const rawCost = conversion > 0 ? price / conversion : 0;
-                  const usableCost = yieldPct > 0 ? rawCost / (yieldPct / 100) : 0;
-                  
-                  return (
-                    <div className="bg-gray-50 border border-gray-100 rounded-lg p-3 flex items-center justify-between">
-                       <div>
-                          <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-0.5">Raw Cost</p>
-                          <p className="text-[13px] font-semibold text-gray-600">₹{rawCost.toFixed(2)} / {newMaterial.storageUnit}</p>
-                       </div>
-                       <div className="h-6 w-px bg-gray-200"></div>
-                       <div className="text-right">
-                          <p className="text-[10px] font-bold text-[#E46254] uppercase tracking-widest mb-0.5">True Usable Cost</p>
-                          <p className="text-[15px] font-bold text-gray-900">₹{usableCost.toFixed(2)} <span className="text-[12px] text-gray-500 font-medium normal-case">/ {newMaterial.storageUnit}</span></p>
-                       </div>
-                    </div>
-                  );
-               })()}
-            </div>
-         </div>
+           return (
+             <>
+               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                 <h3 className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">2. Buying, Pack Size &amp; Kitchen Yield</h3>
+                 <div className="inline-flex bg-gray-100 p-0.5 rounded-lg border border-gray-200/70">
+                   <button
+                     type="button"
+                     onClick={() => setNewMaterial({ ...newMaterial, vendorUnit: newMaterial.storageUnit, vendorToStorage: '1' })}
+                     className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all cursor-pointer ${
+                       isDirectUnit ? 'bg-white text-gray-900 shadow-2xs' : 'text-gray-500 hover:text-gray-800'
+                     }`}
+                   >
+                     Direct ({newMaterial.storageUnit})
+                   </button>
+                   <button
+                     type="button"
+                     onClick={() =>
+                       setNewMaterial({
+                         ...newMaterial,
+                         vendorUnit: newMaterial.vendorUnit.toLowerCase() === newMaterial.storageUnit.toLowerCase() ? 'carton' : newMaterial.vendorUnit,
+                         vendorToStorage: Number(newMaterial.vendorToStorage) === 1 ? '10' : newMaterial.vendorToStorage,
+                       })
+                     }
+                     className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all cursor-pointer ${
+                       !isDirectUnit ? 'bg-white text-[#E46254] shadow-2xs' : 'text-gray-500 hover:text-gray-800'
+                     }`}
+                   >
+                     Bulk Pack (Carton / Bag)
+                   </button>
+                 </div>
+               </div>
+
+               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                 {!isDirectUnit && (
+                   <div>
+                     <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Pack / Purchase Unit <span className="text-[#E46254]">*</span></label>
+                     <input
+                       required
+                       type="text"
+                       value={newMaterial.vendorUnit}
+                       onChange={e => setNewMaterial({ ...newMaterial, vendorUnit: e.target.value })}
+                       placeholder="e.g. carton, bag, tin"
+                       className="w-full text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none transition-all"
+                     />
+                   </div>
+                 )}
+
+                 <div>
+                   <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Stock Tracking Unit <span className="text-[#E46254]">*</span></label>
+                   <select
+                     required
+                     value={newMaterial.storageUnit}
+                     onChange={e => {
+                       const nextUnit = e.target.value;
+                       setNewMaterial({
+                         ...newMaterial,
+                         storageUnit: nextUnit,
+                         vendorUnit: isDirectUnit ? nextUnit : newMaterial.vendorUnit,
+                         vendorToStorage: isDirectUnit ? '1' : newMaterial.vendorToStorage,
+                       });
+                     }}
+                     className="w-full text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none bg-white cursor-pointer transition-all"
+                   >
+                     <option value="kg">Kilograms (kg)</option>
+                     <option value="g">Grams (g)</option>
+                     <option value="L">Liters (L)</option>
+                     <option value="ml">Milliliters (ml)</option>
+                     <option value="pcs">Pieces (pcs)</option>
+                   </select>
+                 </div>
+
+                 <div className={isDirectUnit ? 'md:col-span-2' : ''}>
+                   <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">
+                     Price per {isDirectUnit ? newMaterial.storageUnit : (newMaterial.vendorUnit || 'pack')} <span className="text-[#E46254]">*</span>
+                   </label>
+                   <div className="relative">
+                     <span className="absolute left-3 top-2.5 text-gray-500 font-medium text-[13px]">₹</span>
+                     <input
+                       required
+                       type="number"
+                       step="any"
+                       min="0"
+                       value={newMaterial.costPerVendorUnit}
+                       onChange={e => setNewMaterial({ ...newMaterial, costPerVendorUnit: e.target.value })}
+                       className="w-full pl-7 text-[14px] font-medium border border-gray-200 rounded-lg px-3 py-2 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 focus:outline-none transition-all"
+                     />
+                   </div>
+                 </div>
+
+                 {!isDirectUnit && (
+                   <div className="md:col-span-3 flex flex-col sm:flex-row sm:items-center gap-3 bg-[#FAF8F7] p-3.5 rounded-xl border border-gray-200/80">
+                     <div className="flex-1">
+                       <label className="block text-[12px] font-bold text-gray-800 mb-0.5">Pack Size Conversion <span className="text-[#E46254]">*</span></label>
+                       <p className="text-[11px] text-gray-500 font-medium">
+                         How many {newMaterial.storageUnit} are inside 1 {newMaterial.vendorUnit || 'pack'}?
+                         {price > 0 && conversion > 0 ? ` (= ${formatCleanInr(rawCost, true)} / ${newMaterial.storageUnit})` : ''}
+                       </p>
+                     </div>
+                     <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-gray-200 shadow-2xs">
+                       <span className="font-semibold text-gray-700 text-[13px]">1 {newMaterial.vendorUnit || 'pack'} =</span>
+                       <input
+                         required
+                         type="number"
+                         step="any"
+                         min="0.001"
+                         value={newMaterial.vendorToStorage}
+                         onChange={e => setNewMaterial({ ...newMaterial, vendorToStorage: e.target.value })}
+                         className="w-16 text-center text-[14px] border-b-2 border-gray-300 px-1 py-0.5 focus:border-[#E46254] font-bold focus:outline-none bg-transparent"
+                       />
+                       <span className="font-semibold text-[#E46254] text-[13px]">{newMaterial.storageUnit}</span>
+                     </div>
+                   </div>
+                 )}
+               </div>
+
+               {/* Trim Loss & Usable Yield Visualizer */}
+               <div className="border-t border-gray-100 pt-5 space-y-3">
+                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                   <div>
+                     <label className="block text-[12px] font-semibold text-gray-800">
+                       Prep Loss / Trim Waste % <span className="text-gray-400 font-normal">(peeling, bones, moisture loss)</span>
+                     </label>
+                     <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                       {[
+                         { pct: '0', label: '0% Packaged' },
+                         { pct: '5', label: '5% Light' },
+                         { pct: '10', label: '10% Meat' },
+                         { pct: '15', label: '15% Veg' },
+                         { pct: '25', label: '25% Bone-in' },
+                       ].map((preset) => (
+                         <button
+                           key={preset.pct}
+                           type="button"
+                           onClick={() => setNewMaterial({ ...newMaterial, prepLoss: preset.pct })}
+                           className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
+                             String(lossPct) === preset.pct
+                               ? 'bg-gray-900 text-white border-gray-900'
+                               : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                           }`}
+                         >
+                           {preset.label}
+                         </button>
+                       ))}
+                     </div>
+                   </div>
+
+                   <div className="w-full sm:w-28">
+                     <div className="relative">
+                       <input
+                         required
+                         type="number"
+                         step="any"
+                         min="0"
+                         max="99"
+                         value={newMaterial.prepLoss}
+                         onChange={e => setNewMaterial({ ...newMaterial, prepLoss: e.target.value })}
+                         className="w-full text-[14px] font-bold border border-gray-200 rounded-lg px-3 py-2 pr-7 focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none text-right tabular-nums"
+                       />
+                       <span className="absolute right-2.5 top-2.5 text-gray-400 font-bold text-[12px]">%</span>
+                     </div>
+                   </div>
+                 </div>
+
+                 {/* Visual Yield Bar */}
+                 <div className="space-y-1.5">
+                   <div className="flex items-center justify-between text-[11px] font-semibold">
+                     <span className="text-emerald-700">{formatCleanNumber(yieldPct, 1)}% Usable on Plate</span>
+                     <span className="text-gray-400">{formatCleanNumber(lossPct, 1)}% Trim / Waste</span>
+                   </div>
+                   <div className="w-full h-2 rounded-full bg-red-100 overflow-hidden flex">
+                     <div className="h-full bg-emerald-500 transition-all duration-200" style={{ width: `${yieldPct}%` }} />
+                   </div>
+                 </div>
+
+                 {/* Plain-English Cost Breakdown */}
+                 <div className="bg-[#FAF8F7] border border-gray-200/80 rounded-xl p-3.5 space-y-2">
+                   <div className="flex items-center justify-between gap-4">
+                     <div>
+                       <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-0.5">Purchase Rate (Raw)</p>
+                       <p className="text-[13px] font-semibold text-gray-700 tabular-nums">
+                         {formatCleanInr(rawCost, true)} / {newMaterial.storageUnit}
+                       </p>
+                     </div>
+                     <div className="h-7 w-px bg-gray-200" />
+                     <div className="text-right">
+                       <p className="text-[10px] font-bold text-[#E46254] uppercase tracking-widest mb-0.5">Effective Plate Cost (After {formatCleanNumber(lossPct, 1)}% Loss)</p>
+                       <p className="text-[15px] font-bold text-gray-900 tabular-nums">
+                         {formatCleanInr(usableCost, true)} <span className="text-[12px] text-gray-500 font-medium">/ {newMaterial.storageUnit}</span>
+                       </p>
+                     </div>
+                   </div>
+                   <p className="text-[11px] text-gray-500 pt-1.5 border-t border-gray-200/60">
+                     {lossPct > 0
+                       ? `Every 1 ${newMaterial.storageUnit} bought gives ${usablePerUnit} ${usableSmallUnit} usable — dish food-cost % uses ${formatCleanInr(usableCost, true)}/${newMaterial.storageUnit}, while POS auto-deducts exact recipe grams.`
+                       : `0% trim loss — Purchase rate and Plate cost are identical.`}
+                   </p>
+                 </div>
+               </div>
+             </>
+           );
+         })()}
       </div>
 
       {/* 3. Optional Settings */}
       <div className="bg-white rounded-xl p-5 border border-gray-100 shadow-sm">
          <h3 className="text-[11px] font-bold text-gray-500 uppercase tracking-widest mb-4">3. Optional Tracking</h3>
          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Opening Stock</label>
-              <div className="relative">
-                <input type="number" step="any" min="0" value={newMaterial.stock} onChange={e => setNewMaterial({...newMaterial, stock: e.target.value})} placeholder="0" className="w-full pl-3 pr-10 py-2 border border-gray-200 rounded-lg text-[14px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none transition-all" />
-                <span className="absolute right-3 top-2.5 text-[12px] text-gray-400 font-bold">{newMaterial.storageUnit}</span>
+            {!editingMaterialId && (
+              <div>
+                <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Opening Stock</label>
+                <div className="relative">
+                  <input type="number" step="any" min="0" value={newMaterial.stock} onChange={e => setNewMaterial({...newMaterial, stock: e.target.value})} placeholder="0" className="w-full pl-3 pr-10 py-2 border border-gray-200 rounded-lg text-[14px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none transition-all" />
+                  <span className="absolute right-3 top-2.5 text-[12px] text-gray-400 font-bold">{newMaterial.storageUnit}</span>
+                </div>
               </div>
-            </div>
+            )}
             <div>
               <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Low Stock Threshold</label>
               <div className="relative">
@@ -853,14 +1217,18 @@ export default function InventoryPage() {
                 <span className="absolute right-3 top-2.5 text-[12px] text-gray-400 font-bold">{newMaterial.storageUnit}</span>
               </div>
             </div>
+            <div>
+              <label className="block text-[12px] font-semibold text-gray-700 mb-1.5">Expiry Date (Optional)</label>
+              <input type="date" value={newMaterial.expiryDate} onChange={e => setNewMaterial({...newMaterial, expiryDate: e.target.value})} className="w-full px-3 py-2 border border-gray-200 rounded-lg text-[14px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none transition-all" />
+            </div>
          </div>
       </div>
 
       <div className="flex justify-end gap-3 pb-6">
-        <button type="button" onClick={() => setIsAddingMode(false)} className="px-5 py-2 text-[13px] font-semibold text-gray-600 hover:bg-gray-100 rounded-lg transition-colors">Cancel</button>
+        <button type="button" onClick={() => { setIsAddingMode(false); setEditingMaterialId(null); }} className="px-5 py-2 text-[13px] font-semibold text-gray-600 hover:bg-gray-100 rounded-lg transition-colors">Cancel</button>
         <button disabled={isSubmitting || !newMaterial.name.trim()} type="submit" className="bg-[#E46254] text-white px-6 py-2 rounded-lg font-semibold text-[13px] shadow-sm shadow-[#E46254]/20 hover:bg-[#D35546] disabled:opacity-50 flex items-center gap-2 transition-all">
           {isSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-4 h-4" />}
-          {isSubmitting ? 'Saving...' : 'Save Cost-Ready Material'}
+          {isSubmitting ? 'Saving...' : editingMaterialId ? 'Save Material Updates' : 'Save Cost-Ready Material'}
         </button>
       </div>
     </div>
@@ -879,11 +1247,13 @@ export default function InventoryPage() {
             const capitalLocked = selectedMasterProfile.stock * rawCostPerStorageUnit;
             const isLowStock = selectedMasterProfile.threshold != null && selectedMasterProfile.stock <= selectedMasterProfile.threshold;
 
-            const totalConsumed = (selectedMasterProfile.ledger || [])
+            const filteredLedger = filterLedgerByDateRange(selectedMasterProfile.ledger || []);
+
+            const totalConsumed = filteredLedger
               .filter(log => log.type === 'POS_DEDUCTION' || (log.type as string) === 'CONSUMPTION' || (log.amount < 0 && log.type !== 'WASTE'))
               .reduce((sum, log) => sum + Math.abs(log.amount), 0);
 
-            const totalDelivered = (selectedMasterProfile.ledger || [])
+            const totalDelivered = filteredLedger
               .filter(log => log.type === 'DELIVERY' || (log.amount > 0 && log.type !== 'MANUAL_COUNT'))
               .reduce((sum, log) => sum + log.amount, 0);
 
@@ -912,13 +1282,13 @@ export default function InventoryPage() {
                         </div>
                         <div className="flex items-baseline gap-2">
                           <span className={`text-[15px] font-bold tabular-nums ${isLowStock ? 'text-[#E46254]' : 'text-gray-900 '}`}>
-                            {selectedMasterProfile.stock} {selectedMasterProfile.storageUnit}
+                            {formatStockQty(selectedMasterProfile.stock, selectedMasterProfile.storageUnit)}
                           </span>
                         </div>
                         <div className="mt-1">
                           {isLowStock ? (
                             <span className="text-[11px] font-semibold text-[#E46254] flex items-center gap-1">
-                              <AlertCircle size={12} /> Low Stock (Limit: {selectedMasterProfile.threshold} {selectedMasterProfile.storageUnit})
+                              <AlertCircle size={12} /> Low Stock (Limit: {formatStockQty(selectedMasterProfile.threshold!, selectedMasterProfile.storageUnit)})
                             </span>
                           ) : (
                             <span className="text-[11px] font-medium text-emerald-600 flex items-center gap-1">
@@ -929,15 +1299,15 @@ export default function InventoryPage() {
                      </div>
 
                      <div className="p-4 flex flex-col justify-center bg-gray-50/30">
-                        <span className="text-[12px] font-medium text-gray-500 mb-1">True Usable Cost</span>
+                        <span className="text-[12px] font-medium text-gray-500 mb-1">Plate Cost (Effective)</span>
                         <div className="flex items-baseline gap-1">
                           <span className="text-[15px] font-bold text-gray-900 tabular-nums">
-                            ₹{trueUsableCost.toFixed(2)}
+                            {formatCleanInr(trueUsableCost, true)}
                           </span>
                           <span className="text-[11px] font-medium text-gray-500">/ {selectedMasterProfile.storageUnit}</span>
                         </div>
                         <span className="text-[11px] font-medium text-gray-400 mt-1">
-                          Raw: ₹{rawCostPerStorageUnit.toFixed(2)} ({prepLossPct}% prep loss)
+                          Buy: {formatCleanInr(rawCostPerStorageUnit, true)} · {formatCleanNumber(yieldPct, 1)}% usable yield ({formatCleanNumber(prepLossPct, 1)}% trim)
                         </span>
                      </div>
 
@@ -945,7 +1315,7 @@ export default function InventoryPage() {
                         <span className="text-[12px] font-medium text-gray-500 mb-1">Total Consumed</span>
                         <div className="flex items-baseline gap-1">
                           <span className="text-[15px] font-bold text-gray-900 tabular-nums">
-                            {totalConsumed.toFixed(2)} {selectedMasterProfile.storageUnit}
+                            {formatStockQty(totalConsumed, selectedMasterProfile.storageUnit)}
                           </span>
                         </div>
                         <span className="text-[11px] font-medium text-gray-400 mt-1">
@@ -981,27 +1351,27 @@ export default function InventoryPage() {
 
                        <div>
                          <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-0.5">Purchase Unit & Price</p>
-                         <p className="text-[13px] font-medium text-gray-900">{formatCurrency(selectedMasterProfile.costPerVendorUnit)} / {selectedMasterProfile.vendorUnit}</p>
+                         <p className="text-[13px] font-medium text-gray-900">{formatCleanInr(selectedMasterProfile.costPerVendorUnit, true)} / {selectedMasterProfile.vendorUnit}</p>
                        </div>
 
                        <div>
                          <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-0.5">Unit Conversion</p>
-                         <p className="text-[13px] font-medium text-gray-900">1 {selectedMasterProfile.vendorUnit} = {conversion} {selectedMasterProfile.storageUnit}</p>
+                         <p className="text-[13px] font-medium text-gray-900">1 {selectedMasterProfile.vendorUnit} = {formatCleanNumber(conversion, 2)} {selectedMasterProfile.storageUnit}</p>
                        </div>
 
                        <div>
                          <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-0.5">Raw Unit Cost</p>
-                         <p className="text-[13px] font-medium text-gray-900">₹{rawCostPerStorageUnit.toFixed(2)} / {selectedMasterProfile.storageUnit}</p>
+                         <p className="text-[13px] font-medium text-gray-900">{formatCleanInr(rawCostPerStorageUnit, true)} / {selectedMasterProfile.storageUnit}</p>
                        </div>
 
                        <div>
                          <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-0.5">Usable Yield / Prep Loss</p>
-                         <p className="text-[13px] font-medium text-gray-900">{yieldPct}% Yield ({prepLossPct}% Prep Loss)</p>
+                         <p className="text-[13px] font-medium text-gray-900">{formatCleanNumber(yieldPct, 1)}% Yield ({formatCleanNumber(prepLossPct, 1)}% Prep Loss)</p>
                        </div>
 
                        <div>
                          <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-0.5">Low Stock Threshold</p>
-                         <p className="text-[13px] font-medium text-gray-900">{selectedMasterProfile.threshold != null ? `${selectedMasterProfile.threshold} ${selectedMasterProfile.storageUnit}` : 'Not configured'}</p>
+                         <p className="text-[13px] font-medium text-gray-900">{selectedMasterProfile.threshold != null ? formatStockQty(selectedMasterProfile.threshold, selectedMasterProfile.storageUnit) : 'Not configured'}</p>
                        </div>
 
                        <div>
@@ -1052,13 +1422,13 @@ export default function InventoryPage() {
                                       {r.timesOrdered}
                                     </div>
                                     <div className="text-right text-[13px] font-medium text-gray-600 tabular-nums">
-                                      {r.amountPerOrder} {selectedMasterProfile.recipeUnit}
+                                      {formatRecipeQty(r.amountPerOrder, selectedMasterProfile.recipeUnit)}
                                     </div>
                                     <div className="text-right text-[13px] font-medium text-gray-900 tabular-nums">
-                                      {(r.amountPerOrder * r.timesOrdered).toFixed(1)} {selectedMasterProfile.recipeUnit}
+                                      {formatRecipeQty(r.amountPerOrder * r.timesOrdered, selectedMasterProfile.recipeUnit)}
                                     </div>
                                     <div className="text-right text-[13px] font-semibold text-gray-900 tabular-nums">
-                                      {formatCurrency(portionCost)}
+                                      {formatCleanInr(portionCost, true)}
                                     </div>
                                     <div className="text-right flex justify-end">
                                       {costSharePct ? (
@@ -1067,7 +1437,7 @@ export default function InventoryPage() {
                                         </span>
                                       ) : (
                                         <span className="text-[12px] font-medium text-gray-500">
-                                          {formatCurrency(portionCost)}/order
+                                          {formatCleanInr(portionCost, true)}/order
                                         </span>
                                       )}
                                     </div>
@@ -1092,16 +1462,16 @@ export default function InventoryPage() {
                          </div>
                          <div className="flex items-center gap-3 text-[11px] font-semibold">
                            <span className="text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100">
-                             Inbound: +{totalDelivered.toFixed(2)} {selectedMasterProfile.storageUnit}
+                             Inbound: +{formatStockQty(totalDelivered, selectedMasterProfile.storageUnit)}
                            </span>
                            <span className="text-[#E46254] bg-red-50 px-2 py-0.5 rounded border border-red-100">
-                             Consumed: -{totalConsumed.toFixed(2)} {selectedMasterProfile.storageUnit}
+                             Consumed: -{formatStockQty(totalConsumed, selectedMasterProfile.storageUnit)}
                            </span>
                          </div>
                       </div>
                       
                       <div className="flex flex-col divide-y divide-gray-100 bg-white">
-                         {selectedMasterProfile.ledger?.map((log) => (
+                         {filteredLedger.map((log) => (
                            <div key={log.id} className="px-5 py-3 flex items-center justify-between hover:bg-gray-50/50 transition-colors cursor-default">
                              <div className="flex items-center gap-3">
                                <div className="w-7 h-7 rounded-lg bg-gray-50 border border-gray-200/60 flex items-center justify-center shrink-0">
@@ -1117,14 +1487,14 @@ export default function InventoryPage() {
                              </div>
                              <div className="text-right">
                                <span className={`text-[13px] font-bold tabular-nums ${log.amount > 0 ? 'text-emerald-600' : 'text-[#E46254]'}`}>
-                                 {log.amount > 0 ? '+' : ''}{log.amount} {selectedMasterProfile.storageUnit}
+                                 {formatStockQty(log.amount, selectedMasterProfile.storageUnit, { signed: true })}
                                </span>
                              </div>
                            </div>
                          ))}
-                         {(!selectedMasterProfile.ledger || selectedMasterProfile.ledger.length === 0) && (
+                         {filteredLedger.length === 0 && (
                             <div className="px-5 py-8 text-center text-[13px] text-gray-500 font-medium">
-                              No inventory ledger events recorded yet.
+                              No inventory ledger events recorded for {dateRange}.
                             </div>
                          )}
                       </div>
@@ -1230,17 +1600,17 @@ export default function InventoryPage() {
                       </div>
                       <div className="w-32 text-right flex items-center justify-end gap-1.5">
                         <span className={`text-[13px] font-semibold tabular-nums ${isLow ? 'text-[#E46254]' : 'text-gray-900 '}`}>
-                          {item.stock} <span className={`text-[12px] font-medium ml-0.5 ${isLow ? 'text-[#E46254]/70' : 'text-gray-400 '}`}>{item.storageUnit}</span>
+                          {formatStockQty(item.stock, item.storageUnit)}
                         </span>
                       </div>
                       <div className="w-32 text-right">
                          <span className="text-[13px] font-medium text-gray-600 tabular-nums">
-                           {item.threshold != null ? `${item.threshold} ${item.storageUnit}` : '—'}
+                           {item.threshold != null ? formatStockQty(item.threshold, item.storageUnit) : '—'}
                          </span>
                       </div>
                       <div className="w-32 text-right">
                          <span className="text-[13px] font-medium text-gray-900 tabular-nums">
-                           {itemTotalConsumed.toFixed(1)} <span className="text-[11px] text-gray-500">{item.storageUnit}</span>
+                           {formatStockQty(itemTotalConsumed, item.storageUnit)}
                          </span>
                       </div>
                       <div className="w-32 text-right">
@@ -1258,10 +1628,13 @@ export default function InventoryPage() {
                           <p className="text-[12px] text-gray-500 font-medium tracking-wide">
                             {isLow ? (
                               <span className="text-[#E46254] font-semibold flex items-center gap-1">
-                                <AlertCircle size={13} /> Current stock ({item.stock} {item.storageUnit}) is at or below threshold ({item.threshold} {item.storageUnit})
+                                <AlertCircle size={13} /> Current stock ({formatStockQty(item.stock, item.storageUnit)}) is at or below threshold ({formatStockQty(item.threshold!, item.storageUnit)})
                               </span>
                             ) : (
-                              <span>Summary preview. Adjust stock directly or open Master Profile for detailed recipe economics.</span>
+                              <span>
+                                Plate cost: <strong className="text-gray-800">{formatCleanInr(computeMaterialEconomics(item).usableCostPerStorage, true)}/{item.storageUnit}</strong>
+                                {item.yieldPercentage < 100 ? ` · ${formatCleanNumber(item.yieldPercentage, 1)}% usable yield` : ''}
+                              </span>
                             )}
                           </p>
                           <div className="flex items-center gap-2">
@@ -1275,6 +1648,15 @@ export default function InventoryPage() {
                             >
                               <Trash2 size={13} className="text-red-500" />
                               Delete
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleStartEditMaterial(item);
+                              }}
+                              className="text-[12px] font-medium text-gray-700 bg-white border border-gray-200 hover:border-gray-300 hover:bg-gray-50 flex items-center gap-1.5 transition-colors px-3 py-1.5 rounded-md shadow-xs cursor-pointer"
+                            >
+                              Edit Details
                             </button>
                             <button 
                               onClick={(e) => {
@@ -1437,9 +1819,9 @@ export default function InventoryPage() {
                   <p className="text-[12px] font-medium text-gray-500 mt-1.5">
                     Resulting stock will be:{' '}
                     <span className="font-bold text-gray-900">
-                      {adjustType === 'DELIVERY' && `${(adjustingItem.stock + parseFloat(adjustAmount)).toFixed(2)} ${adjustingItem.storageUnit}`}
-                      {adjustType === 'WASTE' && `${(adjustingItem.stock - parseFloat(adjustAmount)).toFixed(2)} ${adjustingItem.storageUnit}`}
-                      {adjustType === 'MANUAL_COUNT' && `${parseFloat(adjustAmount).toFixed(2)} ${adjustingItem.storageUnit}`}
+                      {adjustType === 'DELIVERY' && formatStockQty(adjustingItem.stock + parseFloat(adjustAmount), adjustingItem.storageUnit)}
+                      {adjustType === 'WASTE' && formatStockQty(adjustingItem.stock - parseFloat(adjustAmount), adjustingItem.storageUnit)}
+                      {adjustType === 'MANUAL_COUNT' && formatStockQty(parseFloat(adjustAmount), adjustingItem.storageUnit)}
                     </span>
                   </p>
                 )}

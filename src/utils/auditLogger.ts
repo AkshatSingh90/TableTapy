@@ -4,6 +4,9 @@ export type AuditEventType =
   | "BILL_REPRINTED"
   | "DISCOUNT_APPLIED"
   | "PETTY_CASH_OUT"
+  | "CASH_DROP"
+  | "CASH_IN"
+  | "SHIFT_OPENED"
   | "SHIFT_CLOSED";
 
 export interface OrderAuditEventInput {

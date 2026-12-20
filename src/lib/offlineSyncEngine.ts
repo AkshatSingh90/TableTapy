@@ -285,13 +285,36 @@ class OfflineSyncManager {
                 })
               );
               success = !error;
+              if (success && Array.isArray(d.recipePayloads)) {
+                const cleanupNames = Array.from(new Set([d.name?.trim(), d.previousName?.trim()].filter(Boolean) as string[]));
+                if (cleanupNames.length > 0) {
+                  await this.withTimeout(
+                    this.supabase.from("inventory_recipe_usage").delete().eq("restaurant_id", m.restaurant_id).in("name", cleanupNames)
+                  ).catch(() => {});
+                }
+                if (d.recipePayloads.length > 0) {
+                  await this.withTimeout(
+                    this.supabase.from("inventory_recipe_usage").insert(
+                      d.recipePayloads.map((rp: any) => ({
+                        restaurant_id: m.restaurant_id,
+                        name: d.name ? d.name.trim() : "",
+                        inventory_item_id: rp.inventory_item_id,
+                        amount: rp.amount,
+                        amount_per_order: rp.amount,
+                        ingredient_cost_per_order: rp.ingredient_cost_per_order || 0,
+                        dish_price: Number(d.base_price || d.price || 0),
+                      }))
+                    )
+                  ).catch(() => {});
+                }
+              }
             } else if (m.action === "DELETE") {
               const { error } = await this.withTimeout(
                 this.supabase.from("menu_items_v2").delete().eq("id", m.payload.id)
               );
               if (m.payload.name) {
                 await this.withTimeout(
-                  this.supabase.from("inventory_recipe_usage").delete().eq("name", m.payload.name)
+                  this.supabase.from("inventory_recipe_usage").delete().eq("restaurant_id", m.restaurant_id).eq("name", m.payload.name)
                 ).catch(() => {});
               }
               success = !error;
@@ -538,32 +561,75 @@ class OfflineSyncManager {
           .eq("restaurant_id", restaurantId)
       );
       if (dishes && dishes.length > 0) {
+        const existingLocal = await LocalSqliteStore.getMenuItems(restaurantId, false).catch(() => []);
+        const existingMap = new Map(existingLocal.map((it) => [it.id, it]));
         await LocalSqliteStore.saveMenuItems(
           restaurantId,
-          dishes.map((d: any) => ({
-            id: d.id,
-            restaurant_id: restaurantId,
-            name: d.name,
-            category: d.category || "General",
-            subcategory: d.subcategory,
-            base_price: Number(d.base_price || 0),
-            is_veg: Boolean(d.is_veg),
-            is_available: Boolean(d.is_available),
-            description: d.description,
-            updated_at: new Date().toISOString(),
-          })),
+          dishes.map((d: any) => {
+            const prevLocal = existingMap.get(d.id);
+            return {
+              id: d.id,
+              restaurant_id: restaurantId,
+              name: d.name,
+              category: d.category || "General",
+              subcategory: d.subcategory,
+              base_price: Number(d.base_price || 0),
+              is_veg: Boolean(d.is_veg),
+              is_available: Boolean(d.is_available),
+              description: d.description,
+              ...(prevLocal?.recipeUsages ? { recipeUsages: prevLocal.recipeUsages } : {}),
+              ...(prevLocal?.image_url ? { image_url: prevLocal.image_url } : {}),
+              ...(prevLocal?.variantsConfig ? { variantsConfig: prevLocal.variantsConfig } : {}),
+              ...(prevLocal?.badge ? { badge: prevLocal.badge } : {}),
+              updated_at: new Date().toISOString(),
+            };
+          }),
           true // replaceAll = true to flush out old stale/demo items
         );
       }
 
-      // Pull fresh locations/tables strictly for this restaurant
-      const { data: tables } = await this.withTimeout(
-        this.supabase
-          .from("locations")
-          .select("id, name, type, secure_code")
-          .eq("restaurant_id", restaurantId)
-      );
+      // Pull fresh locations/tables & zone map strictly for this restaurant
+      const [{ data: tables }, { data: restRec }] = await Promise.all([
+        this.withTimeout(
+          this.supabase
+            .from("locations")
+            .select("id, name, type, secure_code")
+            .eq("restaurant_id", restaurantId)
+        ),
+        this.withTimeout(
+          this.supabase
+            .from("restaurants")
+            .select("bg_image")
+            .eq("id", restaurantId)
+            .maybeSingle()
+        ),
+      ]);
+
+      let mergedZoneMap: Record<string, string> = {};
+      if (typeof window !== "undefined") {
+        try {
+          const rawZ = localStorage.getItem(`tabletapy_table_zones_${restaurantId}`);
+          if (rawZ) mergedZoneMap = JSON.parse(rawZ);
+        } catch {}
+      }
+      if (restRec?.bg_image) {
+        try {
+          const parsedBg = typeof restRec.bg_image === "string" ? JSON.parse(restRec.bg_image) : restRec.bg_image;
+          if (parsedBg?.tableZones && typeof parsedBg.tableZones === "object") {
+            mergedZoneMap = { ...mergedZoneMap, ...parsedBg.tableZones };
+            if (typeof window !== "undefined") {
+              localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(mergedZoneMap));
+            }
+          }
+          if (Array.isArray(parsedBg?.zones) && typeof window !== "undefined") {
+            localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(parsedBg.zones));
+          }
+        } catch {}
+      }
+
       if (tables && tables.length > 0) {
+        const prevLocalTables = await LocalSqliteStore.getTables(restaurantId).catch(() => []);
+        const prevTableMap = new Map(prevLocalTables.map((lt) => [lt.id, lt]));
         await LocalSqliteStore.saveTables(
           restaurantId,
           tables.map((t: any) => ({
@@ -571,6 +637,7 @@ class OfflineSyncManager {
             restaurant_id: restaurantId,
             name: t.name,
             type: t.type || "TABLE",
+            zone: mergedZoneMap[t.id] || prevTableMap.get(t.id)?.zone || "Main Floor",
             is_active: true,
           })),
           true // replaceAll = true to flush out old stale/demo tables

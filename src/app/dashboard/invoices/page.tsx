@@ -26,9 +26,10 @@ import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
 import { groupOrdersIntoSessions } from "@/utils/orderSession";
 import { printThermalChit } from "@/lib/thermalPrinterBridge";
-import { LocalSqliteStore } from "@/lib/localSqliteStore";
+import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
+import { showDashboardAlert } from "@/utils/toastAlert";
 
 /* ─── Interfaces ─────────────────────────────────────────── */
 interface OrderItem {
@@ -136,12 +137,8 @@ export default function InvoicesPage() {
   const [editingPaymentInvoice, setEditingPaymentInvoice] = useState<Invoice | null>(null);
   const [updatingPayment, setUpdatingPayment] = useState(false);
 
-  // Toast
-  const [noticeToast, setNoticeToast] = useState<string | null>(null);
-
   const showToast = (msg: string) => {
-    setNoticeToast(msg);
-    setTimeout(() => setNoticeToast(null), 4000);
+    showDashboardAlert(msg);
   };
 
   const toggleExpand = (id: string) => {
@@ -168,12 +165,15 @@ export default function InvoicesPage() {
       }
 
       const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
-      if (!activeUser && !isOffline) {
+      const restId =
+        (await getCanonicalRestaurantId(supabase)) ||
+        activeUser?.user_metadata?.restaurant_id ||
+        (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
+
+      if (!activeUser && !restId && !isOffline) {
         router.push("/login");
         return;
       }
-
-      const restId = activeUser?.user_metadata?.restaurant_id || (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
 
       if (restId) {
         // 1. Instant 0ms local hydration from SQLite store
@@ -653,13 +653,6 @@ export default function InvoicesPage() {
 
   return (
     <div className="flex h-screen flex-col bg-white overflow-hidden font-sans text-zinc-900">
-      {/* ─── Top Floating Notification Toast ─── */}
-      {noticeToast && (
-        <div className="fixed top-5 right-5 z-[150] bg-zinc-900 text-white px-4 py-2.5 rounded-2xl shadow-xl border border-zinc-800 text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-top-3 duration-200">
-          <span>{noticeToast}</span>
-        </div>
-      )}
-
       {/* ─── 1. PHYSICALLY FIXED TOP NAVBAR (Apple HIG, Direct Brand Icon, Zero Circle Wrappers) ─── */}
       <header className="shrink-0 z-30 bg-white/95 backdrop-blur-md border-b border-zinc-200/80 px-6 md:px-10 py-4 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">

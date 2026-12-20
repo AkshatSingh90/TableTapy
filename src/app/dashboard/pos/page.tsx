@@ -30,6 +30,14 @@ import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { LocalCache } from "@/utils/localCache";
 import { SyncBus } from "@/utils/syncBus";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
+import { showDashboardAlert } from "@/utils/toastAlert";
+import { ShiftCloseModal } from "@/components/ShiftCloseModal";
+import {
+  ActiveShiftSession,
+  ensureSmartDayShift,
+  readActiveShiftLocal,
+  SHIFT_STATE_EVENT,
+} from "@/utils/shiftLedger";
 
 function generateUUID(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -165,6 +173,14 @@ export default function PosPage() {
   const [pastOrdersHistory, setPastOrdersHistory] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
+  // Cash Register Shift & Drawer Lifecycle
+  const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
+  const [isShiftModalOpen, setIsShiftModalOpen] = useState(false);
+  const [shiftModalMode, setShiftModalMode] = useState<"AUTO" | "OPEN" | "DRAWER" | "CLOSE">("AUTO");
+  const [shiftRequireOpen, setShiftRequireOpen] = useState(false);
+  const [shiftBlindClose, setShiftBlindClose] = useState(true);
+  const [shiftDefaultFloat, setShiftDefaultFloat] = useState(1500);
+
   // Terminal Navigation & Floor Filters
   const [terminalMode, setTerminalMode] = useState<TerminalMode>("DINE_IN");
 
@@ -188,9 +204,6 @@ export default function PosPage() {
       window.dispatchEvent(new CustomEvent("pos_mode_sync", { detail: mode }));
     }
   };
-  const [tableFilter, setTableFilter] = useState<"ALL" | "OCCUPIED" | "VACANT">("ALL");
-  const [searchQuery, setSearchQuery] = useState("");
-  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Live Clock Tick (60s interval for accurate table duration badges without hydration mismatch)
   const [currentTimeTick, setCurrentTimeTick] = useState(0);
@@ -200,8 +213,8 @@ export default function PosPage() {
     return () => clearInterval(timer);
   }, []);
 
-  // Debounce & Concurrency guards to eliminate cascading sync storms
-  const isCloudSyncingRef = useRef(false);
+  // Debounce & Generation guard so StrictMode remounts or rapid triggers never skip cloud sync
+  const cloudSyncGenRef = useRef<number>(0);
   const fetchOrdersDebounceRef = useRef<any>(null);
   const lastPastFetchAtRef = useRef<number>(0);
   const isFetchingActiveOrdersRef = useRef(false);
@@ -213,6 +226,7 @@ export default function PosPage() {
 
   // Floor Zones State
   const [tableZones, setTableZones] = useState<Record<string, string>>({});
+  const [restaurantZonesList, setRestaurantZonesList] = useState<string[]>([]);
   const [selectedZone, setSelectedZone] = useState<string>("ALL");
 
   // Set of dismissed/acknowledged order IDs for floor card alert (hydrated post-mount to avoid SSR mismatch)
@@ -230,13 +244,17 @@ export default function PosPage() {
   // Command Station Menu Catalog State
   const [dishSearchQuery, setDishSearchQuery] = useState("");
   const [selectedDrawerCat, setSelectedDrawerCat] = useState("ALL");
+  const [dineInVegOnly, setDineInVegOnly] = useState(false);
+  const dineInSearchInputRef = useRef<HTMLInputElement>(null);
 
   // Manual Punching / Staged Cart (Lives directly on the Unified Ticket Stream)
   const [manualCart, setManualCart] = useState<NewStaffItem[]>([]);
   const [batchNote, setBatchNote] = useState("");
   const [manualCustomerName, setManualCustomerName] = useState("");
   const [manualCustomerPhone, setManualCustomerPhone] = useState("");
+  const [dineInPax, setDineInPax] = useState<number>(2);
   const [isGuestInfoModalOpen, setIsGuestInfoModalOpen] = useState(false);
+  const [editingManualNoteId, setEditingManualNoteId] = useState<string | null>(null);
 
   // Quick Dish Customizer Popover (For staged cart add-ons / instructions)
   const [customizingDish, setCustomizingDish] = useState<MenuItem | null>(null);
@@ -257,11 +275,36 @@ export default function PosPage() {
   const [showDiscountControls, setShowDiscountControls] = useState(false);
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [customDiscountRupees, setCustomDiscountRupees] = useState<string>("");
+  const [isComplimentaryNC, setIsComplimentaryNC] = useState(false);
+  const [waiveServiceCharge, setWaiveServiceCharge] = useState(false);
+  const [dineInPaymentMethod, setDineInPaymentMethod] = useState<"UPI" | "CASH" | "CARD" | "SPLIT">("UPI");
+  const [dineInSplitCash, setDineInSplitCash] = useState<string>("");
+  const [dineInCashTender, setDineInCashTender] = useState<string>("");
+  const [cashTenderContext, setCashTenderContext] = useState<"TAKEAWAY" | "DINE_IN">("TAKEAWAY");
+  const [dineInSettleMode, setDineInSettleMode] = useState<"ONE_CLICK_FREE" | "TWO_STEP_HOLD">("ONE_CLICK_FREE");
+  const [keepTableSeatedAfterPay, setKeepTableSeatedAfterPay] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const manualKotLockRef = useRef(false);
+  const approvingOrderIdsRef = useRef<Set<string>>(new Set());
+  const printedKotOrderIdsRef = useRef<Set<string>>(new Set());
+  const activeOrdersRef = useRef<OrderRecord[]>([]);
+  useEffect(() => {
+    activeOrdersRef.current = activeOrders;
+  }, [activeOrders]);
 
-  // Table Transfer State
+  // Void Round / Reject QR Order / Split Bill / Partial Table Transfer State
+  const [voidRoundModal, setVoidRoundModal] = useState<TableRound | null>(null);
+  const [voidRoundReason, setVoidRoundReason] = useState<string>("Wrong round punched");
+  const [rejectOrderModal, setRejectOrderModal] = useState<OrderRecord | null>(null);
+  const [rejectOrderReason, setRejectOrderReason] = useState<string>("Wrong table / unverified");
+  const [isSplitBillModalOpen, setIsSplitBillModalOpen] = useState(false);
+  const [splitBillMode, setSplitBillMode] = useState<"EQUAL" | "ITEMS">("EQUAL");
+  const [splitBillWays, setSplitBillWays] = useState<number>(2);
+  const [splitSelectedItemKeys, setSplitSelectedItemKeys] = useState<Set<string>>(() => new Set());
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
   const [transferTargetTable, setTransferTargetTable] = useState<string>("");
+  const [transferMode, setTransferMode] = useState<"ALL" | "ITEMS">("ALL");
+  const [transferSelectedItems, setTransferSelectedItems] = useState<Record<string, Set<number>>>({});
 
   // Round Highlight (auto-scroll + premium flash for newest round)
   const [highlightRoundId, setHighlightRoundId] = useState<string | null>(null);
@@ -269,11 +312,9 @@ export default function PosPage() {
   // Bill breakdown toggle
   const [showBillBreakdown, setShowBillBreakdown] = useState(false);
 
-  // Toast Notification
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  // Toast Notification (Routed to Global Bottom-Right Dashboard Alert Box)
   const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
+    showDashboardAlert(msg);
   };
 
   // Restaurant Configuration State (Synced via Supabase + localStorage)
@@ -310,21 +351,68 @@ export default function PosPage() {
   } | null>(null);
 
   // Takeaway Mode State (Independent high-speed counter workflow)
+  interface HeldTakeawayOrder {
+    id: string;
+    label: string;
+    items: NewStaffItem[];
+    customerName: string;
+    customerPhone: string;
+    packagingTier: "NONE" | "BAG_5" | "BOX_15";
+    discountPercent: number;
+    discountRupees: string;
+    note: string;
+    heldAt: string;
+  }
+  const [takeawayFlowMode, setTakeawayFlowMode] = useState<"EXPRESS" | "PICKUP_QUEUE">("EXPRESS");
+  const [takeawayTokenStart, setTakeawayTokenStart] = useState<1 | 101>(1);
+  const [autoPrintTakeawayKot, setAutoPrintTakeawayKot] = useState<boolean>(true);
+  const [kitchenRoutingMode, setKitchenRoutingMode] = useState<"KOT_ONLY" | "KDS_ONLY" | "BOTH">("BOTH");
+  const kotPrintContextRef = useRef({
+    restaurantName,
+    restaurantAddress,
+    kitchenRoutingMode,
+    menuItems,
+  });
+  useEffect(() => {
+    kotPrintContextRef.current = {
+      restaurantName,
+      restaurantAddress,
+      kitchenRoutingMode,
+      menuItems,
+    };
+  }, [restaurantName, restaurantAddress, kitchenRoutingMode, menuItems]);
+  const [takeawayPackagingMode, setTakeawayPackagingMode] = useState<"FLAT" | "PER_ITEM">("FLAT");
+  const [takeawayBagPrice, setTakeawayBagPrice] = useState<number>(5);
+  const [takeawayBoxPrice, setTakeawayBoxPrice] = useState<number>(15);
+  const [heldTakeawayOrders, setHeldTakeawayOrders] = useState<HeldTakeawayOrder[]>([]);
+  const [lastFiredTakeaway, setLastFiredTakeaway] = useState<{ order: OrderRecord; token: number } | null>(null);
+  const takeawayLockRef = useRef<boolean>(false);
+
   const [takeawayCart, setTakeawayCart] = useState<NewStaffItem[]>([]);
   const [takeawayCustomerName, setTakeawayCustomerName] = useState("");
   const [takeawayCustomerPhone, setTakeawayCustomerPhone] = useState("");
   const [showGuestDetails, setShowGuestDetails] = useState(false);
   const [takeawayPackagingTier, setTakeawayPackagingTier] = useState<"NONE" | "BAG_5" | "BOX_15">("NONE");
-  const [takeawayPaymentMethod, setTakeawayPaymentMethod] = useState<"CASH" | "UPI" | "CARD">("UPI");
+  const [takeawayPaymentMethod, setTakeawayPaymentMethod] = useState<"CASH" | "UPI" | "CARD" | "SPLIT">("UPI");
+  const [splitCashAmount, setSplitCashAmount] = useState<string>("");
+  const [takeawayPayLater, setTakeawayPayLater] = useState<boolean>(false);
+  const [editingTakeawayNoteId, setEditingTakeawayNoteId] = useState<string | null>(null);
+  const [cancelTokenModal, setCancelTokenModal] = useState<{ order: OrderRecord; token: number } | null>(null);
+  const [cancelTokenReason, setCancelTokenReason] = useState<string>("Customer changed mind");
+  const [collectQueueModal, setCollectQueueModal] = useState<OrderRecord | null>(null);
+  const [collectQueuePayMode, setCollectQueuePayMode] = useState<"UPI" | "CASH" | "CARD" | "SPLIT">("UPI");
+  const [collectQueueSplitCash, setCollectQueueSplitCash] = useState<string>("");
+  const [takeawayCloudGuest, setTakeawayCloudGuest] = useState<{
+    phone: string;
+    name: string;
+    visits: number;
+    topDish?: string;
+    lastItems?: any[];
+  } | null>(null);
   const [cashTenderAmount, setCashTenderAmount] = useState<string>("");
   const [showCashTenderModal, setShowCashTenderModal] = useState(false);
   const [showTakeawayBreakdown, setShowTakeawayBreakdown] = useState(false);
-  // Function to generate unique 4-digit token (1000 - 9999)
-  const generate4DigitToken = () => Math.floor(1000 + Math.random() * 9000);
-  const [randomToken, setRandomToken] = useState<number>(1000);
-  useEffect(() => {
-    setRandomToken(generate4DigitToken());
-  }, []);
+  const [dailyTokenSeq, setDailyTokenSeq] = useState<number>(0);
   const [tokenOverride, setTokenOverride] = useState<number | null>(null);
   const [takeawayShowDiscount, setTakeawayShowDiscount] = useState(false);
   const [takeawayDiscountPercent, setTakeawayDiscountPercent] = useState<number>(0);
@@ -333,6 +421,52 @@ export default function PosPage() {
   const [takeawayTab, setTakeawayTab] = useState<"CURRENT_ORDER" | "READY_ORDERS">("CURRENT_ORDER");
   const takeawaySearchInputRef = useRef<HTMLInputElement>(null);
 
+  const getTodayKey = () => new Date().toISOString().slice(0, 10);
+
+  // Hydrate daily sequential token counter + held bills cleanly per restaurant
+  useEffect(() => {
+    if (typeof window === "undefined" || !restaurantId) return;
+    try {
+      const seqRaw = localStorage.getItem(`tabletapy_takeaway_seq_${restaurantId}`);
+      if (seqRaw) {
+        const parsed = JSON.parse(seqRaw);
+        if (parsed?.date === getTodayKey() && typeof parsed.lastToken === "number") {
+          setDailyTokenSeq(parsed.lastToken);
+        } else {
+          setDailyTokenSeq(0);
+        }
+      }
+      const holdsRaw = localStorage.getItem(`tabletapy_takeaway_holds_${restaurantId}`);
+      if (holdsRaw) {
+        const parsedHolds = JSON.parse(holdsRaw);
+        if (Array.isArray(parsedHolds)) setHeldTakeawayOrders(parsedHolds);
+      }
+    } catch {}
+  }, [restaurantId]);
+
+  const applyPosConfig = (cfg: RestaurantConfig, applyFullTax = true) => {
+    if (applyFullTax) {
+      setTaxSettings(cfg.taxSettings);
+      setQrOrderMode(cfg.qrOrderMode);
+      setPaperWidth(cfg.paperWidth);
+      setPrintCopies(cfg.printCopies);
+      setAutoPrintOnSettle(cfg.autoPrintOnSettle);
+    }
+    if (cfg.takeawayFlowMode) setTakeawayFlowMode(cfg.takeawayFlowMode);
+    if (cfg.takeawayTokenStart) setTakeawayTokenStart(cfg.takeawayTokenStart === 101 ? 101 : 1);
+    if (typeof cfg.autoPrintTakeawayKot === "boolean") setAutoPrintTakeawayKot(cfg.autoPrintTakeawayKot);
+    if (cfg.kitchenRoutingMode) setKitchenRoutingMode(cfg.kitchenRoutingMode);
+    if (cfg.dineInSettleMode) {
+      setDineInSettleMode(cfg.dineInSettleMode === "TWO_STEP_HOLD" ? "TWO_STEP_HOLD" : "ONE_CLICK_FREE");
+    }
+    if (cfg.takeawayPackagingMode) setTakeawayPackagingMode(cfg.takeawayPackagingMode === "PER_ITEM" ? "PER_ITEM" : "FLAT");
+    if (typeof cfg.takeawayBagPrice === "number") setTakeawayBagPrice(cfg.takeawayBagPrice);
+    if (typeof cfg.takeawayBoxPrice === "number") setTakeawayBoxPrice(cfg.takeawayBoxPrice);
+    if (typeof cfg.shiftRequireOpen === "boolean") setShiftRequireOpen(cfg.shiftRequireOpen);
+    if (typeof cfg.shiftBlindClose === "boolean") setShiftBlindClose(cfg.shiftBlindClose);
+    if (typeof cfg.shiftDefaultFloat === "number") setShiftDefaultFloat(cfg.shiftDefaultFloat);
+  };
+
   /* ─── 1. Load Floor, Catalog & Realtime Orders (100% Offline-First via Local SQLite) ─── */
   const loadInitialData = async () => {
     try {
@@ -340,6 +474,7 @@ export default function PosPage() {
       let restId = await getCanonicalRestaurantId(supabase);
       if (restId) {
         setRestaurantId(restId);
+        setActiveShift(readActiveShiftLocal(restId));
       }
 
       // 2. Load cached zones
@@ -348,6 +483,11 @@ export default function PosPage() {
         try {
           const rawZones = localStorage.getItem(`tabletapy_table_zones_${restId}`);
           if (rawZones) loadedTableZones = JSON.parse(rawZones);
+          const rawZoneList = localStorage.getItem(`tabletapy_restaurant_zones_${restId}`);
+          if (rawZoneList) {
+            const parsedList = JSON.parse(rawZoneList);
+            if (Array.isArray(parsedList)) setRestaurantZonesList(parsedList.filter((z: any) => typeof z === "string" && z.trim()));
+          }
         } catch {}
       }
 
@@ -368,12 +508,10 @@ export default function PosPage() {
           }
         } else {
           const storedCfg = getStoredRestaurantConfig(restId);
-          setTaxSettings(storedCfg.taxSettings);
-          setQrOrderMode(storedCfg.qrOrderMode);
-          setPaperWidth(storedCfg.paperWidth);
-          setPrintCopies(storedCfg.printCopies);
-          setAutoPrintOnSettle(storedCfg.autoPrintOnSettle);
+          applyPosConfig(storedCfg, true);
         }
+        const cfgOverlay = getStoredRestaurantConfig(restId);
+        applyPosConfig(cfgOverlay, false);
 
         setTableZones(loadedTableZones);
 
@@ -439,8 +577,8 @@ export default function PosPage() {
   };
 
   const syncFromCloudInBackground = async (restId: string, currentZones: Record<string, string>) => {
-    if (isCloudSyncingRef.current) return;
-    isCloudSyncingRef.current = true;
+    cloudSyncGenRef.current += 1;
+    const syncGen = cloudSyncGenRef.current;
     try {
       // 1. Revalidate restaurant profile & settings
       const { data: restRec } = await supabase
@@ -449,24 +587,39 @@ export default function PosPage() {
         .eq("id", restId)
         .maybeSingle();
 
+      if (cloudSyncGenRef.current !== syncGen) return;
+
+      let resolvedZones: Record<string, string> = { ...currentZones };
+
       if (restRec) {
         setRestaurantName(restRec.name || "My Restaurant");
         setRestaurantAddress(restRec.address || "");
         if (restRec.bg_image) {
           const cloudCfg = parseConfigFromRestaurant(restRec);
-          setTaxSettings(cloudCfg.taxSettings);
-          setQrOrderMode(cloudCfg.qrOrderMode);
-          setPaperWidth(cloudCfg.paperWidth);
-          setPrintCopies(cloudCfg.printCopies);
-          setAutoPrintOnSettle(cloudCfg.autoPrintOnSettle);
+          applyPosConfig(cloudCfg, true);
           saveRestaurantConfig(cloudCfg, restId);
 
-          let parsedZones = currentZones;
           try {
             const parsed = typeof restRec.bg_image === "string" ? JSON.parse(restRec.bg_image) : restRec.bg_image;
-            if (parsed?.tableZones) {
-              parsedZones = parsed.tableZones;
-              setTableZones(parsedZones);
+            if (parsed?.tableZones && typeof parsed.tableZones === "object") {
+              resolvedZones = { ...resolvedZones, ...parsed.tableZones };
+              setTableZones(resolvedZones);
+              if (typeof window !== "undefined") {
+                try {
+                  localStorage.setItem(`tabletapy_table_zones_${restId}`, JSON.stringify(resolvedZones));
+                } catch {}
+              }
+            }
+            if (Array.isArray(parsed?.zones)) {
+              const cleanZoneList = parsed.zones
+                .map((z: any) => String(z || "").trim())
+                .filter(Boolean);
+              setRestaurantZonesList(cleanZoneList);
+              if (typeof window !== "undefined") {
+                try {
+                  localStorage.setItem(`tabletapy_restaurant_zones_${restId}`, JSON.stringify(cleanZoneList));
+                } catch {}
+              }
             }
           } catch {}
 
@@ -479,10 +632,15 @@ export default function PosPage() {
             printCopies: cloudCfg.printCopies,
             autoPrintOnSettle: cloudCfg.autoPrintOnSettle,
             qrOrderMode: cloudCfg.qrOrderMode,
-            tableZones: parsedZones,
+            tableZones: resolvedZones,
             last_synced_at: new Date().toISOString(),
           });
         }
+        const staffName =
+          typeof window !== "undefined" ? localStorage.getItem("tabletapy_staff_name") || "POS Counter" : "POS Counter";
+        ensureSmartDayShift(supabase, restId, { staffName, defaultFloat: shiftDefaultFloat })
+          .then(({ activeShift: s }) => setActiveShift(s))
+          .catch(() => {});
       }
 
       // 2. Revalidate Tables
@@ -495,7 +653,7 @@ export default function PosPage() {
       if (locData && locData.length > 0) {
         const enriched = locData.map((loc) => ({
           ...loc,
-          zone: currentZones[loc.id] || (loc as any).zone || "Main Floor",
+          zone: resolvedZones[loc.id] || (loc as any).zone || "Main Floor",
         }));
         const sorted = enriched.sort((a, b) => {
           const numA = parseInt(a.name.replace(/\D/g, ""), 10);
@@ -512,7 +670,7 @@ export default function PosPage() {
             restaurant_id: restId,
             name: l.name,
             type: l.type,
-            zone: currentZones[l.id] || "Main Floor",
+            zone: resolvedZones[l.id] || (l as any).zone || "Main Floor",
           })),
           true // replaceAll = true to flush out old stale/demo tables
         );
@@ -586,8 +744,6 @@ export default function PosPage() {
       }
     } catch (syncErr) {
       console.warn("[POS] Background sync deferred:", syncErr);
-    } finally {
-      isCloudSyncingRef.current = false;
     }
   };
 
@@ -618,19 +774,23 @@ export default function PosPage() {
         const localOrders = await LocalSqliteStore.getLocalOrders(restId);
         if (localOrders && localOrders.length > 0) {
           const active = localOrders.filter((o) => {
-            return ["NEW", "PREPARING", "SERVED"].includes(o.status) || o.payment_status === "UNPAID" || o.payment_status === "PENDING";
+            return (
+              o.status !== "CANCELLED" &&
+              (o.status !== "COMPLETED" || o.payment_status === "UNPAID" || o.payment_status === "PENDING")
+            );
           });
           setActiveOrders(active as any);
         }
         return;
       }
 
-      // 2. If online, fetch from Supabase and merge any unsynced offline mutations
+      // 2. If online, fetch from Supabase and merge any unsynced offline mutations (include PAID seated tables until COMPLETED + unpaid COMPLETED orders)
       const { data: orderData, error } = await supabase
         .from("orders")
         .select("*")
         .eq("restaurant_id", restId)
-        .in("status", ["NEW", "PREPARING", "SERVED"])
+        .neq("status", "CANCELLED")
+        .or("status.neq.COMPLETED,payment_status.is.null,payment_status.neq.PAID")
         .order("created_at", { ascending: true });
 
       if (!error && orderData) {
@@ -639,7 +799,8 @@ export default function PosPage() {
           (o) =>
             o.synced === 0 &&
             !orderData.some((c: any) => c.id === o.id) &&
-            (["NEW", "PREPARING", "SERVED"].includes(o.status) ||
+            o.status !== "CANCELLED" &&
+            (o.status !== "COMPLETED" ||
               o.payment_status === "UNPAID" ||
               o.payment_status === "PENDING")
         );
@@ -693,29 +854,35 @@ export default function PosPage() {
   };
 
   const fetchPastOrders = async (restId: string) => {
-    // 1. Instant local read
-    const localInvoices = await LocalSqliteStore.getInvoices(restId, 250);
-    if (localInvoices && localInvoices.length > 0) {
-      setPastOrdersHistory(
-        localInvoices.map((inv) => ({
-          id: inv.id,
-          table_no: String(inv.table_name || inv.order_number),
-          customer_name: inv.customer_name,
-          customer_phone: inv.customer_phone,
-          total: inv.total_amount,
-          items_json: inv.items_json,
-          note: "",
-          created_at: inv.created_at,
-          status: "COMPLETED",
-          payment_status: "PAID",
-        }))
-      );
+    const loadOfflineInvoicesFallback = async () => {
+      const localInvoices = await LocalSqliteStore.getInvoices(restId, 250);
+      if (localInvoices && localInvoices.length > 0) {
+        setPastOrdersHistory((prev) =>
+          prev.length > 0
+            ? prev
+            : localInvoices.map((inv) => ({
+                id: inv.id,
+                table_no: String(inv.table_name || inv.order_number),
+                customer_name: inv.customer_name,
+                customer_phone: inv.customer_phone,
+                total: inv.total_amount,
+                items_json: inv.items_json,
+                note: "",
+                created_at: inv.created_at,
+                status: "COMPLETED",
+                payment_status: "PAID",
+              }))
+        );
+      }
+    };
+
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      await loadOfflineInvoicesFallback();
+      return;
     }
 
-    if (typeof navigator !== "undefined" && !navigator.onLine) return;
-
     try {
-      const { data: pastData } = await supabase
+      const { data: pastData, error } = await supabase
         .from("orders")
         .select("id, table_no, customer_name, customer_phone, total, items_json, note, created_at, status, payment_status")
         .eq("restaurant_id", restId)
@@ -723,11 +890,14 @@ export default function PosPage() {
         .order("created_at", { ascending: false })
         .limit(250);
 
-      if (pastData) {
+      if (!error && pastData) {
         setPastOrdersHistory(pastData);
+      } else {
+        await loadOfflineInvoicesFallback();
       }
     } catch (err) {
       console.warn("[POS] fetchPastOrders offline fallback:", err);
+      await loadOfflineInvoicesFallback();
     }
   };
 
@@ -762,25 +932,72 @@ export default function PosPage() {
     return () => window.removeEventListener("tabletapy_print_failed", handlePrintFailed);
   }, []);
 
+  // Listen for Header Shift Drawer Button & Live Shift Sync across tabs
+  useEffect(() => {
+    const handleOpenShiftDrawer = (e: any) => {
+      const mode = e?.detail?.mode;
+      setShiftModalMode(
+        mode === "OPEN" || mode === "DRAWER" || mode === "CLOSE" ? mode : "AUTO"
+      );
+      if (restaurantId) {
+        setActiveShift(readActiveShiftLocal(restaurantId));
+      }
+      setIsShiftModalOpen(true);
+    };
+    const handleShiftState = (e: any) => {
+      if (e?.detail?.restaurantId && e.detail.restaurantId === restaurantId) {
+        setActiveShift(e.detail.shift || null);
+      } else if (restaurantId) {
+        setActiveShift(readActiveShiftLocal(restaurantId));
+      }
+    };
+    window.addEventListener("pos_open_shift_drawer", handleOpenShiftDrawer);
+    window.addEventListener(SHIFT_STATE_EVENT, handleShiftState);
+    return () => {
+      window.removeEventListener("pos_open_shift_drawer", handleOpenShiftDrawer);
+      window.removeEventListener(SHIFT_STATE_EVENT, handleShiftState);
+    };
+  }, [restaurantId]);
+
+  const openOrdersSummary = useMemo(() => {
+    const unpaidOpen = activeOrders.filter((o) => {
+      const st = String(o.status || "").toUpperCase();
+      return st !== "CANCELLED" && st !== "VOID" && st !== "COMPLETED" && o.payment_status !== "PAID";
+    });
+    return {
+      count: unpaidOpen.length,
+      total: Math.round(unpaidOpen.reduce((sum, o) => sum + Number(o.total || 0), 0)),
+    };
+  }, [activeOrders]);
+
   // Global keyboard shortcuts (cleanly isolated so typing or toggling modals NEVER reloads the DB)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (
         e.key === "/" &&
-        document.activeElement !== searchInputRef.current &&
         document.activeElement !== takeawaySearchInputRef.current &&
+        document.activeElement !== dineInSearchInputRef.current &&
         document.activeElement?.tagName !== "INPUT" &&
         document.activeElement?.tagName !== "TEXTAREA"
       ) {
-        e.preventDefault();
         if (terminalMode === "TAKEAWAY") {
+          e.preventDefault();
           takeawaySearchInputRef.current?.focus();
-        } else {
-          searchInputRef.current?.focus();
+        } else if (activeTableModal) {
+          e.preventDefault();
+          dineInSearchInputRef.current?.focus();
         }
       }
       if (e.key === "Escape") {
-        if (editingRoundItem) {
+        if (isShiftModalOpen) {
+          setIsShiftModalOpen(false);
+        } else if (rejectOrderModal) {
+          setRejectOrderModal(null);
+        } else if (voidRoundModal) {
+          setVoidRoundModal(null);
+        } else if (isSplitBillModalOpen) {
+          setIsSplitBillModalOpen(false);
+        } else if (editingRoundItem) {
           setEditingRoundItem(null);
         } else if (customizingDish) {
           setCustomizingDish(null);
@@ -797,7 +1014,7 @@ export default function PosPage() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [editingRoundItem, customizingDish, isTransferModalOpen, isGuestInfoModalOpen, terminalMode, activeTableModal, dishSearchQuery]);
+  }, [rejectOrderModal, voidRoundModal, isSplitBillModalOpen, editingRoundItem, customizingDish, isTransferModalOpen, isGuestInfoModalOpen, terminalMode, activeTableModal, dishSearchQuery]);
 
   // Handle opening table command modal, acknowledging alerts, and auto-scrolling to newest round
   const handleOpenTableCommand = (tableName: string, tableId?: string) => {
@@ -806,6 +1023,15 @@ export default function PosPage() {
     setSelectedDrawerCat("ALL");
     setManualCart([]);
     setBatchNote("");
+    setEditingManualNoteId(null);
+    setWaiveServiceCharge(false);
+    setIsComplimentaryNC(false);
+    setDineInPaymentMethod("UPI");
+    setDineInSplitCash("");
+    setDineInCashTender("");
+    setKeepTableSeatedAfterPay(dineInSettleMode === "TWO_STEP_HOLD");
+    setTransferMode("ALL");
+    setTransferSelectedItems({});
 
     const targetId = tableId || locations.find((l) => l.name === tableName)?.id;
     if (targetId) {
@@ -814,6 +1040,9 @@ export default function PosPage() {
 
     // Find unacknowledged NEW round on this table to highlight & auto-scroll
     const session = tableSessionMap.get(targetId || "") || tableSessionMap.get(tableName);
+    const paxMatch = session?.orders?.map((o) => o.note || "").join(" ").match(/\[Pax:(\d+)\]/i);
+    const tableCap = locations.find((l) => l.name === tableName)?.capacity;
+    setDineInPax(paxMatch ? Math.max(1, parseInt(paxMatch[1], 10)) : (tableCap && tableCap > 0 ? Math.min(tableCap, 4) : 2));
     const targetRound = session?.rounds?.find((r) => r.status === "NEW" && !acknowledgedOrderIds.has(r.orderId));
 
     if (targetRound) {
@@ -860,24 +1089,15 @@ export default function PosPage() {
   // Realtime Configuration & Locations synchronization across tabs/devices
   useEffect(() => {
     const handleStorage = (e: StorageEvent) => {
-      if (e.key && (e.key.includes("tabletapy_full_config") || e.key.includes("tabletapy_tax_settings") || e.key.includes("tabletapy_paper_width") || e.key.includes("tabletapy_print_copies") || e.key.includes("tabletapy_autoprint") || e.key.includes("tabletapy_table_zones"))) {
+      if (e.key && (e.key.includes("tabletapy_full_config") || e.key.includes("tabletapy_tax_settings") || e.key.includes("tabletapy_paper_width") || e.key.includes("tabletapy_print_copies") || e.key.includes("tabletapy_autoprint") || e.key.includes("tabletapy_table_zones") || e.key.includes("tabletapy_takeaway_"))) {
         const updated = getStoredRestaurantConfig(restaurantId || undefined);
-        setTaxSettings(updated.taxSettings);
-        setQrOrderMode(updated.qrOrderMode);
-        setPaperWidth(updated.paperWidth);
-        setPrintCopies(updated.printCopies);
-        setAutoPrintOnSettle(updated.autoPrintOnSettle);
+        applyPosConfig(updated, true);
         loadInitialData();
       }
     };
     const handleConfigUpdated = (e: any) => {
       if (e.detail?.config) {
-        const cfg = e.detail.config;
-        setTaxSettings(cfg.taxSettings);
-        setQrOrderMode(cfg.qrOrderMode);
-        setPaperWidth(cfg.paperWidth);
-        setPrintCopies(cfg.printCopies);
-        setAutoPrintOnSettle(cfg.autoPrintOnSettle);
+        applyPosConfig(e.detail.config, true);
       }
     };
     const handleLocationsUpdated = () => {
@@ -903,11 +1123,23 @@ export default function PosPage() {
           }
         });
       } else if (msg.type === "LOCATIONS_UPDATED") {
+        let freshZones: Record<string, string> = {};
+        try {
+          const rawZ = localStorage.getItem(`tabletapy_table_zones_${restaurantId}`);
+          if (rawZ) freshZones = JSON.parse(rawZ);
+          const rawZL = localStorage.getItem(`tabletapy_restaurant_zones_${restaurantId}`);
+          if (rawZL) {
+            const parsedZL = JSON.parse(rawZL);
+            if (Array.isArray(parsedZL)) setRestaurantZonesList(parsedZL.filter((z: any) => typeof z === "string" && z.trim()));
+          }
+        } catch {}
+        if (Object.keys(freshZones).length > 0) setTableZones(freshZones);
+
         LocalSqliteStore.getTables(restaurantId).then((tables) => {
           if (tables && tables.length > 0) {
             const enriched = tables.map((loc) => ({
               ...loc,
-              zone: tableZones[loc.id] || (loc as any).zone || "Main Floor",
+              zone: freshZones[loc.id] || tableZones[loc.id] || (loc as any).zone || "Main Floor",
             }));
             const sorted = enriched.sort((a, b) => {
               const numA = parseInt(a.name.replace(/\D/g, ""), 10);
@@ -926,6 +1158,22 @@ export default function PosPage() {
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === "visible" && restaurantId) {
         scheduleFetchOrders(restaurantId, false);
+        try {
+          const rawZ = localStorage.getItem(`tabletapy_table_zones_${restaurantId}`);
+          if (rawZ) {
+            const parsedZ = JSON.parse(rawZ);
+            if (parsedZ && typeof parsedZ === "object") {
+              setTableZones((prev) => ({ ...prev, ...parsedZ }));
+            }
+          }
+          const rawZL = localStorage.getItem(`tabletapy_restaurant_zones_${restaurantId}`);
+          if (rawZL) {
+            const parsedZL = JSON.parse(rawZL);
+            if (Array.isArray(parsedZL)) {
+              setRestaurantZonesList(parsedZL.map((z: any) => String(z || "").trim()).filter(Boolean));
+            }
+          }
+        } catch {}
       }
     };
 
@@ -950,6 +1198,11 @@ export default function PosPage() {
   useEffect(() => {
     if (!restaurantId) return;
 
+    const applyRealtimeConfig = (cfg: RestaurantConfig) => {
+      applyPosConfig(cfg, true);
+      saveRestaurantConfig(cfg, restaurantId);
+    };
+
     const channel = supabase
       .channel(`pos_floor_sync_${restaurantId}_${Date.now()}`)
       .on(
@@ -963,6 +1216,20 @@ export default function PosPage() {
         (payload: any) => {
           if (payload.eventType === "INSERT" || (payload.new && payload.new.status === "NEW")) {
             playNewOrderChime(true);
+          }
+          // If Captain approved a pending QR order remotely (NEW -> PREPARING), auto-fire POS KOT once
+          if (payload.eventType === "UPDATE" && payload.new?.id && payload.new.status === "PREPARING") {
+            const prevOrd = activeOrdersRef.current.find((o) => o.id === payload.new.id);
+            const wasPendingQr =
+              prevOrd?.status === "NEW" ||
+              (typeof payload.old?.status === "string" && payload.old.status === "NEW");
+            if (
+              wasPendingQr &&
+              !approvingOrderIdsRef.current.has(payload.new.id) &&
+              !printedKotOrderIdsRef.current.has(payload.new.id)
+            ) {
+              triggerPosKotPrintForOrder(payload.new as OrderRecord);
+            }
           }
           if (payload.new && (payload.new.payment_status === "BILL_REQUESTED" || payload.new.payment_status === "CASH_REQUESTED")) {
             playBillRequestChime(true);
@@ -981,25 +1248,44 @@ export default function PosPage() {
         },
         (payload: any) => {
           if (payload.new?.bg_image) {
-            const cloudCfg = parseConfigFromRestaurant(payload.new);
-            setTaxSettings(cloudCfg.taxSettings);
-            setQrOrderMode(cloudCfg.qrOrderMode);
-            setPaperWidth(cloudCfg.paperWidth);
-            setPrintCopies(cloudCfg.printCopies);
-            setAutoPrintOnSettle(cloudCfg.autoPrintOnSettle);
-            saveRestaurantConfig(cloudCfg, restaurantId);
+            applyRealtimeConfig(parseConfigFromRestaurant(payload.new));
+            try {
+              const parsedBg = typeof payload.new.bg_image === "string"
+                ? JSON.parse(payload.new.bg_image)
+                : payload.new.bg_image;
+              if (parsedBg?.tableZones && typeof parsedBg.tableZones === "object") {
+                setTableZones((prev) => {
+                  const next = { ...prev, ...parsedBg.tableZones };
+                  if (typeof window !== "undefined") {
+                    try {
+                      localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(next));
+                    } catch {}
+                  }
+                  setLocations((locs) =>
+                    locs.map((l) => ({
+                      ...l,
+                      zone: next[l.id] || l.zone || "Main Floor",
+                    }))
+                  );
+                  return next;
+                });
+              }
+              if (Array.isArray(parsedBg?.zones)) {
+                const cleanZ = parsedBg.zones.map((z: any) => String(z || "").trim()).filter(Boolean);
+                setRestaurantZonesList(cleanZ);
+                if (typeof window !== "undefined") {
+                  try {
+                    localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(cleanZ));
+                  } catch {}
+                }
+              }
+            } catch {}
           }
         }
       )
       .on("broadcast", { event: "config_updated" }, (payload: any) => {
         if (payload?.payload?.config) {
-          const cfg = payload.payload.config;
-          setTaxSettings(cfg.taxSettings);
-          setQrOrderMode(cfg.qrOrderMode);
-          setPaperWidth(cfg.paperWidth);
-          setPrintCopies(cfg.printCopies);
-          setAutoPrintOnSettle(cfg.autoPrintOnSettle);
-          saveRestaurantConfig(cfg, restaurantId);
+          applyRealtimeConfig(payload.payload.config);
         }
       })
       .subscribe();
@@ -1033,13 +1319,7 @@ export default function PosPage() {
       .channel("restaurant_config_global")
       .on("broadcast", { event: "config_updated" }, (payload: any) => {
         if (payload?.payload?.config && (!payload.payload.restaurantId || payload.payload.restaurantId === restaurantId)) {
-          const cfg = payload.payload.config;
-          setTaxSettings(cfg.taxSettings);
-          setQrOrderMode(cfg.qrOrderMode);
-          setPaperWidth(cfg.paperWidth);
-          setPrintCopies(cfg.printCopies);
-          setAutoPrintOnSettle(cfg.autoPrintOnSettle);
-          saveRestaurantConfig(cfg, restaurantId);
+          applyRealtimeConfig(payload.payload.config);
         }
       })
       .subscribe();
@@ -1048,13 +1328,7 @@ export default function PosPage() {
       .channel(`restaurant_config_${restaurantId}`)
       .on("broadcast", { event: "config_updated" }, (payload: any) => {
         if (payload?.payload?.config) {
-          const cfg = payload.payload.config;
-          setTaxSettings(cfg.taxSettings);
-          setQrOrderMode(cfg.qrOrderMode);
-          setPaperWidth(cfg.paperWidth);
-          setPrintCopies(cfg.printCopies);
-          setAutoPrintOnSettle(cfg.autoPrintOnSettle);
-          saveRestaurantConfig(cfg, restaurantId);
+          applyRealtimeConfig(payload.payload.config);
         }
       })
       .subscribe();
@@ -1256,8 +1530,15 @@ export default function PosPage() {
       }
     });
 
-    // Check if table's active orders are paid
+    // Sort rounds descending (latest round on top) & check if table's active orders are paid
     map.forEach((session) => {
+      if (session.rounds.length > 1) {
+        session.rounds.sort(
+          (a, b) =>
+            b.roundNumber - a.roundNumber ||
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+      }
       if (session.orders.length > 0) {
         session.isPaid = session.orders.every((o) => o.payment_status === "PAID");
       }
@@ -1287,16 +1568,32 @@ export default function PosPage() {
     return { occupied, vacant, billed, totalRevenue, totalTables: locations.length };
   }, [tableSessionMap, locations]);
 
-  // Distinct Zones
+  // Distinct zones that actually contain tables (no empty-zone segregation when only 1 active zone exists)
   const allZones = useMemo(() => {
-    const zoneSet = new Set<string>();
+    const activeSet = new Set<string>();
     locations.forEach((l) => {
-      const z = tableZones[l.id] || l.zone;
-      if (z && z.trim()) zoneSet.add(z.trim());
+      const z = (tableZones[l.id] || l.zone || "Main Floor").trim() || "Main Floor";
+      activeSet.add(z);
     });
-    if (zoneSet.size === 0) zoneSet.add("Main Floor");
-    return Array.from(zoneSet);
-  }, [locations, tableZones]);
+    if (activeSet.size === 0) return ["Main Floor"];
+    const ordered: string[] = [];
+    restaurantZonesList.forEach((z) => {
+      const clean = z.trim();
+      if (clean && activeSet.has(clean) && !ordered.includes(clean)) {
+        ordered.push(clean);
+      }
+    });
+    activeSet.forEach((z) => {
+      if (!ordered.includes(z)) ordered.push(z);
+    });
+    return ordered;
+  }, [locations, tableZones, restaurantZonesList]);
+
+  useEffect(() => {
+    if (selectedZone !== "ALL" && !allZones.includes(selectedZone)) {
+      setSelectedZone("ALL");
+    }
+  }, [allZones, selectedZone]);
 
   // Selected Table Session
   const activeSession = useMemo(() => {
@@ -1391,7 +1688,7 @@ export default function PosPage() {
     setDishSearchQuery("");
   }, [activeTableModal]);
 
-  /* ─── 3. Menu Categories & Filter ───────────────────────────────── */
+  /* ─── 3. Menu Categories, Short Codes & Filter ───────────────────── */
   const drawerCategories = useMemo(() => {
     const set = new Set<string>();
     menuItems.forEach((m) => {
@@ -1400,19 +1697,163 @@ export default function PosPage() {
     return ["ALL", ...Array.from(set)];
   }, [menuItems]);
 
+  const menuShortCodes = useMemo(() => {
+    const map = new Map<string, { code: string; indexNum: number; acronym: string }>();
+    menuItems.forEach((m, idx) => {
+      const customMatch = (m.description || "").match(/\[CODE:([a-zA-Z0-9_-]{1,10})\]/i);
+      const words = (m.name || "")
+        .replace(/[^a-zA-Z0-9\s]/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const acronym = (
+        words.length >= 2
+          ? words.slice(0, 3).map((w) => w[0]).join("")
+          : (words[0] || "").slice(0, 3)
+      ).toUpperCase();
+      map.set(m.id, {
+        code: customMatch ? customMatch[1].toUpperCase() : acronym,
+        indexNum: idx + 1,
+        acronym,
+      });
+    });
+    return map;
+  }, [menuItems]);
+
+  const parseQuickBillQuery = (raw: string): { qty: number; query: string } => {
+    const trimmed = raw.trim();
+    const qtyMatch = trimmed.match(/^(\d{1,2})\s*(?:[*xX]|\s+)\s*(.+)$/);
+    if (qtyMatch) {
+      return {
+        qty: Math.max(1, Math.min(99, parseInt(qtyMatch[1], 10))),
+        query: qtyMatch[2].trim(),
+      };
+    }
+    return { qty: 1, query: trimmed };
+  };
+
   const filteredCatalog = useMemo(() => {
+    const { query } = parseQuickBillQuery(dishSearchQuery);
+    const q = query.toLowerCase().trim();
     return menuItems.filter((m) => {
+      if (terminalMode !== "TAKEAWAY" && dineInVegOnly && !m.is_veg) return false;
       const matchCat =
         selectedDrawerCat === "ALL" ||
         m.category.toLowerCase() === selectedDrawerCat.toLowerCase();
-      const q = dishSearchQuery.toLowerCase().trim();
+      if (!q) return matchCat;
+      const meta = menuShortCodes.get(m.id);
       const matchSearch =
-        !q ||
         m.name.toLowerCase().includes(q) ||
-        m.category.toLowerCase().includes(q);
+        m.category.toLowerCase().includes(q) ||
+        (meta &&
+          (meta.code.toLowerCase() === q ||
+            meta.acronym.toLowerCase() === q ||
+            String(meta.indexNum) === q.replace(/^#/, "")));
       return matchCat && matchSearch;
     });
-  }, [menuItems, selectedDrawerCat, dishSearchQuery]);
+  }, [menuItems, menuShortCodes, selectedDrawerCat, dishSearchQuery, terminalMode, dineInVegOnly]);
+
+  const handleQuickAddQty = (dish: MenuItem, qty: number, targetMode: "TAKEAWAY" | "DINE_IN" = terminalMode) => {
+    const safeQty = Math.max(1, Math.min(99, qty));
+    const hasPortions = Boolean(
+      dish.variantsConfig?.hasPortions &&
+      dish.variantsConfig.portions &&
+      dish.variantsConfig.portions.length > 0
+    );
+    const defaultPortion = hasPortions
+      ? dish.variantsConfig!.portions.find((p) => p.isDefault) || dish.variantsConfig!.portions[0]
+      : null;
+
+    const entryId = defaultPortion ? `${dish.id}_${defaultPortion.name}` : dish.id;
+    const displayName = defaultPortion && defaultPortion.name.toLowerCase() !== "full"
+      ? `${dish.name} (${defaultPortion.name})`
+      : dish.name;
+    const unitPrice = defaultPortion ? defaultPortion.price : dish.base_price;
+
+    const applyUpdate = (prev: NewStaffItem[]) => {
+      const idx = prev.findIndex(
+        (it) => it.id === entryId && (!it.notes || it.notes === "")
+      );
+      if (idx >= 0) {
+        return prev.map((it, i) => (i === idx ? { ...it, quantity: it.quantity + safeQty } : it));
+      }
+      return [
+        ...prev,
+        {
+          id: entryId,
+          dishId: dish.id,
+          name: displayName,
+          portionName: defaultPortion?.name,
+          price: unitPrice,
+          quantity: safeQty,
+          isVeg: dish.is_veg,
+          category: dish.category,
+          notes: "",
+        },
+      ];
+    };
+
+    if (targetMode === "TAKEAWAY") {
+      setTakeawayCart(applyUpdate);
+    } else {
+      setManualCart(applyUpdate);
+    }
+    showToast(`Added ${safeQty}× ${displayName}`);
+  };
+
+  const handleCatalogSearchEnter = (targetMode: "TAKEAWAY" | "DINE_IN" = terminalMode) => {
+    if (!dishSearchQuery.trim()) return;
+    const { qty, query } = parseQuickBillQuery(dishSearchQuery);
+    const qLower = query.toLowerCase().replace(/^#/, "");
+    if (!qLower) return;
+
+    const exactCodeMatch = menuItems.find((m) => {
+      const meta = menuShortCodes.get(m.id);
+      return meta && (meta.code.toLowerCase() === qLower || String(meta.indexNum) === qLower);
+    });
+    const exactAcronymMatch = !exactCodeMatch
+      ? menuItems.find((m) => menuShortCodes.get(m.id)?.acronym.toLowerCase() === qLower)
+      : undefined;
+    const targetDish = exactCodeMatch || exactAcronymMatch || filteredCatalog[0];
+    if (!targetDish) {
+      showToast(`No dish found matching "${query}"`);
+      return;
+    }
+    handleQuickAddQty(targetDish, qty, targetMode);
+    setDishSearchQuery("");
+  };
+
+  const handleTakeawaySearchEnter = () => handleCatalogSearchEnter("TAKEAWAY");
+
+  const handleUpdateManualItemNote = (id: string, notes: string) => {
+    setManualCart((prev) => prev.map((it) => (it.id === id ? { ...it, notes } : it)));
+  };
+
+  const handleRepeatFiredItem = (firedItem: { name: string; price: number; notes?: string; rawItem?: any }) => {
+    const matched = menuItems.find((m) => m.name.toLowerCase() === firedItem.name.toLowerCase());
+    const dishId = matched?.id || String(firedItem.rawItem?.item?.id || firedItem.rawItem?.id || firedItem.name);
+    const entryId = `${dishId}_repeat_${firedItem.price}`;
+    setManualCart((prev) => {
+      const idx = prev.findIndex((it) => it.id === entryId && (it.notes || "") === (firedItem.notes || ""));
+      if (idx >= 0) {
+        return prev.map((it, i) => (i === idx ? { ...it, quantity: it.quantity + 1 } : it));
+      }
+      return [
+        ...prev,
+        {
+          id: entryId,
+          dishId,
+          name: firedItem.name,
+          price: firedItem.price,
+          quantity: 1,
+          isVeg: matched?.is_veg ?? true,
+          category: matched?.category || firedItem.rawItem?.item?.category || "General",
+          notes: firedItem.notes || "",
+        },
+      ];
+    });
+    showToast(`Staged +1 ${firedItem.name} in Unfired Round`);
+  };
 
   /* ─── 4. Quick Punching (Inline Portions & Base Dish) ───────────── */
   const handleQuickAddPortion = (dish: MenuItem, portion: PortionOption) => {
@@ -1946,6 +2387,7 @@ export default function PosPage() {
   }, [activeSession, manualCart]);
 
   const effectiveDiscount = useMemo(() => {
+    if (isComplimentaryNC) return subtotal;
     if (customDiscountRupees) {
       const val = parseFloat(customDiscountRupees);
       return isNaN(val) ? 0 : Math.min(val, subtotal);
@@ -1954,16 +2396,28 @@ export default function PosPage() {
       return (subtotal * discountPercent) / 100;
     }
     return 0;
-  }, [subtotal, discountPercent, customDiscountRupees]);
+  }, [subtotal, discountPercent, customDiscountRupees, isComplimentaryNC]);
+
+  const effectiveDineInTaxSettings = useMemo(() => {
+    if (!waiveServiceCharge) return taxSettings;
+    return { ...taxSettings, serviceChargeEnabled: false };
+  }, [taxSettings, waiveServiceCharge]);
 
   const dineInBillCalc: BillTaxCalculation = useMemo(() => {
     return calculateBillTaxes({
       subtotal,
       discountAmount: effectiveDiscount,
       isDineIn: true,
-      settings: taxSettings,
+      settings: effectiveDineInTaxSettings,
     });
-  }, [subtotal, effectiveDiscount, taxSettings]);
+  }, [subtotal, effectiveDiscount, effectiveDineInTaxSettings]);
+
+  const dineInCashChangeDue = useMemo(() => {
+    if (dineInPaymentMethod !== "CASH") return null;
+    const tendered = parseFloat(dineInCashTender);
+    if (isNaN(tendered) || tendered <= 0) return null;
+    return Math.round(tendered - dineInBillCalc.grandTotal);
+  }, [dineInPaymentMethod, dineInCashTender, dineInBillCalc.grandTotal]);
 
   const {
     taxableAmount,
@@ -1978,12 +2432,14 @@ export default function PosPage() {
 
   /* ─── 7. Fire Round / Send KOT to Kitchen ───────────────────────── */
   const handleSendManualKOT = async () => {
+    if (manualKotLockRef.current) return;
     if (manualCart.length === 0) return;
     if (!activeTableModal) {
       showToast("Please select a table first");
       return;
     }
 
+    manualKotLockRef.current = true;
     setIsSubmitting(true);
     try {
       const itemsPayload = manualCart.map((c) => ({
@@ -2003,11 +2459,17 @@ export default function PosPage() {
 
       const roundNum = (activeSession?.rounds.length || 0) + 1;
       const noteParts: string[] = [`[POS Fired Round #${roundNum}]`];
+      if (kitchenRoutingMode === "KOT_ONLY") {
+        noteParts.push("[KDS_SKIP]");
+      }
       if (activeTableId) {
         noteParts.push(`[tid:${activeTableId}]`);
       }
       if (currentTablePin && currentTablePin !== "----") {
         noteParts.push(`[PIN:${currentTablePin}]`);
+      }
+      if (roundNum === 1 && dineInPax > 0) {
+        noteParts.push(`[Pax:${dineInPax}]`);
       }
       if (batchNote.trim()) noteParts.push(batchNote.trim());
       const fullNote = noteParts.join(" ");
@@ -2054,25 +2516,27 @@ export default function PosPage() {
       };
       setPrintChit(kotData);
 
-      void printThermalChit({
-        restaurantName,
-        restaurantAddress,
-        type: 'KOT',
-        tableName: activeTableModal,
-        orderType: 'DINE_IN',
-        orderNumber: roundNum,
-        timestamp: kotData.time,
-        items: kotData.items.map(it => ({ 
-          name: it.name, 
-          quantity: it.quantity, 
-          notes: it.notes,
-          category: (it as any).category || 'General',
-        })),
-      }, {
-        fallbackCallback: () => {
-          setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
-        }
-      });
+      if (kitchenRoutingMode !== "KDS_ONLY") {
+        void printThermalChit({
+          restaurantName,
+          restaurantAddress,
+          type: 'KOT',
+          tableName: activeTableModal,
+          orderType: 'DINE_IN',
+          orderNumber: roundNum,
+          timestamp: kotData.time,
+          items: kotData.items.map(it => ({ 
+            name: it.name, 
+            quantity: it.quantity, 
+            notes: it.notes,
+            category: (it as any).category || 'General',
+          })),
+        }, {
+          fallbackCallback: () => {
+            setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
+          }
+        });
+      }
 
       showToast(`${activeTableModal}: Round #${roundNum} fired to kitchen`);
       setManualCart([]);
@@ -2109,26 +2573,127 @@ export default function PosPage() {
               );
             } else {
               console.error("[POS] Supabase order insert error:", error);
+              OfflineSyncEngine.triggerSync();
             }
           } catch (netErr) {
             console.warn("[POS] Fired KOT offline, queued in SQLite:", netErr);
+            OfflineSyncEngine.triggerSync();
           }
+        } else {
+          OfflineSyncEngine.triggerSync();
         }
-        OfflineSyncEngine.triggerSync();
       })();
     } catch (err: any) {
       showToast("Failed to fire KOT: " + (err.message || "Network Error"));
       setIsSubmitting(false);
+    } finally {
+      manualKotLockRef.current = false;
     }
   };
 
-  /* ─── 8. TWO-STAGE PAYMENT / SETTLE WORKFLOW ─────────────────────── */
-  // STEP 1: PAYMENT COLLECTED (Triggers Thank You page on customer phone immediately)
+  /* ─── 8. DINE-IN SETTLEMENT (1-CLICK FREE OR 2-STEP PAID → CLEAR) ─── */
+  const broadcastTableSettlement = (
+    restId: string | null,
+    tableName: string,
+    mode: "PAID_SEATED" | "FREE_TABLE",
+    meta?: { payerName?: string; payerPhone?: string; tenderMethod?: string }
+  ) => {
+    if (!restId || !tableName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    try {
+      const cleanTable = tableName.toLowerCase().trim().replace(/[^a-z0-9]/g, "");
+      const normTable = normalizeTableIdentifier(tableName);
+      const targets = Array.from(
+        new Set([
+          `table_session_${restId}_${cleanTable}`,
+          `table_session_${restId}_${normTable}`,
+          `table_session_${restId}_${encodeURIComponent(tableName)}`,
+        ])
+      );
+      targets.forEach((chName) => {
+        const ch = supabase.channel(chName);
+        ch.subscribe((status: string) => {
+          if (status === "SUBSCRIBED") {
+            ch.send({
+              type: "broadcast",
+              event: "payment_confirmed",
+              payload: {
+                tableName,
+                action: "payment_confirmed",
+                payerPhone: meta?.payerPhone || "",
+                payerName: meta?.payerName || "",
+                tenderMethod: meta?.tenderMethod || "COUNTER",
+                settledAt: Date.now(),
+              },
+            });
+            if (mode === "FREE_TABLE") {
+              ch.send({
+                type: "broadcast",
+                event: "table_cleared",
+                payload: {
+                  tableName,
+                  action: "settled",
+                  payerPhone: meta?.payerPhone || "",
+                  payerName: meta?.payerName || "",
+                  tenderMethod: meta?.tenderMethod || "COUNTER",
+                  clearedAt: Date.now(),
+                },
+              });
+              ch.send({
+                type: "broadcast",
+                event: "pin_changed",
+                payload: { tableName, action: "table_cleared", timestamp: Date.now() },
+              });
+            }
+            setTimeout(() => supabase.removeChannel(ch), 1500);
+          }
+        });
+      });
+    } catch (bErr) {
+      console.warn("[POS] Broadcast settlement notice:", bErr);
+    }
+  };
+
+  // STEP 1 (OR 1-CLICK SETTLE): Collect payment — immediately frees table by default, or keeps table Green Paid if keepTableSeatedAfterPay is checked
   const handlePaymentCollected = async () => {
     if (!activeTableModal || subtotal === 0) {
       showToast("No active bill to collect payment for");
       return;
     }
+    if (manualCart.length > 0) {
+      showToast("Fire the unfired round to kitchen before collecting payment");
+      return;
+    }
+    if (activeSession?.rounds.some((r) => r.status === "NEW")) {
+      showToast("Confirm or decline the pending round before collecting payment");
+      return;
+    }
+
+    const totalDue = grandTotal;
+    const isNc = isComplimentaryNC || totalDue === 0;
+    const payMethodSnap = isNc ? "NC" : dineInPaymentMethod;
+    const shouldKeepSeated = keepTableSeatedAfterPay;
+    const targetOrderStatus = shouldKeepSeated ? "SERVED" : "COMPLETED";
+
+    let splitCashNum = 0;
+    let splitUpiNum = 0;
+    if (!isNc && payMethodSnap === "SPLIT") {
+      splitCashNum = Math.round(Number(dineInSplitCash) || 0);
+      splitUpiNum = Math.max(0, totalDue - splitCashNum);
+      if (splitCashNum <= 0 || splitCashNum >= totalDue) {
+        showToast(`Enter Cash split between ₹1 and ₹${totalDue - 1}`);
+        return;
+      }
+    }
+
+    const tenderNum = Number(dineInCashTender);
+    const tenderSnap =
+      !isNc && payMethodSnap === "CASH" && dineInCashTender && !isNaN(tenderNum) && tenderNum > 0
+        ? tenderNum
+        : undefined;
+    const changeSnap =
+      !isNc && payMethodSnap === "CASH" && dineInCashChangeDue !== null && dineInCashChangeDue > 0
+        ? dineInCashChangeDue
+        : undefined;
 
     const tableSnapshot = activeTableModal;
     const tableIdSnapshot = activeTableId;
@@ -2138,10 +2703,18 @@ export default function PosPage() {
     const custPhoneSnapshot = manualCustomerPhone.trim() || activeSession?.customerPhone || "";
     const stagedCartSnapshot = [...manualCart];
     const discSnap = effectiveDiscount;
+    const grandTotalSnap = totalDue;
     const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
     const orderIds = nonCancelledOrders.map((o) => o.id);
     const idSet = new Set(orderIds);
     const allItemsForArchive = (activeSession?.orders || []).flatMap((o: any) => o.items_json || []);
+
+    const extraNoteTags: string[] = [];
+    if (isNc) extraNoteTags.push("[COMPLIMENTARY_NC]");
+    if (waiveServiceCharge) extraNoteTags.push("[SVC_WAIVED]");
+    if (!isNc && payMethodSnap === "SPLIT") extraNoteTags.push(`[Split: Cash ₹${splitCashNum} + UPI ₹${splitUpiNum}]`);
+    if (tenderSnap && changeSnap !== undefined) extraNoteTags.push(`[Tender: ₹${tenderSnap}, Change: ₹${changeSnap}]`);
+    const extraTagsStr = extraNoteTags.join(" ");
 
     let localManualOrder: OrderRecord | null = null;
     if (stagedCartSnapshot.length > 0) {
@@ -2164,11 +2737,11 @@ export default function PosPage() {
         customer_phone: custPhoneSnapshot || undefined,
         total: netManualTotal,
         items_json: unsavedPayload,
-        status: "COMPLETED",
+        status: targetOrderStatus,
         payment_status: "PAID",
-        payment_method: "COUNTER",
+        payment_method: payMethodSnap,
         created_at: new Date().toISOString(),
-        note: `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]${discTag}`,
+        note: `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]${discTag}${extraTagsStr ? ` ${extraTagsStr}` : ""}`,
       };
       allItemsForArchive.push(...unsavedPayload);
     }
@@ -2190,30 +2763,83 @@ export default function PosPage() {
     ];
 
     // 2. INSTANT 0ms OPTIMISTIC STATE UPDATE
-    setActiveOrders((prev) => {
-      const updated = prev.map((o) =>
-        idSet.has(o.id) ? { ...o, payment_status: "PAID" as const, payment_method: "COUNTER" } : o
-      );
-      if (localManualOrder && !updated.some((o) => o.id === localManualOrder!.id)) {
-        updated.push(localManualOrder);
+    if (shouldKeepSeated) {
+      setActiveOrders((prev) => {
+        const updated = prev.map((o) =>
+          idSet.has(o.id)
+            ? {
+                ...o,
+                status: o.status === "NEW" ? ("SERVED" as const) : o.status,
+                payment_status: "PAID" as const,
+                payment_method: payMethodSnap,
+              }
+            : o
+        );
+        if (localManualOrder && !updated.some((o) => o.id === localManualOrder!.id)) {
+          updated.push(localManualOrder);
+        }
+        return updated;
+      });
+      if (stagedCartSnapshot.length > 0) {
+        setManualCart([]);
       }
-      return updated;
-    });
-    if (stagedCartSnapshot.length > 0) {
+      showToast(`${tableSnapshot}: ${payMethodSnap} ₹${grandTotalSnap} collected. Table kept Paid (Guest Seated).`);
+    } else {
+      if (orderIds.length > 0) {
+        setAcknowledgedOrderIds((prev) => {
+          const next = new Set(prev);
+          orderIds.forEach((id) => next.delete(id));
+          if (typeof window !== "undefined") {
+            try {
+              localStorage.setItem("tabletapy_pos_ack_orders", JSON.stringify(Array.from(next)));
+            } catch {}
+          }
+          return next;
+        });
+      }
+      setActiveOrders((prev) => prev.filter((o) => !idSet.has(o.id)));
+      const archiveRows = [
+        ...nonCancelledOrders.map((o) => ({
+          ...o,
+          status: "COMPLETED" as const,
+          payment_status: "PAID" as const,
+          payment_method: payMethodSnap,
+        })),
+        ...(localManualOrder ? [localManualOrder] : []),
+      ].sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+      if (archiveRows.length > 0) {
+        const archiveIdSet = new Set(archiveRows.map((r) => r.id));
+        setPastOrdersHistory((prev) =>
+          [...archiveRows, ...prev.filter((p) => !archiveIdSet.has(p.id))].sort(
+            (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+          )
+        );
+      }
+      setActiveTableModal(null);
       setManualCart([]);
+      setBatchNote("");
+      showToast(`${tableSnapshot}: ${payMethodSnap} ₹${grandTotalSnap} collected & table is now Free!`);
     }
 
-    showToast(`${tableSnapshot}: Payment collected! Thank you page shown on customer's phone.`);
+    const printerPaymentLabel = isNc
+      ? "COMPLIMENTARY (NC)"
+      : payMethodSnap === "SPLIT"
+        ? `SPLIT (Cash Rs ${splitCashNum} + UPI Rs ${splitUpiNum})`
+        : payMethodSnap;
+
     if (autoPrintOnSettle) {
       handlePrintGuestBill({
         tableName: tableSnapshot,
         items: billSnapshotItems,
-        paymentMode: "CASH",
+        paymentMode: printerPaymentLabel,
+        amountReceived: tenderSnap,
+        changeDue: changeSnap,
       });
     }
     setIsSubmitting(false);
 
-    // 2. Background SQLite + Cloud Sync (Non-blocking)
+    // 3. Background SQLite + Cloud Sync + Realtime QR Notification (Non-blocking)
     void (async () => {
       try {
         const sqlitePromises: Promise<any>[] = [];
@@ -2238,9 +2864,9 @@ export default function PosPage() {
               customer_phone: ord.customer_phone,
               total: ord.total,
               items_json: ord.items_json,
-              status: ord.status || "COMPLETED",
+              status: shouldKeepSeated ? (ord.status === "NEW" ? "SERVED" : ord.status || "SERVED") : "COMPLETED",
               payment_status: "PAID",
-              payment_method: "COUNTER",
+              payment_method: payMethodSnap,
               created_at: ord.created_at || new Date().toISOString(),
               synced: 0,
             }).catch(() => {})
@@ -2256,8 +2882,8 @@ export default function PosPage() {
             order_type: "DINE_IN",
             customer_name: custNameSnapshot,
             customer_phone: custPhoneSnapshot,
-            total_amount: subtotal || 0,
-            payment_mode: "COUNTER",
+            total_amount: grandTotalSnap || 0,
+            payment_mode: payMethodSnap,
             payment_status: "PAID",
             items_json: allItemsForArchive,
             created_at: new Date().toISOString(),
@@ -2274,9 +2900,9 @@ export default function PosPage() {
               restaurant_id: restIdSnapshot,
               table_no: localManualOrder.table_no,
               total: localManualOrder.total,
-              status: "COMPLETED",
+              status: targetOrderStatus,
               payment_status: "PAID",
-              payment_method: "COUNTER",
+              payment_method: payMethodSnap,
               customer_name: localManualOrder.customer_name,
               customer_phone: localManualOrder.customer_phone || null,
               items_json: localManualOrder.items_json,
@@ -2286,16 +2912,40 @@ export default function PosPage() {
           }
 
           if (orderIds.length > 0) {
-            const { error: updErr } = await supabase
-              .from("orders")
-              .update({ payment_status: "PAID", payment_method: "COUNTER" })
-              .in("id", orderIds);
+            let updErr: any = null;
+            if (shouldKeepSeated) {
+              // Promote any NEW orders to SERVED while leaving PREPARING/SERVED intact so floor stays Green Paid
+              const newIds = nonCancelledOrders.filter((o) => o.status === "NEW").map((o) => o.id);
+              const existingIds = nonCancelledOrders.filter((o) => o.status !== "NEW").map((o) => o.id);
+              if (newIds.length > 0) {
+                const res1 = await supabase
+                  .from("orders")
+                  .update({ status: "SERVED", payment_status: "PAID", payment_method: payMethodSnap })
+                  .in("id", newIds);
+                if (res1.error) updErr = res1.error;
+              }
+              if (existingIds.length > 0) {
+                const res2 = await supabase
+                  .from("orders")
+                  .update({ payment_status: "PAID", payment_method: payMethodSnap })
+                  .in("id", existingIds);
+                if (res2.error) updErr = res2.error;
+              }
+            } else {
+              const res = await supabase
+                .from("orders")
+                .update({ status: "COMPLETED", payment_status: "PAID", payment_method: payMethodSnap })
+                .in("id", orderIds);
+              updErr = res.error;
+            }
 
-            // Persist Dine-In discount metadata & adjusted total on lead order if discounted
-            if (!updErr && discSnap > 0 && nonCancelledOrders[0]?.id) {
+            // Persist Dine-In discount / split / comp metadata on lead order
+            if (!updErr && (discSnap > 0 || extraTagsStr) && nonCancelledOrders[0]?.id) {
               const leadOrd = nonCancelledOrders[0];
-              const nextLeadNote = [leadOrd.note, `[Discount: ₹${discSnap.toFixed(0)}]`].filter(Boolean).join(" ").trim();
-              const nextLeadTotal = Math.max(0, Number(leadOrd.total || 0) - discSnap);
+              const discPart = discSnap > 0 ? `[Discount: ₹${discSnap.toFixed(0)}]` : "";
+              const nextLeadNote = [leadOrd.note, discPart, extraTagsStr].filter(Boolean).join(" ").trim();
+              const nextLeadTotal =
+                discSnap > 0 ? Math.max(0, Number(leadOrd.total || 0) - discSnap) : Number(leadOrd.total || 0);
               await supabase
                 .from("orders")
                 .update({ note: nextLeadNote, total: nextLeadTotal })
@@ -2307,19 +2957,26 @@ export default function PosPage() {
             }
           }
 
+          broadcastTableSettlement(
+            restIdSnapshot,
+            tableSnapshot,
+            shouldKeepSeated ? "PAID_SEATED" : "FREE_TABLE",
+            { payerName: custNameSnapshot, payerPhone: custPhoneSnapshot, tenderMethod: payMethodSnap }
+          );
+
           if (discSnap > 0 && restIdSnapshot) {
             void logOrderAuditEvent(supabase, {
               restaurantId: restIdSnapshot,
               orderId: nonCancelledOrders[0]?.id || localManualOrder?.id || null,
               tableNo: tableSnapshot,
               eventType: "DISCOUNT_APPLIED",
-              itemName: "Dine-In Bill Discount",
+              itemName: isNc ? "Complimentary / No Charge (NC)" : "Dine-In Bill Discount",
               quantity: 1,
               amount: discSnap,
               actorName: "POS Counter",
               actorRole: "CASHIER",
-              reason: `Applied during Dine-In settlement`,
-              metadata: { source: "POS_TERMINAL" },
+              reason: isNc ? "Marked Complimentary (100% NC) during settlement" : "Applied during Dine-In settlement",
+              metadata: { source: "POS_TERMINAL", isComplimentaryNC: isNc },
             });
           }
         }
@@ -2334,7 +2991,7 @@ export default function PosPage() {
     })();
   };
 
-  // STEP 2: SETTLE (Guests have vacated table -> frees table & cycles PIN for next party)
+  // STEP 2: CLEAR & FREE TABLE (Used when guests paid earlier / via QR while seated and now walk out)
   const handleSettleAndFreeTable = async () => {
     if (!activeTableModal) return;
 
@@ -2342,8 +2999,10 @@ export default function PosPage() {
     const nonCancelledOrders = (activeSession?.orders || []).filter((o) => o.status !== "CANCELLED");
     const orderIds = nonCancelledOrders.map((o) => o.id);
     const idSet = new Set(orderIds);
+    const payerName = activeSession?.customerName || manualCustomerName.trim() || "Dine-in Guest";
+    const payerPhone = activeSession?.customerPhone || manualCustomerPhone.trim() || "";
+    const tenderMethod = nonCancelledOrders[0]?.payment_method || dineInPaymentMethod || "COUNTER";
 
-    // 1. Clean up acknowledged orders for settled orders
     if (orderIds.length > 0) {
       setAcknowledgedOrderIds((prev) => {
         const next = new Set(prev);
@@ -2357,15 +3016,28 @@ export default function PosPage() {
       });
     }
 
-    // 2. INSTANT 0ms OPTIMISTIC UI CLEAR — Modal closes immediately, table returns to Vacant
     setActiveOrders((prev) => prev.filter((o) => !idSet.has(o.id)));
-    showToast(`${settledTableName} has been settled and is now vacant. PIN cycled for next party.`);
+    if (nonCancelledOrders.length > 0) {
+      const settledRecords = nonCancelledOrders
+        .map((o) => ({
+          ...o,
+          status: "COMPLETED",
+          payment_status: "PAID",
+          payment_method: o.payment_method || "COUNTER",
+        }))
+        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+      setPastOrdersHistory((prev) =>
+        [...settledRecords, ...prev.filter((p) => !idSet.has(p.id))].sort(
+          (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+        )
+      );
+    }
+    showToast(`${settledTableName} cleared & is now Free. PIN cycled for next party.`);
     setActiveTableModal(null);
     setManualCart([]);
     setBatchNote("");
     setIsSubmitting(false);
 
-    // 3. Background SQLite + Cloud sync (Non-blocking)
     if (orderIds.length > 0) {
       void (async () => {
         try {
@@ -2399,6 +3071,11 @@ export default function PosPage() {
             if (!error) {
               await Promise.all(orderIds.map((oId) => LocalSqliteStore.markOrderSynced(oId)));
             }
+            broadcastTableSettlement(restaurantId, settledTableName, "FREE_TABLE", {
+              payerName,
+              payerPhone,
+              tenderMethod,
+            });
           }
         } catch (netErr) {
           console.warn("[POS] Settle table background sync deferred:", netErr);
@@ -2412,46 +3089,121 @@ export default function PosPage() {
     }
   };
 
-  const handleApproveOrder = async (orderId: string) => {
-    const targetOrd = activeOrders.find((o) => o.id === orderId);
-    // 1. Instant 0ms optimistic update
-    setActiveOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, status: "PREPARING" } : o))
-    );
-    showToast("Order approved & fired to kitchen!");
+  const triggerPosKotPrintForOrder = (
+    targetOrd: OrderRecord,
+    options?: { allowBrowserFallback?: boolean; roundNumber?: number }
+  ) => {
+    if (!targetOrd?.id || printedKotOrderIdsRef.current.has(targetOrd.id)) return;
 
-    // Auto-print Kitchen KOT when enabled
-    const autoKot = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
-    if (targetOrd && autoKot && hasConfiguredKotPrinter()) {
-      const kotItems = (targetOrd.items_json || []).map((it: any) => {
-        const itemName = it.item?.name || it.name || "Item";
-        const itemCat = it.item?.category || it.category || menuItems.find(m => m.name === itemName)?.category || "General";
-        return {
-          name: itemName,
-          quantity: it.quantity || 1,
-          notes: it.notes || it.item?.notes,
-          category: itemCat,
-        };
+    const { restaurantName: rName, restaurantAddress: rAddr, kitchenRoutingMode: kMode, menuItems: mItems } =
+      kotPrintContextRef.current;
+    if (kMode === "KDS_ONLY") return;
+
+    const isDirectConfirm = Boolean(options?.allowBrowserFallback);
+    const autoKot =
+      typeof window !== "undefined" ? localStorage.getItem("tabletapy_auto_kot_print") !== "false" : true;
+    const hasHwPrinter = hasConfiguredKotPrinter();
+
+    // Background remote approvals only print automatically when auto-KOT + hardware printer are configured
+    if (!isDirectConfirm && (!autoKot || !hasHwPrinter)) return;
+    // Direct Confirm click skips KOT print only if operator explicitly turned off auto-KOT AND has no printer configured?
+    // Wait: user requested clicking Confirm prints KOT at the same time, then switches Confirm -> KOT button.
+    const kotItems = (targetOrd.items_json || []).map((it: any) => {
+      const itemName = it.item?.name || it.name || "Item";
+      const itemCat =
+        it.item?.category || it.category || mItems.find((m) => m.name === itemName)?.category || "General";
+      return {
+        name: itemName,
+        quantity: it.quantity || 1,
+        notes: it.notes || it.item?.notes,
+        category: itemCat,
+      };
+    });
+    if (kotItems.length === 0) return;
+
+    printedKotOrderIdsRef.current.add(targetOrd.id);
+    const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const kotNumber = options?.roundNumber ?? targetOrd.id.slice(0, 6).toUpperCase();
+
+    if (isDirectConfirm) {
+      setPrintChit({
+        type: "KOT",
+        mode: "DINE_IN",
+        tableOrToken: targetOrd.table_no,
+        kotNumber: typeof options?.roundNumber === "number" ? options.roundNumber : undefined,
+        customerName: targetOrd.customer_name || undefined,
+        customerPhone: targetOrd.customer_phone || undefined,
+        items: kotItems,
+        time: timeStr,
       });
-      if (kotItems.length > 0) {
-        void printThermalChit({
-          restaurantName,
-          restaurantAddress,
-          type: 'KOT',
-          tableName: targetOrd.table_no,
-          orderType: 'DINE_IN',
-          orderNumber: targetOrd.id.slice(0, 6).toUpperCase(),
-          customerName: targetOrd.customer_name || undefined,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          items: kotItems,
-        });
-      }
     }
 
-    // 2. Background SQLite + Supabase update
-    void (async () => {
-      try {
-        if (targetOrd && restaurantId) {
+    void printThermalChit(
+      {
+        restaurantName: rName,
+        restaurantAddress: rAddr,
+        type: "KOT",
+        tableName: targetOrd.table_no,
+        orderType: "DINE_IN",
+        orderNumber: kotNumber,
+        customerName: targetOrd.customer_name || undefined,
+        timestamp: timeStr,
+        items: kotItems,
+      },
+      isDirectConfirm
+        ? {
+            fallbackCallback: () => {
+              setTimeout(() => {
+                if (typeof window !== "undefined") window.print();
+              }, 100);
+            },
+          }
+        : undefined
+    );
+  };
+
+  const handleApproveOrder = async (orderId: string, roundNumber?: number) => {
+    if (approvingOrderIdsRef.current.has(orderId)) return;
+    const targetOrd = activeOrders.find((o) => o.id === orderId);
+    if (!targetOrd || targetOrd.status !== "NEW") return;
+
+    approvingOrderIdsRef.current.add(orderId);
+    try {
+      let claimedByThisTerminal = true;
+
+      const cleanedBaseNote = (targetOrd.note || "").replace(/\[QR_PENDING_APPROVAL\]/gi, "").trim();
+      const approvedNote =
+        kitchenRoutingMode === "KOT_ONLY" && !cleanedBaseNote.includes("[KDS_SKIP]")
+          ? `${cleanedBaseNote} [KDS_SKIP]`.trim()
+          : cleanedBaseNote;
+
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        // Atomic conditional claim: only 1 terminal wins NEW -> PREPARING and prints the KOT
+        const { data: claimed, error } = await supabase
+          .from("orders")
+          .update({
+            status: "PREPARING",
+            ...(approvedNote !== (targetOrd.note || "") ? { note: approvedNote } : {}),
+          })
+          .eq("id", orderId)
+          .eq("status", "NEW")
+          .select("id");
+
+        if (!error) {
+          claimedByThisTerminal = Boolean(claimed && claimed.length > 0);
+        }
+      }
+
+      setActiveOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, status: "PREPARING", note: approvedNote } : o
+        )
+      );
+
+      if (!claimedByThisTerminal) {
+        printedKotOrderIdsRef.current.add(orderId);
+        showToast("Order already fired to kitchen by another terminal.");
+        if (restaurantId) {
           await LocalSqliteStore.saveOrderLocally({
             id: targetOrd.id,
             restaurant_id: restaurantId,
@@ -2464,32 +3216,86 @@ export default function PosPage() {
             payment_status: targetOrd.payment_status,
             payment_method: targetOrd.payment_method,
             created_at: targetOrd.created_at || new Date().toISOString(),
-            synced: 0,
+            synced: 1,
           }).catch(() => {});
         }
+        return;
+      }
 
-        if (typeof navigator === 'undefined' || navigator.onLine) {
-          const { error } = await supabase
-            .from("orders")
-            .update({ status: "PREPARING" })
-            .eq("id", orderId);
-          if (!error) {
-            await LocalSqliteStore.markOrderSynced(orderId);
-          }
-        }
-      } catch (netErr) {
-        console.warn("[POS] Approve order offline:", netErr);
-      } finally {
+      showToast(
+        kitchenRoutingMode === "KDS_ONLY"
+          ? "Order confirmed & sent to KDS!"
+          : "Order confirmed & KOT printed!"
+      );
+      triggerPosKotPrintForOrder(targetOrd, { allowBrowserFallback: true, roundNumber });
+
+      // Background SQLite sync
+      if (restaurantId) {
+        void LocalSqliteStore.saveOrderLocally({
+          id: targetOrd.id,
+          restaurant_id: restaurantId,
+          table_no: targetOrd.table_no,
+          customer_name: targetOrd.customer_name,
+          customer_phone: targetOrd.customer_phone,
+          total: targetOrd.total,
+          items_json: targetOrd.items_json,
+          status: "PREPARING",
+          payment_status: targetOrd.payment_status,
+          payment_method: targetOrd.payment_method,
+          created_at: targetOrd.created_at || new Date().toISOString(),
+          synced: typeof navigator === "undefined" || navigator.onLine ? 1 : 0,
+        }).catch(() => {});
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
         OfflineSyncEngine.triggerSync();
       }
-    })();
+    } catch (netErr) {
+      console.warn("[POS] Approve order offline:", netErr);
+      OfflineSyncEngine.triggerSync();
+    } finally {
+      approvingOrderIdsRef.current.delete(orderId);
+    }
   };
 
-  const handleRejectOrder = async (orderId: string) => {
-    const targetOrd = activeOrders.find((o) => o.id === orderId);
+  const handleRejectOrder = async (orderId: string, reasonInput?: string) => {
+    const targetOrd = activeOrders.find((o) => o.id === orderId) || rejectOrderModal;
+    const cleanReason = (reasonInput || rejectOrderReason || "Declined by floor staff").trim();
+    setRejectOrderModal(null);
+
     // 1. Instant 0ms optimistic removal from active floor
     setActiveOrders((prev) => prev.filter((o) => o.id !== orderId));
-    showToast("Order rejected / voided.");
+    showToast(`Order declined (${cleanReason}).`);
+
+    const totalPortions = (targetOrd?.items_json || []).reduce(
+      (s, it) => s + Math.max(1, Number(it.quantity || 1)),
+      0
+    );
+    const cleanedBaseNote = (targetOrd?.note || "").replace(/\[QR_PENDING_APPROVAL\]/gi, "").trim();
+    const nextNote = [cleanedBaseNote, `[REJECT_REASON: ${cleanReason}]`].filter(Boolean).join(" ").trim();
+
+    if (targetOrd && restaurantId) {
+      void logOrderAuditEvent(supabase, {
+        restaurantId,
+        orderId,
+        tableNo: targetOrd.table_no,
+        eventType: "ORDER_CANCELLED",
+        itemName: `Pending QR Order (${totalPortions} items)`,
+        quantity: totalPortions,
+        amount: Number(targetOrd.total || 0),
+        actorName: "POS Cashier",
+        actorRole: "POS",
+        reason: cleanReason,
+        metadata: {
+          source: "POS_APPROVAL_QUEUE",
+          orderStatus: targetOrd.status,
+          items: (targetOrd.items_json || []).map((it) => ({
+            name: it.item?.name || it.name || "Dish",
+            qty: it.quantity || 1,
+            price: Number(it.price ?? it.item?.basePrice ?? 0),
+          })),
+        },
+      });
+    }
 
     // 2. Background SQLite + Supabase update
     void (async () => {
@@ -2511,10 +3317,10 @@ export default function PosPage() {
           }).catch(() => {});
         }
 
-        if (typeof navigator === 'undefined' || navigator.onLine) {
+        if (typeof navigator === "undefined" || navigator.onLine) {
           const { error } = await supabase
             .from("orders")
-            .update({ status: "CANCELLED" })
+            .update({ status: "CANCELLED", note: nextNote })
             .eq("id", orderId);
           if (!error) {
             await LocalSqliteStore.markOrderSynced(orderId);
@@ -2533,6 +3339,11 @@ export default function PosPage() {
     tableName?: string;
     items?: Array<{ name: string; quantity: number; notes?: string; price?: number }>;
     paymentMode?: string;
+    amountReceived?: number;
+    changeDue?: number;
+    customSubtotal?: number;
+    customDiscount?: number;
+    customCalc?: BillTaxCalculation;
   }) => {
     const targetTableName = override?.tableName || activeTableModal;
     if (!targetTableName) return;
@@ -2560,6 +3371,10 @@ export default function PosPage() {
       });
     }
 
+    const useCalc = override?.customCalc || dineInBillCalc;
+    const useSubtotal = override?.customSubtotal ?? subtotal;
+    const useDiscount = override?.customDiscount ?? effectiveDiscount;
+
     const billChitData = {
       type: "BILL" as const,
       mode: "DINE_IN" as const,
@@ -2567,24 +3382,24 @@ export default function PosPage() {
       customerName: manualCustomerName || activeSession?.customerName,
       customerPhone: manualCustomerPhone || activeSession?.customerPhone,
       items: allBillItems,
-      subtotal,
-      discount: effectiveDiscount > 0 ? effectiveDiscount : undefined,
-      serviceCharge: serviceChargeAmount > 0 ? serviceChargeAmount : undefined,
+      subtotal: useSubtotal,
+      discount: useDiscount > 0 ? useDiscount : undefined,
+      serviceCharge: useCalc.serviceChargeAmount > 0 ? useCalc.serviceChargeAmount : undefined,
       serviceChargeRate: taxSettings.serviceChargeRate,
-      cgst: cgstAmount,
-      sgst: sgstAmount,
-      cgstRate: dineInBillCalc.effectiveCgstRate,
-      sgstRate: dineInBillCalc.effectiveSgstRate,
-      tax: gstAmount,
-      roundOff,
-      grandTotal,
-      isInclusive: dineInBillCalc.isInclusive,
-      isComposition: dineInBillCalc.isComposition,
+      cgst: useCalc.cgstAmount,
+      sgst: useCalc.sgstAmount,
+      cgstRate: useCalc.effectiveCgstRate,
+      sgstRate: useCalc.effectiveSgstRate,
+      tax: useCalc.totalGst,
+      roundOff: useCalc.roundOff,
+      grandTotal: useCalc.grandTotal,
+      isInclusive: useCalc.isInclusive,
+      isComposition: useCalc.isComposition,
       time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
     setPrintChit(billChitData);
 
-    const resolvedPaymentMode = override?.paymentMode || (activeSession?.isPaid ? "CASH" : "PRE-BILL");
+    const resolvedPaymentMode = override?.paymentMode || (activeSession?.isPaid ? dineInPaymentMethod : "PRE-BILL");
 
     if (!override?.items && restaurantId) {
       const printKey = `${targetTableName}_${activeSession?.orders?.[0]?.id || "cur"}`;
@@ -2598,7 +3413,7 @@ export default function PosPage() {
           eventType: "BILL_REPRINTED",
           itemName: "Dine-In Bill Reprint",
           quantity: 1,
-          amount: grandTotal,
+          amount: useCalc.grandTotal,
           actorName: "POS Counter",
           actorRole: "CASHIER",
           reason: `Print #${prevCount + 1} for ${targetTableName}`,
@@ -2617,14 +3432,16 @@ export default function PosPage() {
       orderType: 'DINE_IN',
       timestamp: billChitData.time,
       items: allBillItems.map(it => ({ name: it.name, quantity: it.quantity, price: it.price, total: (it.price || 0) * (it.quantity || 1) })),
-      subtotal,
-      discount: effectiveDiscount > 0 ? effectiveDiscount : undefined,
-      serviceCharge: serviceChargeAmount > 0 ? serviceChargeAmount : undefined,
-      cgst: cgstAmount,
-      sgst: sgstAmount,
-      totalGst: gstAmount,
-      grandTotal,
+      subtotal: useSubtotal,
+      discount: useDiscount > 0 ? useDiscount : undefined,
+      serviceCharge: useCalc.serviceChargeAmount > 0 ? useCalc.serviceChargeAmount : undefined,
+      cgst: useCalc.cgstAmount,
+      sgst: useCalc.sgstAmount,
+      totalGst: useCalc.totalGst,
+      grandTotal: useCalc.grandTotal,
       paymentMode: resolvedPaymentMode,
+      amountReceived: override?.amountReceived,
+      changeDue: override?.changeDue,
       footerMessage: "Thank you! Visit again.",
     }, {
       fallbackCallback: () => {
@@ -2675,11 +3492,66 @@ export default function PosPage() {
     });
   };
 
-  /* ─── 10. Table Transfer ────────────────────────────────────────── */
+  const handleVoidFiredRound = async () => {
+    if (!voidRoundModal || !activeTableModal) return;
+    const round = voidRoundModal;
+    const targetOrd = activeOrders.find((o) => o.id === round.orderId);
+    const reason = voidRoundReason.trim() || "Voided at POS";
+    const totalPortions = round.items.reduce((s, it) => s + Math.max(1, it.quantity || 1), 0);
+    const roundTotal = round.items.reduce((s, it) => s + Number(it.price || 0) * (it.quantity || 1), 0);
+    const nextNote = [targetOrd?.note, `[VOID_ROUND:${totalPortions}items|₹${roundTotal}|POS|${reason}]`]
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+
+    setVoidRoundModal(null);
+    setActiveOrders((prev) => prev.filter((o) => o.id !== round.orderId));
+    showToast(`Round #${round.roundNumber} voided & logged`);
+
+    if (restaurantId) {
+      void logOrderAuditEvent(supabase, {
+        restaurantId,
+        orderId: round.orderId,
+        tableNo: activeTableModal,
+        eventType: "ORDER_CANCELLED",
+        itemName: `Whole Round #${round.roundNumber} (${totalPortions} dishes)`,
+        quantity: totalPortions,
+        amount: roundTotal,
+        actorName: "POS Counter",
+        actorRole: "CASHIER",
+        reason,
+        metadata: {
+          source: "POS_TERMINAL",
+          items: round.items.map((it) => ({ name: it.name, qty: it.quantity, price: it.price })),
+        },
+      });
+    }
+
+    try {
+      if (targetOrd && restaurantId) {
+        await LocalSqliteStore.saveOrderLocally({
+          ...targetOrd,
+          restaurant_id: restaurantId,
+          status: "CANCELLED",
+          synced: 0,
+        }).catch(() => {});
+      }
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        const { error } = await supabase
+          .from("orders")
+          .update({ status: "CANCELLED", note: nextNote })
+          .eq("id", round.orderId);
+        if (!error) await LocalSqliteStore.markOrderSynced(round.orderId);
+      }
+    } catch {
+      OfflineSyncEngine.triggerSync();
+    }
+  };
+
+  /* ─── 10. Table Transfer (Full Table or Specific Items) ─────────── */
   const handleExecuteTransfer = async () => {
     if (!activeTableModal || !transferTargetTable) return;
     const targetTable = transferTargetTable;
-
     const activeOrdersForTable = activeSession?.orders || [];
     if (activeOrdersForTable.length === 0) {
       showToast("No active orders on this table to transfer");
@@ -2688,21 +3560,75 @@ export default function PosPage() {
 
     setIsSubmitting(true);
     try {
-      const orderIds = activeOrdersForTable.map((o) => o.id);
+      if (transferMode === "ALL") {
+        const orderIds = activeOrdersForTable.map((o) => o.id);
+        const { error } = await supabase
+          .from("orders")
+          .update({ table_no: targetTable })
+          .in("id", orderIds);
+        if (error) throw error;
 
-      const { error } = await supabase
-        .from("orders")
-        .update({
+        showToast(`Transferred active orders to ${targetTable}`);
+        setIsTransferModalOpen(false);
+        setTransferTargetTable("");
+        setActiveTableModal(targetTable);
+      } else {
+        // Move only checked items into a new order on targetTable, and remove them from source orders
+        const movedPayloads: any[] = [];
+        for (const ord of activeOrdersForTable) {
+          const selSet = transferSelectedItems[ord.id];
+          if (!selSet || selSet.size === 0) continue;
+          const origItems = Array.isArray(ord.items_json) ? [...ord.items_json] : [];
+          const keepItems: any[] = [];
+          origItems.forEach((entry: any, idx: number) => {
+            if (selSet.has(idx)) {
+              movedPayloads.push(entry);
+            } else {
+              keepItems.push(entry);
+            }
+          });
+
+          if (keepItems.length === 0) {
+            await supabase.from("orders").update({ status: "CANCELLED", note: `${ord.note || ""} [SPLIT_OUT:${targetTable}]`.trim() }).eq("id", ord.id);
+          } else {
+            const remTotal = keepItems.reduce(
+              (s: number, it: any) => s + Number(it.price ?? it.item?.basePrice ?? 0) * Number(it.quantity || 1),
+              0
+            );
+            await supabase.from("orders").update({ items_json: keepItems, total: remTotal }).eq("id", ord.id);
+          }
+        }
+
+        if (movedPayloads.length === 0) {
+          showToast("Select at least one item to move");
+          setIsSubmitting(false);
+          return;
+        }
+
+        const movedTotal = movedPayloads.reduce(
+          (s: number, it: any) => s + Number(it.price ?? it.item?.basePrice ?? 0) * Number(it.quantity || 1),
+          0
+        );
+        const targetIdObj = locations.find((l) => l.name === targetTable)?.id;
+        await supabase.from("orders").insert({
+          id: generateUUID(),
+          restaurant_id: restaurantId,
           table_no: targetTable,
-        })
-        .in("id", orderIds);
+          total: movedTotal,
+          status: "PREPARING",
+          payment_status: "PENDING",
+          payment_method: "COUNTER",
+          customer_name: activeSession?.customerName || "Dine-in Guest",
+          customer_phone: activeSession?.customerPhone || null,
+          items_json: movedPayloads,
+          note: `[Moved from ${activeTableModal}]${targetIdObj ? ` [tid:${targetIdObj}]` : ""}`,
+        });
 
-      if (error) throw error;
-
-      showToast(`Transferred active orders to ${targetTable}`);
-      setIsTransferModalOpen(false);
-      setTransferTargetTable("");
-      setActiveTableModal(targetTable);
+        showToast(`Moved ${movedPayloads.length} item(s) to ${targetTable}`);
+        setIsTransferModalOpen(false);
+        setTransferTargetTable("");
+        setTransferSelectedItems({});
+      }
 
       if (restaurantId) fetchActiveOrders(restaurantId);
     } catch (err: any) {
@@ -2741,18 +3667,91 @@ export default function PosPage() {
   }, [todayTakeawayOrders]);
 
   const nextTokenNumber = useMemo(() => {
-    let maxToken = 0;
+    let maxTodayOrderToken = 0;
     todayTakeawayOrders.forEach((o) => {
       const match = (o.table_no || "").match(/\d+/);
       if (match) {
         const num = parseInt(match[0], 10);
-        if (!isNaN(num) && num > maxToken) maxToken = num;
+        if (!isNaN(num) && num > maxTodayOrderToken) {
+          maxTodayOrderToken = num;
+        }
       }
     });
-    return maxToken > 0 ? maxToken + 1 : todayTakeawayOrders.length + 1;
-  }, [todayTakeawayOrders]);
+    const baseCandidate = Math.max(maxTodayOrderToken + 1, dailyTokenSeq + 1, takeawayTokenStart);
+    return baseCandidate;
+  }, [todayTakeawayOrders, dailyTokenSeq, takeawayTokenStart]);
 
-  const currentToken = tokenOverride ?? randomToken;
+  const currentToken = tokenOverride ?? nextTokenNumber;
+
+  const persistHeldOrders = (nextHolds: HeldTakeawayOrder[]) => {
+    setHeldTakeawayOrders(nextHolds);
+    if (typeof window !== "undefined" && restaurantId) {
+      try {
+        localStorage.setItem(`tabletapy_takeaway_holds_${restaurantId}`, JSON.stringify(nextHolds));
+      } catch {}
+    }
+  };
+
+  const handleHoldTakeawayCart = () => {
+    if (takeawayCart.length === 0) {
+      showToast("Add items before parking on hold.");
+      return;
+    }
+    const label = takeawayCustomerName.trim() || `Hold #${heldTakeawayOrders.length + 1}`;
+    const newHold: HeldTakeawayOrder = {
+      id: "hold_" + Date.now(),
+      label,
+      items: [...takeawayCart],
+      customerName: takeawayCustomerName,
+      customerPhone: takeawayCustomerPhone,
+      packagingTier: takeawayPackagingTier,
+      discountPercent: takeawayDiscountPercent,
+      discountRupees: takeawayDiscountRupees,
+      note: takeawayBatchNote,
+      heldAt: new Date().toISOString(),
+    };
+    persistHeldOrders([newHold, ...heldTakeawayOrders].slice(0, 8));
+    handleClearTakeawayCart();
+    showToast(`${label} parked on Hold — counter ready for next guest.`);
+  };
+
+  const handleResumeHeldOrder = (holdId: string) => {
+    const target = heldTakeawayOrders.find((h) => h.id === holdId);
+    if (!target) return;
+
+    let remainingHolds = heldTakeawayOrders.filter((h) => h.id !== holdId);
+    if (takeawayCart.length > 0) {
+      const parkedCurrent: HeldTakeawayOrder = {
+        id: "hold_" + Date.now(),
+        label: takeawayCustomerName.trim() || `Hold #${remainingHolds.length + 1}`,
+        items: [...takeawayCart],
+        customerName: takeawayCustomerName,
+        customerPhone: takeawayCustomerPhone,
+        packagingTier: takeawayPackagingTier,
+        discountPercent: takeawayDiscountPercent,
+        discountRupees: takeawayDiscountRupees,
+        note: takeawayBatchNote,
+        heldAt: new Date().toISOString(),
+      };
+      remainingHolds = [parkedCurrent, ...remainingHolds].slice(0, 8);
+    }
+
+    setTakeawayCart(target.items);
+    setTakeawayCustomerName(target.customerName);
+    setTakeawayCustomerPhone(target.customerPhone);
+    setTakeawayPackagingTier(target.packagingTier);
+    setTakeawayDiscountPercent(target.discountPercent);
+    setTakeawayDiscountRupees(target.discountRupees);
+    setTakeawayBatchNote(target.note);
+    setShowGuestDetails(Boolean(target.customerName || target.customerPhone));
+    setTakeawayTab("CURRENT_ORDER");
+    persistHeldOrders(remainingHolds);
+    showToast(`Resumed ${target.label}`);
+  };
+
+  const handleRemoveHeldOrder = (holdId: string) => {
+    persistHeldOrders(heldTakeawayOrders.filter((h) => h.id !== holdId));
+  };
 
   const takeawaySubtotal = useMemo(() => {
     return takeawayCart.reduce((sum, it) => sum + it.price * it.quantity, 0);
@@ -2769,11 +3768,18 @@ export default function PosPage() {
     return 0;
   }, [takeawaySubtotal, takeawayDiscountPercent, takeawayDiscountRupees]);
 
+  const takeawayItemCount = useMemo(() => {
+    return takeawayCart.reduce((sum, it) => sum + (it.quantity || 1), 0);
+  }, [takeawayCart]);
+
   const takeawayPackagingAmount = useMemo(() => {
-    if (takeawayPackagingTier === "BAG_5") return 5;
-    if (takeawayPackagingTier === "BOX_15") return 15;
-    return 0;
-  }, [takeawayPackagingTier]);
+    if (takeawayPackagingTier === "NONE") return 0;
+    const unitRate = takeawayPackagingTier === "BAG_5" ? takeawayBagPrice : takeawayBoxPrice;
+    if (!unitRate || unitRate <= 0) return 0;
+    return takeawayPackagingMode === "PER_ITEM"
+      ? unitRate * Math.max(1, takeawayItemCount)
+      : unitRate;
+  }, [takeawayPackagingTier, takeawayPackagingMode, takeawayBagPrice, takeawayBoxPrice, takeawayItemCount]);
 
   const takeawayBillCalc: BillTaxCalculation = useMemo(() => {
     return calculateBillTaxes({
@@ -2786,6 +3792,169 @@ export default function PosPage() {
   }, [takeawaySubtotal, takeawayDiscountAmount, takeawayPackagingAmount, taxSettings]);
 
   const takeawayTotal = takeawayBillCalc.grandTotal;
+
+  // Phone auto-lookup across loaded orders + cloud fallback when cashier types 10+ digits
+  const takeawayGuestDirectory = useMemo(() => {
+    const map = new Map<
+      string,
+      { phone: string; name: string; visits: number; topDish?: string; lastItems: any[]; lastOrderAt: string }
+    >();
+    const all = [...activeOrders, ...pastOrdersHistory];
+    all.forEach((o) => {
+      const digits = String(o.customer_phone || "").replace(/\D/g, "");
+      if (digits.length < 10) return;
+      const key = digits.slice(-10);
+      const cur = map.get(key) || {
+        phone: key,
+        name: "Guest",
+        visits: 0,
+        lastItems: [],
+        lastOrderAt: o.created_at,
+      };
+      cur.visits += 1;
+      const validName =
+        o.customer_name &&
+        !["Takeaway Guest", "Dine-in Guest", "Guest"].includes(o.customer_name) &&
+        !o.customer_name.startsWith("Captain:");
+      if (validName) cur.name = o.customer_name!;
+      if (new Date(o.created_at) >= new Date(cur.lastOrderAt) && Array.isArray(o.items_json) && o.items_json.length > 0) {
+        cur.lastOrderAt = o.created_at;
+        cur.lastItems = o.items_json;
+      }
+      map.set(key, cur);
+    });
+    return map;
+  }, [activeOrders, pastOrdersHistory]);
+
+  const normalizedTakeawayPhone = takeawayCustomerPhone.replace(/\D/g, "").slice(-10);
+
+  const matchedTakeawayGuest = useMemo(() => {
+    if (normalizedTakeawayPhone.length < 10) return null;
+    const localHit = takeawayGuestDirectory.get(normalizedTakeawayPhone);
+    if (localHit) return localHit;
+    if (takeawayCloudGuest && takeawayCloudGuest.phone === normalizedTakeawayPhone) {
+      return takeawayCloudGuest;
+    }
+    return null;
+  }, [normalizedTakeawayPhone, takeawayGuestDirectory, takeawayCloudGuest]);
+
+  const normalizedDineInPhone = manualCustomerPhone.replace(/\D/g, "").slice(-10);
+
+  const matchedDineInGuest = useMemo(() => {
+    if (normalizedDineInPhone.length < 10) return null;
+    return takeawayGuestDirectory.get(normalizedDineInPhone) || null;
+  }, [normalizedDineInPhone, takeawayGuestDirectory]);
+
+  useEffect(() => {
+    if (normalizedDineInPhone.length < 10) return;
+    const hit = takeawayGuestDirectory.get(normalizedDineInPhone);
+    if (hit && !manualCustomerName.trim() && hit.name && hit.name !== "Guest") {
+      setManualCustomerName(hit.name);
+      return;
+    }
+    if (hit || !restaurantId || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      try {
+        const { data } = await supabase
+          .from("orders")
+          .select("customer_name")
+          .eq("restaurant_id", restaurantId)
+          .ilike("customer_phone", `%${normalizedDineInPhone}`)
+          .order("created_at", { ascending: false })
+          .limit(5);
+        if (cancelled || !data) return;
+        const valid = data.find(
+          (r: any) =>
+            r.customer_name &&
+            !["Takeaway Guest", "Dine-in Guest", "Guest"].includes(r.customer_name) &&
+            !String(r.customer_name).startsWith("Captain:")
+        );
+        if (valid?.customer_name && !manualCustomerName.trim()) {
+          setManualCustomerName(valid.customer_name);
+        }
+      } catch {}
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [normalizedDineInPhone, restaurantId]);
+
+  useEffect(() => {
+    if (normalizedTakeawayPhone.length < 10) {
+      setTakeawayCloudGuest(null);
+      return;
+    }
+    const localHit = takeawayGuestDirectory.get(normalizedTakeawayPhone);
+    if (localHit) {
+      if (!takeawayCustomerName.trim() && localHit.name && localHit.name !== "Guest") {
+        setTakeawayCustomerName(localHit.name);
+      }
+      return;
+    }
+    if (!restaurantId || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const { data } = await supabase
+          .from("orders")
+          .select("customer_name, customer_phone, items_json, created_at")
+          .eq("restaurant_id", restaurantId)
+          .ilike("customer_phone", `%${normalizedTakeawayPhone}`)
+          .order("created_at", { ascending: false })
+          .limit(10);
+        if (cancelled || !data || data.length === 0) return;
+        const latestValid = data.find(
+          (r: any) =>
+            r.customer_name &&
+            !["Takeaway Guest", "Dine-in Guest", "Guest"].includes(r.customer_name) &&
+            !String(r.customer_name).startsWith("Captain:")
+        );
+        const foundName = latestValid?.customer_name || "";
+        const lastWithItems = data.find((r: any) => Array.isArray(r.items_json) && r.items_json.length > 0);
+        setTakeawayCloudGuest({
+          phone: normalizedTakeawayPhone,
+          name: foundName || "Returning Guest",
+          visits: data.length,
+          lastItems: lastWithItems?.items_json || [],
+        });
+        if (!takeawayCustomerName.trim() && foundName) {
+          setTakeawayCustomerName(foundName);
+        }
+      } catch {}
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [normalizedTakeawayPhone, restaurantId]);
+
+  const handleRepeatLastGuestOrder = () => {
+    const itemsSrc = matchedTakeawayGuest?.lastItems;
+    if (!itemsSrc || itemsSrc.length === 0) {
+      showToast("No previous items found for this customer");
+      return;
+    }
+    const mapped: NewStaffItem[] = itemsSrc.map((it: any, idx: number) => {
+      const dishId = String(it.item?.id || it.id || `rep_${idx}`);
+      const name = String(it.item?.name || it.name || "Dish");
+      const price = Number(it.price ?? it.item?.basePrice ?? 0);
+      return {
+        id: `${dishId}_rep_${Date.now()}_${idx}`,
+        dishId,
+        name,
+        price,
+        quantity: Number(it.quantity || 1),
+        isVeg: it.item?.isVeg ?? true,
+        category: it.item?.category || "General",
+        notes: it.notes || "",
+      };
+    });
+    setTakeawayCart((prev) => [...prev, ...mapped]);
+    showToast(`Added ${mapped.length} item(s) from previous visit`);
+  };
 
   const cashTenderPresets = useMemo(() => {
     if (takeawayTotal <= 0) return [];
@@ -2825,6 +3994,10 @@ export default function PosPage() {
     });
   };
 
+  const handleUpdateTakeawayItemNote = (id: string, notes: string) => {
+    setTakeawayCart((prev) => prev.map((it) => (it.id === id ? { ...it, notes } : it)));
+  };
+
   const handleRemoveTakeawayItem = (id: string) => {
     setTakeawayCart((prev) => prev.filter((it) => it.id !== id));
   };
@@ -2837,19 +4010,42 @@ export default function PosPage() {
     setTakeawayShowDiscount(false);
     setTakeawayPackagingTier("NONE");
     setCashTenderAmount("");
+    setSplitCashAmount("");
+    setTakeawayPayLater(false);
+    setEditingTakeawayNoteId(null);
     setShowGuestDetails(false);
   };
 
-  const handleCollectAndFireTakeaway = async () => {
+  const handleCollectAndFireTakeaway = async (methodOverride?: "CASH" | "UPI" | "CARD" | "SPLIT") => {
+    if (takeawayLockRef.current) return;
     if (takeawayCart.length === 0) {
       showToast("Cannot fire empty token. Add dishes from catalog.");
       return;
     }
 
+    const isPayLater = takeawayFlowMode === "PICKUP_QUEUE" && takeawayPayLater && !methodOverride;
+    const payMethodSnap = methodOverride || takeawayPaymentMethod;
+
+    let splitCashNum = 0;
+    let splitUpiNum = 0;
+    if (!isPayLater && payMethodSnap === "SPLIT") {
+      splitCashNum = Math.round(Number(splitCashAmount) || 0);
+      splitUpiNum = Math.max(0, takeawayTotal - splitCashNum);
+      if (splitCashNum <= 0 || splitCashNum >= takeawayTotal) {
+        showToast("Enter Cash part between ₹1 and ₹" + (takeawayTotal - 1) + " for Split Payment");
+        return;
+      }
+    }
+
+    takeawayLockRef.current = true;
     setIsSubmitting(true);
     try {
-      const tokenFormatted = `Token #${currentToken}`;
-      const tokenIdentifier = `Takeaway #${currentToken}`;
+      const tokenSnap = currentToken;
+      const tokenFormatted = `Token #${tokenSnap}`;
+      const tokenIdentifier = `Takeaway #${tokenSnap}`;
+      const targetOrderStatus = takeawayFlowMode === "EXPRESS" ? "COMPLETED" : "PREPARING";
+      const paymentStatusSnap: "PAID" | "PENDING" = isPayLater ? "PENDING" : "PAID";
+      const storedPaymentMethod = isPayLater ? "PAY_LATER" : payMethodSnap;
 
       const itemsPayload = takeawayCart.map((c) => ({
         item: {
@@ -2862,14 +4058,25 @@ export default function PosPage() {
         price: c.price,
         quantity: c.quantity,
         notes: c.notes || "",
-        isReady: false,
+        isReady: takeawayFlowMode === "EXPRESS",
       }));
 
       const noteParts: string[] = [`[${tokenFormatted}]`];
-      if (takeawayPackagingTier === "BAG_5") noteParts.push("[Paper Bag: ₹5]");
-      if (takeawayPackagingTier === "BOX_15") noteParts.push("[Carrier/Box: ₹15]");
+      if (kitchenRoutingMode === "KOT_ONLY") noteParts.push("[KDS_SKIP]");
+      if (isPayLater) noteParts.push("[PAY_ON_PICKUP]");
+      if (takeawayPackagingTier === "BAG_5" && takeawayPackagingAmount > 0) {
+        noteParts.push(`[Paper Bag: ₹${takeawayPackagingAmount.toFixed(0)}]`);
+      }
+      if (takeawayPackagingTier === "BOX_15" && takeawayPackagingAmount > 0) {
+        noteParts.push(`[Carrier/Box: ₹${takeawayPackagingAmount.toFixed(0)}]`);
+      }
       if (takeawayDiscountAmount > 0) noteParts.push(`[Discount: ₹${takeawayDiscountAmount.toFixed(0)}]`);
-      if (cashChangeDue !== null && cashChangeDue >= 0) noteParts.push(`[Tender: ₹${cashTenderAmount}, Change: ₹${cashChangeDue}]`);
+      if (!isPayLater && payMethodSnap === "SPLIT") {
+        noteParts.push(`[Split: Cash ₹${splitCashNum} + UPI ₹${splitUpiNum}]`);
+      }
+      if (!isPayLater && cashChangeDue !== null && cashChangeDue >= 0) {
+        noteParts.push(`[Tender: ₹${cashTenderAmount}, Change: ₹${cashChangeDue}]`);
+      }
       if (takeawayBatchNote.trim()) noteParts.push(takeawayBatchNote.trim());
 
       const localTakeawayId = generateUUID();
@@ -2881,8 +4088,9 @@ export default function PosPage() {
       const subTotalSnap = takeawaySubtotal;
       const packSnap = takeawayPackagingAmount;
       const discSnap = takeawayDiscountAmount;
-      const payMethodSnap = takeawayPaymentMethod;
-      const tokenSnap = currentToken;
+      const tenderNum = Number(cashTenderAmount);
+      const tenderSnap = !isPayLater && payMethodSnap === "CASH" && cashTenderAmount && !isNaN(tenderNum) && tenderNum > 0 ? tenderNum : undefined;
+      const changeSnap = !isPayLater && payMethodSnap === "CASH" && cashChangeDue !== null && cashChangeDue > 0 ? cashChangeDue : undefined;
       const noteJoined = noteParts.join(" ");
 
       const newTakeawayOrder: OrderRecord = {
@@ -2893,16 +4101,34 @@ export default function PosPage() {
         customer_phone: custPhoneSnap || undefined,
         total: totalSnap,
         items_json: itemsPayload,
-        status: "PREPARING",
-        payment_status: "PAID",
-        payment_method: payMethodSnap,
+        status: targetOrderStatus,
+        payment_status: paymentStatusSnap,
+        payment_method: storedPaymentMethod,
         created_at: nowIso,
         note: noteJoined,
       };
 
       // 1. INSTANT 0ms OPTIMISTIC UI + PRINT DISPATCH
-      setActiveOrders((prev) => [...prev, newTakeawayOrder]);
+      if (takeawayFlowMode === "PICKUP_QUEUE") {
+        setActiveOrders((prev) => [...prev, newTakeawayOrder]);
+      }
       setPastOrdersHistory((prev) => [newTakeawayOrder, ...prev]);
+
+      // Advance sequential daily token counter immediately
+      setDailyTokenSeq(tokenSnap);
+      if (typeof window !== "undefined" && restaurantId) {
+        try {
+          localStorage.setItem(
+            `tabletapy_takeaway_seq_${restaurantId}`,
+            JSON.stringify({ date: getTodayKey(), lastToken: tokenSnap })
+          );
+        } catch {}
+      }
+
+      setLastFiredTakeaway({ order: newTakeawayOrder, token: tokenSnap });
+      setTimeout(() => {
+        setLastFiredTakeaway((prev) => (prev?.order.id === localTakeawayId ? null : prev));
+      }, 6000);
 
       const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       setPrintChit({
@@ -2933,7 +4159,19 @@ export default function PosPage() {
         time: timeStr,
       });
 
-      showToast(`${tokenFormatted} punched & paid (₹${totalSnap})`);
+      const printerPaymentLabel = isPayLater
+        ? "PAY ON PICKUP (DUE)"
+        : payMethodSnap === "SPLIT"
+          ? `SPLIT (Cash Rs ${splitCashNum} + UPI Rs ${splitUpiNum})`
+          : payMethodSnap;
+
+      showToast(
+        isPayLater
+          ? `${tokenFormatted} sent to kitchen (Pay ₹${totalSnap} on pickup)`
+          : takeawayFlowMode === "EXPRESS"
+            ? `${tokenFormatted} completed (${payMethodSnap === "SPLIT" ? `Cash ₹${splitCashNum}+UPI ₹${splitUpiNum}` : `${payMethodSnap} ₹${totalSnap}`})`
+            : `${tokenFormatted} sent to kitchen (${payMethodSnap === "SPLIT" ? `Cash ₹${splitCashNum}+UPI ₹${splitUpiNum}` : `${payMethodSnap} ₹${totalSnap}`})`
+      );
 
       if (discSnap > 0 && restaurantId) {
         void logOrderAuditEvent(supabase, {
@@ -2957,11 +4195,13 @@ export default function PosPage() {
       setTakeawayBatchNote("");
       setTakeawayPackagingTier("NONE");
       setCashTenderAmount("");
+      setSplitCashAmount("");
+      setTakeawayPayLater(false);
+      setEditingTakeawayNoteId(null);
       setShowGuestDetails(false);
       setTakeawayDiscountPercent(0);
       setTakeawayDiscountRupees("");
       setTakeawayShowDiscount(false);
-      setRandomToken(generate4DigitToken());
       setTokenOverride(null);
       setShowCashTenderModal(false);
       setIsSubmitting(false);
@@ -2971,7 +4211,7 @@ export default function PosPage() {
         restaurantAddress,
         gstin: taxSettings.gstin,
         fssai: taxSettings.fssai,
-        type: 'TOKEN',
+        type: 'BILL',
         tableName: tokenFormatted,
         orderType: 'TAKEAWAY',
         orderNumber: tokenSnap,
@@ -2985,21 +4225,23 @@ export default function PosPage() {
         })),
         subtotal: subTotalSnap,
         packagingCharge: packSnap,
+        discount: discSnap > 0 ? discSnap : undefined,
         cgst: takeawayBillCalc.cgstAmount,
         sgst: takeawayBillCalc.sgstAmount,
         totalGst: takeawayBillCalc.totalGst,
         grandTotal: totalSnap,
-        paymentMode: payMethodSnap,
-        footerMessage: "Thank you! Visit again.",
+        paymentMode: printerPaymentLabel,
+        amountReceived: tenderSnap,
+        changeDue: changeSnap,
+        footerMessage: isPayLater ? "Payment due on counter pickup." : "Thank you! Visit again.",
       }, {
         fallbackCallback: () => {
           setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
         }
       });
 
-      // Also dispatch Kitchen KOT (serialized safely if sharing the same counter printer)
-      const autoKotTakeaway = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
-      if (autoKotTakeaway && hasConfiguredKotPrinter()) {
+      // Print separate Kitchen KOT only when Settings allows KOT printing & takeaway auto-KOT
+      if (kitchenRoutingMode !== "KDS_ONLY" && autoPrintTakeawayKot && hasConfiguredKotPrinter()) {
         void printThermalChit({
           restaurantName,
           restaurantAddress,
@@ -3019,7 +4261,7 @@ export default function PosPage() {
         });
       }
 
-      // 2. Background SQLite persistence + Silent Cloud Push
+      // 2. Background SQLite persistence + Silent Cloud Push (identical status local & cloud)
       void (async () => {
         try {
           await Promise.all([
@@ -3030,10 +4272,10 @@ export default function PosPage() {
               customer_name: custNameSnap,
               customer_phone: custPhoneSnap,
               total: totalSnap,
-              items_json: cartSnapshot.map((c: any) => ({ name: c.item?.name || c.name || 'Item', quantity: c.quantity, price: c.price, notes: c.notes })),
-              status: 'COMPLETED',
-              payment_status: 'PAID',
-              payment_method: payMethodSnap,
+              items_json: itemsPayload,
+              status: targetOrderStatus,
+              payment_status: paymentStatusSnap,
+              payment_method: storedPaymentMethod,
               created_at: nowIso,
               synced: 0,
             }).catch(e => console.warn('Local SQLite write error:', e)),
@@ -3046,8 +4288,8 @@ export default function PosPage() {
               customer_name: custNameSnap,
               customer_phone: custPhoneSnap,
               total_amount: totalSnap,
-              payment_mode: payMethodSnap,
-              payment_status: 'PAID',
+              payment_mode: storedPaymentMethod,
+              payment_status: paymentStatusSnap,
               items_json: itemsPayload,
               created_at: nowIso,
               synced: 0,
@@ -3060,9 +4302,9 @@ export default function PosPage() {
               restaurant_id: restaurantId,
               table_no: tokenIdentifier,
               total: totalSnap,
-              status: "PREPARING",
-              payment_status: "PAID",
-              payment_method: payMethodSnap,
+              status: targetOrderStatus,
+              payment_status: paymentStatusSnap,
+              payment_method: storedPaymentMethod,
               customer_name: custNameSnap,
               customer_phone: custPhoneSnap || null,
               items_json: itemsPayload,
@@ -3073,38 +4315,232 @@ export default function PosPage() {
                 LocalSqliteStore.markOrderSynced(localTakeawayId),
                 LocalSqliteStore.markInvoiceSynced('inv_' + localTakeawayId),
               ]);
+            } else {
+              OfflineSyncEngine.triggerSync();
             }
+          } else {
+            OfflineSyncEngine.triggerSync();
           }
         } catch (netErr) {
           console.warn("[POS] Processed takeaway offline, queued in SQLite:", netErr);
-        } finally {
           OfflineSyncEngine.triggerSync();
         }
       })();
     } catch (err: any) {
       showToast("Failed to process token: " + (err.message || "Error"));
       setIsSubmitting(false);
+    } finally {
+      takeawayLockRef.current = false;
     }
   };
 
   const handleMarkTakeawayHandedOver = async (orderId: string, tokenName: string) => {
+    const target = activeOrders.find((o) => o.id === orderId);
+    // If order is Pay-on-Pickup (PENDING), prompt payment collection modal first
+    if (target && target.payment_status !== "PAID") {
+      setCollectQueuePayMode("UPI");
+      setCollectQueueSplitCash("");
+      setCollectQueueModal(target);
+      return;
+    }
+
+    // 0ms optimistic removal from active queue
+    setActiveOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: "COMPLETED" } : o)));
+    setPastOrdersHistory((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: "COMPLETED" } : o)));
+    showToast(`${tokenName.replace("Takeaway", "Token")} handed over`);
+
     try {
-      const { error } = await supabase
-        .from("orders")
-        .update({
+      if (target && restaurantId) {
+        await LocalSqliteStore.saveOrderLocally({
+          ...target,
+          restaurant_id: restaurantId,
           status: "COMPLETED",
           payment_status: "PAID",
-        })
-        .eq("id", orderId);
-
-      if (error) throw error;
-      showToast(`${tokenName.replace("Takeaway", "Token")} handed over`);
-      if (restaurantId) {
-        fetchActiveOrders(restaurantId);
-        fetchPastOrders(restaurantId);
+          synced: 0,
+        }).catch(() => {});
+      }
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        const { error } = await supabase
+          .from("orders")
+          .update({
+            status: "COMPLETED",
+            payment_status: "PAID",
+          })
+          .eq("id", orderId);
+        if (!error) {
+          await LocalSqliteStore.markOrderSynced(orderId);
+        } else {
+          OfflineSyncEngine.triggerSync();
+        }
+      } else {
+        OfflineSyncEngine.triggerSync();
       }
     } catch (err: any) {
-      showToast("Error updating order: " + err.message);
+      showToast("Sync queued for " + tokenName);
+      OfflineSyncEngine.triggerSync();
+    }
+  };
+
+  const handleCollectQueuePaymentAndHandOver = async () => {
+    if (!collectQueueModal) return;
+    const ord = collectQueueModal;
+    const totalDue = Number(ord.total || 0);
+
+    let splitCashNum = 0;
+    let splitUpiNum = 0;
+    if (collectQueuePayMode === "SPLIT") {
+      splitCashNum = Math.round(Number(collectQueueSplitCash) || 0);
+      splitUpiNum = Math.max(0, totalDue - splitCashNum);
+      if (splitCashNum <= 0 || splitCashNum >= totalDue) {
+        showToast(`Enter Cash split between ₹1 and ₹${totalDue - 1}`);
+        return;
+      }
+    }
+
+    const updatedNote =
+      collectQueuePayMode === "SPLIT"
+        ? `${ord.note || ""} [Split: Cash ₹${splitCashNum} + UPI ₹${splitUpiNum}]`.trim()
+        : ord.note || "";
+
+    setCollectQueueModal(null);
+    setActiveOrders((prev) =>
+      prev.map((o) =>
+        o.id === ord.id
+          ? { ...o, status: "COMPLETED", payment_status: "PAID", payment_method: collectQueuePayMode, note: updatedNote }
+          : o
+      )
+    );
+    setPastOrdersHistory((prev) =>
+      prev.map((o) =>
+        o.id === ord.id
+          ? { ...o, status: "COMPLETED", payment_status: "PAID", payment_method: collectQueuePayMode, note: updatedNote }
+          : o
+      )
+    );
+    showToast(`${ord.table_no.replace("Takeaway", "Token")} settled (${collectQueuePayMode} ₹${totalDue}) & handed over`);
+
+    try {
+      if (restaurantId) {
+        await LocalSqliteStore.saveOrderLocally({
+          ...ord,
+          restaurant_id: restaurantId,
+          status: "COMPLETED",
+          payment_status: "PAID",
+          payment_method: collectQueuePayMode,
+          synced: 0,
+        }).catch(() => {});
+      }
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        const { error } = await supabase
+          .from("orders")
+          .update({
+            status: "COMPLETED",
+            payment_status: "PAID",
+            payment_method: collectQueuePayMode,
+            note: updatedNote,
+          })
+          .eq("id", ord.id);
+        if (!error) {
+          await LocalSqliteStore.markOrderSynced(ord.id);
+        } else {
+          OfflineSyncEngine.triggerSync();
+        }
+      } else {
+        OfflineSyncEngine.triggerSync();
+      }
+    } catch {
+      OfflineSyncEngine.triggerSync();
+    }
+  };
+
+  const handleCancelTakeawayOrder = async () => {
+    if (!cancelTokenModal) return;
+    const { order, token } = cancelTokenModal;
+    const cleanReason = cancelTokenReason.trim() || "Cancelled by POS counter";
+    const wasPaid = order.payment_status === "PAID";
+    const refundTag = wasPaid ? `[CANCELLED_TOKEN:${cleanReason}|Refund:₹${order.total}]` : `[CANCELLED_TOKEN:${cleanReason}]`;
+    const nextNote = [order.note, refundTag].filter(Boolean).join(" ").trim();
+
+    setCancelTokenModal(null);
+    setActiveOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, status: "CANCELLED", note: nextNote } : o)));
+    setPastOrdersHistory((prev) =>
+      prev.map((o) => (o.id === order.id ? { ...o, status: "CANCELLED", note: nextNote } : o))
+    );
+    setLastFiredTakeaway((prev) => (prev?.order.id === order.id ? null : prev));
+
+    showToast(
+      wasPaid
+        ? `Token #${token} cancelled · Refund ₹${order.total} logged`
+        : `Token #${token} cancelled`
+    );
+
+    if (restaurantId) {
+      const totalPortions = Array.isArray(order.items_json)
+        ? order.items_json.reduce((s: number, it: any) => s + Math.max(1, Number(it.quantity || 1)), 0)
+        : 1;
+      void logOrderAuditEvent(supabase, {
+        restaurantId,
+        orderId: order.id,
+        tableNo: order.table_no,
+        eventType: "ORDER_CANCELLED",
+        itemName: `Token #${token} (${totalPortions} items)`,
+        quantity: totalPortions,
+        amount: Number(order.total || 0),
+        actorName: "POS Counter",
+        actorRole: "CASHIER",
+        reason: cleanReason,
+        metadata: {
+          source: "TAKEAWAY_POS",
+          wasPaid,
+          paymentMethod: order.payment_method,
+          refundedAmount: wasPaid ? Number(order.total || 0) : 0,
+        },
+      });
+    }
+
+    try {
+      if (restaurantId) {
+        await LocalSqliteStore.saveOrderLocally({
+          ...order,
+          restaurant_id: restaurantId,
+          status: "CANCELLED",
+          synced: 0,
+        }).catch(() => {});
+      }
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        const { error } = await supabase
+          .from("orders")
+          .update({
+            status: "CANCELLED",
+            note: nextNote,
+          })
+          .eq("id", order.id);
+        if (!error) {
+          await LocalSqliteStore.markOrderSynced(order.id);
+        } else {
+          OfflineSyncEngine.triggerSync();
+        }
+      } else {
+        OfflineSyncEngine.triggerSync();
+      }
+    } catch {
+      OfflineSyncEngine.triggerSync();
+    }
+  };
+
+  const handleClearOldTakeawayQueue = async () => {
+    const staleIds = activeTakeawayOrders
+      .filter((o) => ["READY", "SERVED"].includes(o.status) || Date.now() - new Date(o.created_at).getTime() > 45 * 60 * 1000)
+      .map((o) => o.id);
+    if (staleIds.length === 0) {
+      showToast("No served or old tokens to clear.");
+      return;
+    }
+    const idSet = new Set(staleIds);
+    setActiveOrders((prev) => prev.map((o) => (idSet.has(o.id) ? { ...o, status: "COMPLETED" } : o)));
+    showToast(`Cleared ${staleIds.length} completed token(s) from queue.`);
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      await supabase.from("orders").update({ status: "COMPLETED", payment_status: "PAID" }).in("id", staleIds);
     }
   };
 
@@ -3135,9 +4571,36 @@ export default function PosPage() {
     }
 
     const tokenFormatted = order.table_no.replace("Takeaway", "Token");
+    const tokenMatch = (order.table_no || "").match(/\d+/);
+    const tokenNumberParsed = tokenMatch ? parseInt(tokenMatch[0], 10) : undefined;
+    const noteStr = order.note || "";
+    const bagMatch = noteStr.match(/\[Paper Bag:\s*₹([0-9.]+)\]/i);
+    const boxMatch = noteStr.match(/\[Carrier\/Box:\s*₹([0-9.]+)\]/i);
+    const discMatch = noteStr.match(/\[Discount:\s*₹([0-9.]+)\]/i);
+    const parsedPackaging = (bagMatch ? Number(bagMatch[1]) : 0) + (boxMatch ? Number(boxMatch[1]) : 0);
+    const parsedDiscount = discMatch ? Number(discMatch[1]) : 0;
+
+    const gstPct =
+      taxSettings.gstType === "COMPOSITION"
+        ? 0
+        : taxSettings.gstType === "CUSTOM"
+          ? taxSettings.customGstRate || 0
+          : (taxSettings.cgstRate || 0) + (taxSettings.sgstRate || 0);
+    const itemsSubtotal = items.reduce(
+      (sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1),
+      0
+    );
+    const safeSubtotal =
+      itemsSubtotal > 0
+        ? itemsSubtotal
+        : taxSettings.pricingType === "EXCLUSIVE" && gstPct > 0
+          ? Number(Math.max(0, (order.total - parsedPackaging + parsedDiscount) / (1 + gstPct / 100)).toFixed(2))
+          : Math.max(0, order.total - parsedPackaging + parsedDiscount);
 
     const reprintCalc = calculateBillTaxes({
-      subtotal: order.total,
+      subtotal: safeSubtotal,
+      discountAmount: parsedDiscount,
+      packagingAmount: parsedPackaging,
       isDineIn: false,
       settings: taxSettings,
     });
@@ -3146,10 +4609,13 @@ export default function PosPage() {
       type: "BILL" as const,
       mode: "TAKEAWAY" as const,
       tableOrToken: tokenFormatted,
+      kotNumber: tokenNumberParsed,
       customerName: order.customer_name || "Takeaway Guest",
       customerPhone: order.customer_phone || undefined,
       items,
-      subtotal: order.total,
+      subtotal: safeSubtotal,
+      packaging: parsedPackaging > 0 ? parsedPackaging : undefined,
+      discount: parsedDiscount > 0 ? parsedDiscount : undefined,
       cgst: reprintCalc.cgstAmount,
       sgst: reprintCalc.sgstAmount,
       cgstRate: reprintCalc.effectiveCgstRate,
@@ -3171,13 +4637,17 @@ export default function PosPage() {
       type: 'BILL',
       tableName: tokenFormatted,
       orderType: 'TAKEAWAY',
+      orderNumber: tokenNumberParsed,
       timestamp: reprintTakeawayChit.time,
       items: items.map(it => ({ name: it.name, quantity: it.quantity, price: it.price })),
-      subtotal: order.total,
+      subtotal: safeSubtotal,
+      packagingCharge: parsedPackaging > 0 ? parsedPackaging : undefined,
+      discount: parsedDiscount > 0 ? parsedDiscount : undefined,
       cgst: reprintCalc.cgstAmount,
       sgst: reprintCalc.sgstAmount,
       totalGst: reprintCalc.totalGst,
       grandTotal: order.total,
+      paymentMode: (order.payment_method as "CASH" | "UPI" | "CARD" | undefined) || undefined,
       footerMessage: "Thank you! Visit again.",
     }, {
       fallbackCallback: () => {
@@ -3187,6 +4657,197 @@ export default function PosPage() {
   };
 
   /* ─── Render View ────────────────────────────────────────────────── */
+  const renderFloorTableCard = (table: Location) => {
+    const session = tableSessionMap.get(table.id) || tableSessionMap.get(table.name);
+    const isOccupied = session && session.status !== "VACANT";
+    const pendingNewRound = session?.rounds?.find((r) => r.status === "NEW");
+    const hasNewRound = Boolean(pendingNewRound || session?.hasNewRound);
+    const hasBillRequest = session?.hasBillRequest;
+    const hasUpiVerifyRequest = session?.hasUpiVerifyRequest;
+    const isPaid = session?.isPaid;
+    const elapsedMinutes = session?.firstOrderAt
+      ? Math.max(0, Math.floor((currentTimeTick - new Date(session.firstOrderAt).getTime()) / 60000))
+      : 0;
+    const totalFormatted = session?.totalBill
+      ? `₹${Math.round(session.totalBill).toLocaleString("en-IN")}`
+      : "₹0";
+    const capacityCount = table.capacity || 4;
+
+    return (
+      <div
+        key={table.id}
+        onClick={() => handleOpenTableCommand(table.name, table.id)}
+        className={`group relative rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between cursor-pointer min-h-[148px] transition-all duration-200 select-none active:scale-[0.98] ${
+          hasNewRound
+            ? "bg-white border-2 border-[#E46254] shadow-md shadow-[#E46254]/12 ring-1 ring-[#E46254]/20"
+            : hasBillRequest
+            ? "bg-white border-2 border-amber-400 shadow-md shadow-amber-400/15"
+            : isPaid
+            ? "bg-white border-2 border-emerald-500/80 shadow-xs hover:border-emerald-600 hover:shadow-md"
+            : hasUpiVerifyRequest
+            ? "bg-white border-2 border-blue-400 shadow-xs hover:border-blue-500 hover:shadow-md"
+            : isOccupied
+            ? "bg-white border border-[#E46254]/70 shadow-[0_2px_12px_-2px_rgba(228,98,84,0.14),0_1px_3px_rgba(0,0,0,0.04)] hover:border-[#E46254]"
+            : "bg-white/90 backdrop-blur-2xl border border-zinc-200/80 shadow-xs hover:bg-white hover:border-zinc-300 hover:shadow-md"
+        }`}
+      >
+        {/* Top Accent Edge */}
+        {hasNewRound && (
+          <div className="absolute top-0 left-4 right-4 h-1 bg-[#E46254] rounded-b-full" />
+        )}
+        {hasBillRequest && !hasNewRound && (
+          <div className="absolute top-0 left-4 right-4 h-1 bg-amber-400 rounded-b-full" />
+        )}
+        {isPaid && !hasNewRound && (
+          <div className="absolute top-0 left-4 right-4 h-1 bg-emerald-500 rounded-b-full" />
+        )}
+        {isOccupied && !hasNewRound && !hasBillRequest && !isPaid && (
+          <div className="absolute top-0 left-3 right-3 h-[2px] bg-gradient-to-r from-transparent via-[#E46254] to-transparent rounded-full opacity-90" />
+        )}
+
+        {/* 1. Header: Table Name + Status Pill */}
+        <div className="flex items-start justify-between gap-1.5">
+          <div>
+            <span className="font-black text-lg sm:text-xl tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-none">
+              {table.name}
+            </span>
+            <div className="flex items-center gap-1 mt-1 text-zinc-400">
+              <Users size={11} strokeWidth={2} />
+              <span className="text-[11px] font-semibold tracking-tight">{capacityCount}</span>
+            </div>
+          </div>
+
+          <div>
+            {pendingNewRound ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/25 text-[10px] font-bold">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
+                <span>Verify</span>
+              </span>
+            ) : hasNewRound ? (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-bold tracking-wide shadow-2xs">
+                New Order
+              </span>
+            ) : isPaid ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold tracking-wide">
+                <CheckCircle2 size={10} />
+                <span>Paid · Seated</span>
+              </span>
+            ) : hasBillRequest ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-bold tracking-wide">
+                <Receipt size={10} />
+                <span>Bill</span>
+              </span>
+            ) : hasUpiVerifyRequest ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-bold tracking-wide">
+                <CreditCard size={10} />
+                <span>UPI</span>
+              </span>
+            ) : isOccupied ? (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold text-[#E46254] bg-[#E46254]/10 border border-[#E46254]/20">
+                Running
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-100/80 text-zinc-500 border border-zinc-200/60 text-[10px] font-semibold">
+                <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
+                <span>Free</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Middle: Guest / Round Summary */}
+        <div className="my-2">
+          {isOccupied ? (
+            <div className="space-y-0.5">
+              <div className="flex items-center justify-between gap-2 text-zinc-800">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <User size={11} className="text-zinc-400 shrink-0" />
+                  <span className="text-[12px] font-bold truncate">
+                    {session?.customerName || `Seated Guest`}
+                  </span>
+                </div>
+                {pendingNewRound && (
+                  <span className="text-[12px] font-extrabold font-mono text-zinc-900 tabular-nums shrink-0">
+                    {totalFormatted}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] font-medium text-zinc-400 pl-4">
+                {session?.rounds?.length || 0} {(session?.rounds?.length || 0) === 1 ? "round" : "rounds"} · {session?.allItems?.length || 0} items
+              </p>
+            </div>
+          ) : (
+            <div className="py-1">
+              <span className="text-[11.5px] font-medium text-zinc-400 group-hover:text-zinc-700 transition-colors flex items-center gap-1">
+                <Plus size={12} className="text-zinc-300 group-hover:text-[#E46254] transition-colors" />
+                <span>Tap to Seat</span>
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* 3. Footer: Direct 1-Tap Confirm/Decline for Pending Orders OR Standard Bill Total */}
+        {pendingNewRound ? (
+          <div
+            className="pt-2 border-t border-zinc-100 flex items-center gap-1.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => handleApproveOrder(pendingNewRound.orderId, pendingNewRound.roundNumber)}
+              className="flex-1 py-1.5 px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer active:scale-95 transition-all"
+            >
+              <Check size={12} strokeWidth={2.5} />
+              <span>Confirm</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const matchedOrd = activeOrders.find((o) => o.id === pendingNewRound.orderId);
+                if (matchedOrd) {
+                  setRejectOrderReason("Wrong table / unverified");
+                  setRejectOrderModal(matchedOrd);
+                }
+              }}
+              title="Decline order"
+              className="p-1.5 rounded-xl bg-zinc-50 hover:bg-rose-50 text-zinc-400 hover:text-rose-600 border border-zinc-200/80 hover:border-rose-200 cursor-pointer transition-colors"
+            >
+              <X size={13} strokeWidth={2.25} />
+            </button>
+          </div>
+        ) : (
+          <div className="pt-2 flex items-baseline justify-between border-t border-zinc-100/80">
+            {isOccupied ? (
+              <>
+                <span className="text-[17px] font-black text-zinc-900 font-mono tracking-tight tabular-nums">
+                  {totalFormatted}
+                </span>
+                {elapsedMinutes > 0 ? (
+                  <span className="flex items-center gap-1 text-[10.5px] font-mono text-zinc-600 font-semibold bg-zinc-100/90 px-1.5 py-0.5 rounded-md border border-zinc-200/60">
+                    <Clock size={10} className="text-zinc-400" />
+                    <span>{elapsedMinutes}m</span>
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-mono text-emerald-700 font-semibold bg-emerald-50 px-1.5 py-0.5 rounded-md border border-emerald-200/60">
+                    Just in
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <span className="text-xs font-mono text-zinc-400 font-medium">Ready</span>
+                <span className="text-[11px] font-semibold text-zinc-400 group-hover:text-zinc-700 flex items-center gap-0.5 transition-colors">
+                  <span>Open</span>
+                  <ArrowUpRight size={12} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+                </span>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="flex flex-col h-full bg-white text-zinc-900 select-none overflow-hidden font-sans">
       
@@ -3205,49 +4866,60 @@ export default function PosPage() {
             </p>
           </div>
         ) : (
-          <div className="max-w-7xl mx-auto space-y-4">
-            {/* ── Floor Zone Filter Bar (Apple Milled Glass Dock) ── */}
+          <div className="max-w-7xl mx-auto space-y-6">
+            {/* ── Zone Tabs (ONLY shown when tables span 2+ zones — clean underline style, zero clutter) ── */}
             {allZones.length > 1 && (
-              <div className="flex items-center overflow-x-auto pb-2 scrollbar-none">
-                <div className="p-1 rounded-2xl bg-zinc-200/60 backdrop-blur-2xl border border-zinc-200/80 inline-flex items-center gap-1 max-w-full">
-                  <button
-                    onClick={() => setSelectedZone("ALL")}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                      selectedZone === "ALL"
-                        ? "bg-white text-zinc-900 shadow-xs border border-zinc-200/60 "
-                        : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60 "
-                    }`}
-                  >
-                    All Zones ({locations.length})
-                  </button>
-                  {allZones.map((z) => {
-                    const count = locations.filter(
-                      (l) => (tableZones[l.id] || l.zone || "Main Floor") === z
-                    ).length;
-                    return (
-                      <button
-                        key={z}
-                        onClick={() => setSelectedZone(z)}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                          selectedZone === z
-                            ? "bg-white text-zinc-900 shadow-xs border border-zinc-200/60 "
-                            : "text-zinc-600 hover:text-zinc-900 hover:bg-white/60 "
-                        }`}
-                      >
-                        {z} ({count})
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="border-b border-zinc-200/80 flex flex-wrap items-center gap-x-6 gap-y-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedZone("ALL")}
+                  className={`pb-2.5 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    selectedZone === "ALL"
+                      ? "border-zinc-950 text-zinc-950 font-semibold"
+                      : "border-transparent text-zinc-500 hover:text-zinc-800 font-medium"
+                  }`}
+                >
+                  <span>All Tables</span>
+                  <span className={`text-[11px] tabular-nums ${selectedZone === "ALL" ? "text-zinc-500 font-semibold" : "text-zinc-400"}`}>
+                    {locations.length}
+                  </span>
+                </button>
+                {allZones.map((z) => {
+                  const count = locations.filter(
+                    (l) => ((tableZones[l.id] || l.zone || "Main Floor").trim() || "Main Floor") === z
+                  ).length;
+                  const active = selectedZone === z;
+                  return (
+                    <button
+                      type="button"
+                      key={z}
+                      onClick={() => setSelectedZone(z)}
+                      className={`pb-2.5 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                        active
+                          ? "border-zinc-950 text-zinc-950 font-semibold"
+                          : "border-transparent text-zinc-500 hover:text-zinc-800 font-medium"
+                      }`}
+                    >
+                      <span>{z}</span>
+                      <span className={`text-[11px] tabular-nums ${active ? "text-zinc-500 font-semibold" : "text-zinc-400"}`}>
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
-            {/* ── Floor Table Cards (Grouped by Zone when ALL, or Filtered by Zone) ── */}
-            {selectedZone === "ALL" && allZones.length > 1 ? (
-              <div className="space-y-6">
+            {/* ── Floor Table Cards (Flat grid for 1 zone; subtle dot-free grouped sections for 2+ zones) ── */}
+            {allZones.length <= 1 ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
+                {sortTablesByAlertAndName(locations).map(renderFloorTableCard)}
+              </div>
+            ) : selectedZone === "ALL" ? (
+              <div className="space-y-7">
                 {allZones.map((zoneName) => {
                   const zoneTables = locations.filter(
-                    (t) => (tableZones[t.id] || t.zone || "Main Floor") === zoneName
+                    (t) => ((tableZones[t.id] || t.zone || "Main Floor").trim() || "Main Floor") === zoneName
                   );
                   if (zoneTables.length === 0) return null;
 
@@ -3258,339 +4930,37 @@ export default function PosPage() {
                   }).length;
 
                   return (
-                    <div key={zoneName} className="space-y-2.5">
-                      <div className="flex items-center justify-between pb-2 border-b border-zinc-200/70">
-                        <div className="flex items-center gap-2">
-                          <div className="w-2 h-2 rounded-full bg-[#E46254]" />
-                          <h3 className="text-xs sm:text-sm font-bold tracking-tight text-zinc-900 uppercase">
+                    <section key={zoneName} className="space-y-3">
+                      <div className="flex items-baseline justify-between px-0.5">
+                        <div className="flex items-baseline gap-2">
+                          <h3 className="text-[11.5px] font-semibold tracking-wider text-zinc-500 uppercase">
                             {zoneName}
                           </h3>
-                          <span className="text-[11px] font-semibold text-zinc-400">
-                            ({sortedZoneTables.length} {sortedZoneTables.length === 1 ? "table" : "tables"})
+                          <span className="text-[11px] font-medium text-zinc-400 tabular-nums">
+                            {sortedZoneTables.length}
                           </span>
                         </div>
                         {zoneAlertCount > 0 && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/20 animate-pulse">
-                            {zoneAlertCount} {zoneAlertCount === 1 ? "Alert" : "Alerts"}
+                          <span className="text-[11px] font-semibold text-[#E46254] tabular-nums">
+                            {zoneAlertCount} {zoneAlertCount === 1 ? "alert" : "alerts"}
                           </span>
                         )}
                       </div>
 
                       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
-                        {sortedZoneTables.map((table) => {
-                          const session = tableSessionMap.get(table.id) || tableSessionMap.get(table.name);
-                          const isOccupied = session && session.status !== "VACANT";
-                          const hasNewRound = session?.hasNewRound;
-                          const hasBillRequest = session?.hasBillRequest;
-                          const hasUpiVerifyRequest = session?.hasUpiVerifyRequest;
-                          const isPaid = session?.isPaid;
-                          const elapsedMinutes = session?.firstOrderAt
-                            ? Math.max(0, Math.floor((currentTimeTick - new Date(session.firstOrderAt).getTime()) / 60000))
-                            : 0;
-
-                          const totalFormatted = session?.totalBill 
-                            ? `₹${Math.round(session.totalBill).toLocaleString("en-IN")}`
-                            : "₹0";
-
-                          const capacityCount = table.capacity || 4;
-
-                          return (
-<div
-                                key={table.id}
-                                onClick={() => handleOpenTableCommand(table.name, table.id)}
-                                className={`group relative rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between cursor-pointer min-h-[140px] transition-all duration-200 select-none active:scale-[0.98] ${
-                                  hasNewRound
-                                    ? "bg-white border-2 border-[#E46254] shadow-lg shadow-[#E46254]/20 ring-2 ring-[#E46254]/30 table-attention-shake"
-                                    : hasBillRequest
-                                    ? "bg-white border-2 border-amber-400 shadow-md shadow-amber-400/20 table-attention-shake"
-                                    : isPaid
-                                    ? "bg-white border-2 border-emerald-500/80 shadow-xs hover:border-emerald-600 hover:shadow-md "
-                                    : hasUpiVerifyRequest
-                                    ? "bg-white border-2 border-blue-400 shadow-xs hover:border-blue-500 hover:shadow-md "
-                                    : isOccupied
-                                    ? "bg-white border border-[#E46254]/75 shadow-[0_2px_12px_-2px_rgba(228,98,84,0.18),0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[#E46254]/25 hover:border-[#E46254] hover:shadow-[0_4px_18px_-2px_rgba(228,98,84,0.25)]"
-                                    : "bg-white/90 backdrop-blur-2xl border border-zinc-200/80 shadow-xs hover:bg-white hover:border-zinc-300 hover:shadow-md "
-                                }`}
-                              >
-                                {/* Top Specular Edge Glow for Running & Alert Cards */}
-                                {hasNewRound && (
-                                  <div className="absolute top-0 left-4 right-4 h-1 bg-[#E46254] rounded-b-full shadow-xs" />
-                                )}
-                                {hasBillRequest && !hasNewRound && (
-                                  <div className="absolute top-0 left-4 right-4 h-1 bg-amber-400 rounded-b-full shadow-xs" />
-                                )}
-                                {isPaid && !hasNewRound && (
-                                  <div className="absolute top-0 left-4 right-4 h-1 bg-emerald-500 rounded-b-full shadow-xs" />
-                                )}
-                                {isOccupied && !hasNewRound && !hasBillRequest && !isPaid && (
-                                  <div className="absolute top-0 left-3 right-3 h-[2px] bg-gradient-to-r from-transparent via-[#E46254] to-transparent rounded-full opacity-90" />
-                                )}
-
-                                {/* ── 1. Top Row: Table Name + Capacity & Status Chip ── */}
-                                <div className="flex items-start justify-between gap-1.5">
-                                  <div>
-                                    <span className="font-black text-lg sm:text-xl tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-none">
-                                      {table.name}
-                                    </span>
-                                    <div className="flex items-center gap-1 mt-1 text-zinc-400">
-                                      <Users size={11} strokeWidth={2} />
-                                      <span className="text-[11px] font-semibold tracking-tight">{capacityCount}</span>
-                                    </div>
-                                  </div>
-
-                                  {/* Status Badges: True Translucent Crystal Badges */}
-                                  <div>
-                                    {hasNewRound ? (
-                                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-black tracking-wider shadow-xs animate-pulse">
-                                        New Order
-                                      </span>
-                                    ) : isPaid ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold tracking-wide">
-                                        <CheckCircle2 size={10} />
-                                        <span>Paid</span>
-                                      </span>
-                                    ) : hasBillRequest ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-bold tracking-wide">
-                                        <Receipt size={10} />
-                                        <span>Bill</span>
-                                      </span>
-                                    ) : hasUpiVerifyRequest ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-bold tracking-wide">
-                                        <CreditCard size={10} />
-                                        <span>UPI</span>
-                                      </span>
-                                    ) : isOccupied ? (
-                                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold text-[#E46254] bg-[#E46254]/10 border border-[#E46254]/20">
-                                        Running
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-100/80 text-zinc-500 border border-zinc-200/60 text-[10px] font-semibold">
-                                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
-                                        <span>Free</span>
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-
-                                {/* ── 2. Middle Row: Guest / Order Insights or Vacant Prompt ── */}
-                                <div className="my-2">
-                                  {isOccupied ? (
-                                    <div className="space-y-0.5">
-                                      <div className="flex items-center gap-1.5 text-zinc-800">
-                                        <User size={11} className="text-zinc-400 shrink-0" />
-                                        <span className="text-[12px] font-bold truncate">
-                                          {session?.customerName || `Seated Guest`}
-                                        </span>
-                                      </div>
-                                      <p className="text-[11px] font-medium text-zinc-400 pl-4">
-                                        {session?.rounds?.length || 0} {(session?.rounds?.length || 0) === 1 ? "round" : "rounds"} · {session?.allItems?.length || 0} items
-                                      </p>
-                                    </div>
-                                  ) : (
-                                    <div className="py-1">
-                                      <span className="text-[11.5px] font-medium text-zinc-400 group-hover:text-zinc-700 transition-colors flex items-center gap-1">
-                                        <Plus size={12} className="text-zinc-300 group-hover:text-[#E46254] transition-colors" />
-                                        <span>Tap to Seat</span>
-                                      </span>
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* ── 3. Bottom Row: Bill Total + Live Elapsed Time ── */}
-                                <div className="pt-2 flex items-baseline justify-between border-t border-zinc-100/80">
-                                  {isOccupied ? (
-                                    <>
-                                      <span className="text-[17px] font-black text-zinc-900 font-mono tracking-tight tabular-nums">
-                                        {totalFormatted}
-                                      </span>
-                                      {elapsedMinutes > 0 ? (
-                                        <span className="flex items-center gap-1 text-[10.5px] font-mono text-zinc-600 font-semibold bg-zinc-100/90 px-1.5 py-0.5 rounded-md border border-zinc-200/60">
-                                          <Clock size={10} className="text-zinc-400" />
-                                          <span>{elapsedMinutes}m</span>
-                                        </span>
-                                      ) : (
-                                        <span className="text-[10px] font-mono text-emerald-700 font-semibold bg-emerald-50 px-1.5 py-0.5 rounded-md border border-emerald-200/60">
-                                          Just in
-                                        </span>
-                                      )}
-                                    </>
-                                  ) : (
-                                    <>
-                                      <span className="text-xs font-mono text-zinc-400 font-medium">Ready</span>
-                                      <span className="text-[11px] font-semibold text-zinc-400 group-hover:text-zinc-700 flex items-center gap-0.5 transition-colors">
-                                        <span>Open</span>
-                                        <ArrowUpRight size={12} className="opacity-0 group-hover:opacity-100 transition-opacity" />
-                                      </span>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
+                        {sortedZoneTables.map(renderFloorTableCard)}
                       </div>
-                    </div>
+                    </section>
                   );
                 })}
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
-                {(() => {
-                  const targetTables = selectedZone === "ALL"
-                    ? locations
-                    : locations.filter((t) => (tableZones[t.id] || t.zone || "Main Floor") === selectedZone);
-                  const sorted = sortTablesByAlertAndName(targetTables);
-
-                  return sorted.map((table) => {
-                    const session = tableSessionMap.get(table.id) || tableSessionMap.get(table.name);
-                    const isOccupied = session && session.status !== "VACANT";
-                    const hasNewRound = session?.hasNewRound;
-                    const hasBillRequest = session?.hasBillRequest;
-                    const hasUpiVerifyRequest = session?.hasUpiVerifyRequest;
-                    const isPaid = session?.isPaid;
-                    const elapsedMinutes = session?.firstOrderAt
-                      ? Math.max(0, Math.floor((currentTimeTick - new Date(session.firstOrderAt).getTime()) / 60000))
-                      : 0;
-
-                    const totalFormatted = session?.totalBill 
-                      ? `₹${Math.round(session.totalBill).toLocaleString("en-IN")}`
-                      : "₹0";
-
-                    const capacityCount = table.capacity || 4;
-
-                    return (
-<div
-                                key={table.id}
-                                onClick={() => handleOpenTableCommand(table.name, table.id)}
-                                className={`group relative rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between cursor-pointer min-h-[140px] transition-all duration-200 select-none active:scale-[0.98] ${
-                                  hasNewRound
-                                    ? "bg-white border-2 border-[#E46254] shadow-lg shadow-[#E46254]/20 ring-2 ring-[#E46254]/30 table-attention-shake"
-                                    : hasBillRequest
-                                    ? "bg-white border-2 border-amber-400 shadow-md shadow-amber-400/20 table-attention-shake"
-                                    : isPaid
-                                    ? "bg-white border-2 border-emerald-500/80 shadow-xs hover:border-emerald-600 hover:shadow-md "
-                                    : hasUpiVerifyRequest
-                                    ? "bg-white border-2 border-blue-400 shadow-xs hover:border-blue-500 hover:shadow-md "
-                                    : isOccupied
-                                    ? "bg-white border border-[#E46254]/75 shadow-[0_2px_12px_-2px_rgba(228,98,84,0.18),0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-[#E46254]/25 hover:border-[#E46254] hover:shadow-[0_4px_18px_-2px_rgba(228,98,84,0.25)]"
-                                    : "bg-white/90 backdrop-blur-2xl border border-zinc-200/80 shadow-xs hover:bg-white hover:border-zinc-300 hover:shadow-md "
-                                }`}
-                              >
-                                {/* Top Specular Edge Glow for Running & Alert Cards */}
-                                {hasNewRound && (
-                                  <div className="absolute top-0 left-4 right-4 h-1 bg-[#E46254] rounded-b-full shadow-xs" />
-                                )}
-                                {hasBillRequest && !hasNewRound && (
-                                  <div className="absolute top-0 left-4 right-4 h-1 bg-amber-400 rounded-b-full shadow-xs" />
-                                )}
-                                {isPaid && !hasNewRound && (
-                                  <div className="absolute top-0 left-4 right-4 h-1 bg-emerald-500 rounded-b-full shadow-xs" />
-                                )}
-                                {isOccupied && !hasNewRound && !hasBillRequest && !isPaid && (
-                                  <div className="absolute top-0 left-3 right-3 h-[2px] bg-gradient-to-r from-transparent via-[#E46254] to-transparent rounded-full opacity-90" />
-                                )}
-
-                                {/* ── 1. Top Row: Table Name + Capacity & Status Chip ── */}
-                                <div className="flex items-start justify-between gap-1.5">
-                                  <div>
-                                    <span className="font-black text-lg sm:text-xl tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-none">
-                                      {table.name}
-                                    </span>
-                                    <div className="flex items-center gap-1 mt-1 text-zinc-400">
-                                      <Users size={11} strokeWidth={2} />
-                                      <span className="text-[11px] font-semibold tracking-tight">{capacityCount}</span>
-                                    </div>
-                                  </div>
-
-                                  {/* Status Badges: True Translucent Crystal Badges */}
-                                  <div>
-                                    {hasNewRound ? (
-                                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-black tracking-wider shadow-xs animate-pulse">
-                                        New Order
-                                      </span>
-                                    ) : isPaid ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold tracking-wide">
-                                        <CheckCircle2 size={10} />
-                                        <span>Paid</span>
-                                      </span>
-                                    ) : hasBillRequest ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-bold tracking-wide">
-                                        <Receipt size={10} />
-                                        <span>Bill</span>
-                                      </span>
-                                    ) : hasUpiVerifyRequest ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-bold tracking-wide">
-                                        <CreditCard size={10} />
-                                        <span>UPI</span>
-                                      </span>
-                                    ) : isOccupied ? (
-                                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold text-[#E46254] bg-[#E46254]/10 border border-[#E46254]/20">
-                                        Running
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-100/80 text-zinc-500 border border-zinc-200/60 text-[10px] font-semibold">
-                                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
-                                        <span>Free</span>
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-
-                                {/* ── 2. Middle Row: Guest / Order Insights or Vacant Prompt ── */}
-                                <div className="my-2">
-                                  {isOccupied ? (
-                                    <div className="space-y-0.5">
-                                      <div className="flex items-center gap-1.5 text-zinc-800">
-                                        <User size={11} className="text-zinc-400 shrink-0" />
-                                        <span className="text-[12px] font-bold truncate">
-                                          {session?.customerName || `Seated Guest`}
-                                        </span>
-                                      </div>
-                                      <p className="text-[11px] font-medium text-zinc-400 pl-4">
-                                        {session?.rounds?.length || 0} {(session?.rounds?.length || 0) === 1 ? "round" : "rounds"} · {session?.allItems?.length || 0} items
-                                      </p>
-                                    </div>
-                                  ) : (
-                                    <div className="py-1">
-                                      <span className="text-[11.5px] font-medium text-zinc-400 group-hover:text-zinc-700 transition-colors flex items-center gap-1">
-                                        <Plus size={12} className="text-zinc-300 group-hover:text-[#E46254] transition-colors" />
-                                        <span>Tap to Seat</span>
-                                      </span>
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* ── 3. Bottom Row: Bill Total + Live Elapsed Time ── */}
-                                <div className="pt-2 flex items-baseline justify-between border-t border-zinc-100/80">
-                                  {isOccupied ? (
-                                    <>
-                                      <span className="text-[17px] font-black text-zinc-900 font-mono tracking-tight tabular-nums">
-                                        {totalFormatted}
-                                      </span>
-                                      {elapsedMinutes > 0 ? (
-                                        <span className="flex items-center gap-1 text-[10.5px] font-mono text-zinc-600 font-semibold bg-zinc-100/90 px-1.5 py-0.5 rounded-md border border-zinc-200/60">
-                                          <Clock size={10} className="text-zinc-400" />
-                                          <span>{elapsedMinutes}m</span>
-                                        </span>
-                                      ) : (
-                                        <span className="text-[10px] font-mono text-emerald-700 font-semibold bg-emerald-50 px-1.5 py-0.5 rounded-md border border-emerald-200/60">
-                                          Just in
-                                        </span>
-                                      )}
-                                    </>
-                                  ) : (
-                                    <>
-                                      <span className="text-xs font-mono text-zinc-400 font-medium">Ready</span>
-                                      <span className="text-[11px] font-semibold text-zinc-400 group-hover:text-zinc-700 flex items-center gap-0.5 transition-colors">
-                                        <span>Open</span>
-                                        <ArrowUpRight size={12} className="opacity-0 group-hover:opacity-100 transition-opacity" />
-                                      </span>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                    );
-                  });
-                })()}
+                {sortTablesByAlertAndName(
+                  locations.filter(
+                    (t) => ((tableZones[t.id] || t.zone || "Main Floor").trim() || "Main Floor") === selectedZone
+                  )
+                ).map(renderFloorTableCard)}
               </div>
             )}
           </div>
@@ -3644,20 +5014,33 @@ export default function PosPage() {
                 <input
                   ref={takeawaySearchInputRef}
                   type="text"
-                  placeholder="Search dishes or categories (Press '/' to search)..."
+                  placeholder="Search dish, #12, or '2 MT' + Enter (Press '/' to focus)..."
                   value={dishSearchQuery}
                   onChange={(e) => setDishSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-8 py-2 bg-[#FAF8F7] border border-zinc-200/80 rounded-xl text-xs font-medium outline-none focus:border-[#E46254] focus:bg-white transition-all placeholder:text-zinc-400"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleTakeawaySearchEnter();
+                    }
+                  }}
+                  className="w-full pl-9 pr-24 py-2 bg-[#FAF8F7] border border-zinc-200/80 rounded-xl text-xs font-medium outline-none focus:border-[#E46254] focus:bg-white transition-all placeholder:text-zinc-400"
                 />
-                {dishSearchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setDishSearchQuery("")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 cursor-pointer"
-                  >
-                    <X size={12} />
-                  </button>
-                )}
+                <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+                  {dishSearchQuery && (
+                    <span className="hidden sm:inline text-[10px] font-mono text-zinc-400 bg-white px-1.5 py-0.5 rounded border border-zinc-200">
+                      ↵ Add
+                    </span>
+                  )}
+                  {dishSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setDishSearchQuery("")}
+                      className="text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Category Tab Bar with Full Mouse Wheel Scroll */}
@@ -3713,6 +5096,7 @@ export default function PosPage() {
 
                     const cartMatches = takeawayCart.filter((c) => c.dishId === dish.id || c.name === dish.name);
                     const totalSelectedQty = cartMatches.reduce((s, it) => s + it.quantity, 0);
+                    const shortMeta = menuShortCodes.get(dish.id);
 
                     return (
                       <div
@@ -3723,7 +5107,7 @@ export default function PosPage() {
                             : "bg-white border-zinc-200/70 hover:border-[#E46254]/30 hover:shadow-md"
                         }`}
                       >
-                        {/* Card Header: Veg dot + Clean Name with Ellipsis & Title */}
+                        {/* Card Header: Veg dot + Clean Name with Ellipsis & Short Code */}
                         <div className="flex items-start gap-1.5 mb-2">
                           <span
                             className={`mt-1 w-2.5 h-2.5 rounded-sm border-[1.5px] shrink-0 ${
@@ -3739,9 +5123,16 @@ export default function PosPage() {
                             >
                               {dish.name}
                             </span>
-                            <span className="text-[10px] text-zinc-400 font-medium block truncate mt-0.5">
-                              {dish.category}
-                            </span>
+                            <div className="flex items-center gap-1.5 mt-0.5">
+                              <span className="text-[10px] text-zinc-400 font-medium truncate">
+                                {dish.category}
+                              </span>
+                              {shortMeta && (
+                                <span className="text-[9.5px] font-mono font-bold text-zinc-400 bg-zinc-100 px-1 rounded shrink-0">
+                                  #{shortMeta.indexNum}·{shortMeta.code}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -3847,57 +5238,149 @@ export default function PosPage() {
           {/* ── RIGHT PANEL (38%): Takeaway Counter Ticket & Billing ── */}
           <div className="w-full lg:w-[38%] flex flex-col bg-white overflow-hidden shadow-sm">
             
-            {/* Right Panel Header: 2-Tab Segmented Control (Current Order vs Ready Orders) */}
-            <div className="p-2.5 bg-white border-b border-zinc-200/80 flex items-center justify-between gap-2 shrink-0">
-              <div className="bg-zinc-100 p-1 rounded-xl flex items-center gap-1 flex-1">
-                <button
-                  type="button"
-                  onClick={() => setTakeawayTab("CURRENT_ORDER")}
-                  className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    takeawayTab === "CURRENT_ORDER"
-                      ? "bg-white text-zinc-900 shadow-2xs font-bold"
-                      : "text-zinc-500 hover:text-zinc-800"
-                  }`}
-                >
-                  <span>Current Order</span>
-                  <span suppressHydrationWarning className="font-mono text-[11px] text-[#E46254] font-bold">
-                    #{currentToken}
-                  </span>
-                </button>
+            {/* Right Panel Header: Clean Token / Queue Header + Hold + Clear */}
+            <div className="p-2.5 bg-white border-b border-zinc-200/80 space-y-2 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                {takeawayFlowMode === "PICKUP_QUEUE" ? (
+                  <div className="bg-zinc-100 p-1 rounded-xl flex items-center gap-1 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => setTakeawayTab("CURRENT_ORDER")}
+                      className={`flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        takeawayTab === "CURRENT_ORDER"
+                          ? "bg-white text-zinc-900 shadow-2xs font-bold"
+                          : "text-zinc-500 hover:text-zinc-800"
+                      }`}
+                    >
+                      <span>Token</span>
+                      <span suppressHydrationWarning className="font-mono text-[11px] text-[#E46254] font-bold">
+                        #{currentToken}
+                      </span>
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={() => setTakeawayTab("READY_ORDERS")}
-                  className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    takeawayTab === "READY_ORDERS"
-                      ? "bg-white text-zinc-900 shadow-2xs font-bold"
-                      : "text-zinc-500 hover:text-zinc-800"
-                  }`}
-                >
-                  <span>Ready Orders</span>
-                  {activeTakeawayOrders.length > 0 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-[#E46254] text-white text-[10px] font-bold font-mono">
-                      {activeTakeawayOrders.length}
+                    <button
+                      type="button"
+                      onClick={() => setTakeawayTab("READY_ORDERS")}
+                      className={`flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        takeawayTab === "READY_ORDERS"
+                          ? "bg-white text-zinc-900 shadow-2xs font-bold"
+                          : "text-zinc-500 hover:text-zinc-800"
+                      }`}
+                    >
+                      <span>Queue</span>
+                      {activeTakeawayOrders.length > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-[#E46254] text-white text-[10px] font-bold font-mono">
+                          {activeTakeawayOrders.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 px-1 flex-1">
+                    <span className="text-xs font-bold text-zinc-900">New Token</span>
+                    <span suppressHydrationWarning className="font-mono text-xs px-2 py-0.5 rounded-lg bg-[#E46254]/10 text-[#E46254] font-bold border border-[#E46254]/20">
+                      #{currentToken}
                     </span>
-                  )}
-                </button>
+                  </div>
+                )}
+
+                {(takeawayTab === "CURRENT_ORDER" || takeawayFlowMode !== "PICKUP_QUEUE") && takeawayCart.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleHoldTakeawayCart}
+                      className="px-2 py-1.5 text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                      title="Hold this order and bill next customer"
+                    >
+                      <Clock size={12} />
+                      <span>Hold</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearTakeawayCart}
+                      className="p-1.5 text-zinc-400 hover:text-red-500 rounded-lg hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+                      title="Clear Current Cart"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </>
+                )}
               </div>
 
-              {takeawayTab === "CURRENT_ORDER" && takeawayCart.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClearTakeawayCart}
-                  className="p-1.5 text-zinc-400 hover:text-red-500 rounded-lg hover:bg-red-50 transition-colors cursor-pointer shrink-0"
-                  title="Clear Current Cart"
-                >
-                  <Trash2 size={13} />
-                </button>
+              {/* Held Carts Quick-Resume Bar */}
+              {heldTakeawayOrders.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 slim-scrollbar">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 shrink-0">
+                    Held:
+                  </span>
+                  {heldTakeawayOrders.map((h) => {
+                    const hTotal = h.items.reduce((s, it) => s + it.price * it.quantity, 0);
+                    return (
+                      <div
+                        key={h.id}
+                        className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200/80 rounded-lg pl-2 pr-1 py-0.5 shrink-0"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleResumeHeldOrder(h.id)}
+                          className="text-[11px] font-bold text-amber-900 hover:text-[#E46254] cursor-pointer flex items-center gap-1"
+                          title="Restore this held order"
+                        >
+                          <span>{h.label}</span>
+                          <span className="font-mono text-[10px] text-amber-700">₹{hTotal}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveHeldOrder(h.id)}
+                          className="p-0.5 text-amber-600/70 hover:text-red-600 cursor-pointer"
+                          title="Discard held cart"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Quick 6-Second Last Fired Token Reprint & Cancel Bar */}
+              {lastFiredTakeaway && (
+                <div className="px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2 animate-in fade-in duration-150">
+                  <span className="text-[11px] font-bold text-emerald-900 truncate">
+                    ✓ Token #{lastFiredTakeaway.token} Completed (₹{lastFiredTakeaway.order.total})
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleReprintTakeawayOrder(lastFiredTakeaway.order)}
+                      className="px-2 py-0.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Printer size={11} />
+                      <span>Reprint</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCancelTokenReason("Customer changed mind");
+                        setCancelTokenModal({
+                          order: lastFiredTakeaway.order,
+                          token: lastFiredTakeaway.token,
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
+                      title="Cancel & refund this token"
+                    >
+                      <X size={11} />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
 
-            {takeawayTab === "CURRENT_ORDER" ? (
+            {takeawayTab === "CURRENT_ORDER" || takeawayFlowMode !== "PICKUP_QUEUE" ? (
               <div className="flex-1 flex flex-col overflow-hidden">
-                {/* Streamlined Customer Information Trigger (Collapsible) */}
+                {/* Streamlined Customer Information Trigger + Returning Guest Lookup */}
                 <div className="px-4 py-2 bg-[#FAF8F7] border-b border-zinc-200/80 shrink-0">
                   {!showGuestDetails && !takeawayCustomerName && !takeawayCustomerPhone ? (
                     <button
@@ -3905,8 +5388,7 @@ export default function PosPage() {
                       onClick={() => setShowGuestDetails(true)}
                       className="text-xs text-zinc-500 hover:text-zinc-900 flex items-center gap-1.5 font-medium py-0.5 transition-colors cursor-pointer"
                     >
-                      {/* Icon removed */}
-                      <span>+ Add Customer Details (Optional)</span>
+                      <span>+ Add Customer / Phone Lookup (Optional)</span>
                     </button>
                   ) : (
                     <div className="space-y-2">
@@ -3923,6 +5405,16 @@ export default function PosPage() {
                         </button>
                       </div>
                       <div className="flex items-center gap-2">
+                        <div className="relative w-36">
+                          <Phone className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" size={12} />
+                          <input
+                            type="tel"
+                            placeholder="Phone (auto-lookup)"
+                            value={takeawayCustomerPhone}
+                            onChange={(e) => setTakeawayCustomerPhone(e.target.value)}
+                            className="w-full pl-7 pr-2.5 py-1.5 bg-white border border-zinc-200/80 rounded-lg text-xs font-mono font-medium outline-none focus:border-[#E46254] placeholder:text-zinc-400"
+                          />
+                        </div>
                         <div className="relative flex-1">
                           <User className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" size={12} />
                           <input
@@ -3933,17 +5425,23 @@ export default function PosPage() {
                             className="w-full pl-7 pr-2.5 py-1.5 bg-white border border-zinc-200/80 rounded-lg text-xs font-medium outline-none focus:border-[#E46254] placeholder:text-zinc-400"
                           />
                         </div>
-                        <div className="relative w-36">
-                          <Phone className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" size={12} />
-                          <input
-                            type="tel"
-                            placeholder="Phone"
-                            value={takeawayCustomerPhone}
-                            onChange={(e) => setTakeawayCustomerPhone(e.target.value)}
-                            className="w-full pl-7 pr-2.5 py-1.5 bg-white border border-zinc-200/80 rounded-lg text-xs font-mono font-medium outline-none focus:border-[#E46254] placeholder:text-zinc-400"
-                          />
-                        </div>
                       </div>
+                      {matchedTakeawayGuest && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200/80 flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-semibold text-amber-900 truncate">
+                            Returning: {matchedTakeawayGuest.name} · {matchedTakeawayGuest.visits} visit{matchedTakeawayGuest.visits === 1 ? "" : "s"}
+                          </span>
+                          {matchedTakeawayGuest.lastItems && matchedTakeawayGuest.lastItems.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleRepeatLastGuestOrder}
+                              className="px-2 py-0.5 rounded-md bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-[10px] font-bold shrink-0 cursor-pointer"
+                            >
+                              Repeat Last Order
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3957,131 +5455,223 @@ export default function PosPage() {
                       </div>
                       <h4 className="font-bold text-xs text-zinc-700">Ticket is empty</h4>
                       <p className="text-[11px] text-zinc-400 mt-1 max-w-[200px]">
-                        Tap any dish from the catalog on the left to start billing Token #{currentToken}.
+                        Tap any dish from the catalog on the left or type &apos;2 MT&apos; + Enter.
                       </p>
                     </div>
                   ) : (
-                    takeawayCart.map((item) => (
-                      <div
-                        key={item.id}
-                        className="p-3 bg-white rounded-2xl border border-zinc-200/80 hover:border-zinc-300 transition-all flex items-start justify-between gap-3 group shadow-2xs"
-                      >
-                        <div className="flex-1 min-w-0">
-                          <span className="font-bold text-xs text-zinc-900 block truncate">
-                            {item.name}
-                          </span>
-                          {item.notes && (
-                            <span className="text-[10px] text-zinc-500 italic block mt-0.5 line-clamp-1">
-                              {item.notes}
-                            </span>
+                    takeawayCart.map((item) => {
+                      const isEditingNote = editingTakeawayNoteId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-3 bg-white rounded-2xl border border-zinc-200/80 hover:border-zinc-300 transition-all space-y-2 group shadow-2xs"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex-1 min-w-0">
+                              <span className="font-bold text-xs text-zinc-900 block truncate">
+                                {item.name}
+                              </span>
+                              {item.notes && !isEditingNote && (
+                                <span className="text-[10.5px] text-amber-800 bg-amber-50 border border-amber-200/70 px-1.5 py-0.5 rounded inline-block mt-0.5">
+                                  Note: {item.notes}
+                                </span>
+                              )}
+                              <div className="flex items-center gap-2 mt-1">
+                                <span className="font-mono text-xs font-bold text-zinc-700">
+                                  ₹{item.price * item.quantity}
+                                </span>
+                                <span className="text-[10.5px] text-zinc-400 font-mono">
+                                  (₹{item.price} each)
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Note Toggle, Quantity Stepper & Remove */}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setEditingTakeawayNoteId(isEditingNote ? null : item.id)}
+                                className={`w-6 h-6 flex items-center justify-center rounded border transition-colors cursor-pointer ${
+                                  isEditingNote || item.notes
+                                    ? "bg-amber-50 text-amber-700 border-amber-300"
+                                    : "bg-white text-zinc-400 border-zinc-200/80 hover:text-zinc-800 hover:bg-zinc-50"
+                                }`}
+                                title="Edit cooking / packing note"
+                              >
+                                <Pencil size={11} />
+                              </button>
+
+                              <div className="flex items-center bg-white border border-zinc-200/80 rounded-lg p-0.5 shadow-2xs">
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateTakeawayQty(item.id, -1)}
+                                  className="w-6 h-6 flex items-center justify-center text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 rounded cursor-pointer"
+                                >
+                                  <Minus size={11} />
+                                </button>
+                                <span className="w-6 text-center font-mono font-bold text-xs text-zinc-900">
+                                  {item.quantity}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateTakeawayQty(item.id, 1)}
+                                  className="w-6 h-6 flex items-center justify-center text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 rounded cursor-pointer"
+                                >
+                                  <Plus size={11} />
+                                </button>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveTakeawayItem(item.id)}
+                                className="w-6 h-6 flex items-center justify-center text-zinc-400 hover:text-red-500 rounded hover:bg-red-50 transition-colors cursor-pointer"
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {isEditingNote && (
+                            <div className="pt-1.5 border-t border-zinc-100 space-y-1.5 animate-in fade-in duration-100">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {["Less spicy", "Extra spicy", "No onion/garlic", "Pack separate", "No ice"].map((chip) => (
+                                  <button
+                                    key={chip}
+                                    type="button"
+                                    onClick={() => {
+                                      const existing = (item.notes || "").trim();
+                                      const next = existing
+                                        ? existing.toLowerCase().includes(chip.toLowerCase())
+                                          ? existing
+                                          : `${existing}, ${chip}`
+                                        : chip;
+                                      handleUpdateTakeawayItemNote(item.id, next);
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-amber-50 hover:text-amber-900 text-zinc-600 text-[10px] font-semibold cursor-pointer"
+                                  >
+                                    + {chip}
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  placeholder="Type item note (e.g. less oil)..."
+                                  value={item.notes || ""}
+                                  onChange={(e) => handleUpdateTakeawayItemNote(item.id, e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      setEditingTakeawayNoteId(null);
+                                    }
+                                  }}
+                                  className="flex-1 px-2.5 py-1 bg-zinc-50 border border-zinc-200 rounded-lg text-[11px] outline-none focus:border-[#E46254]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingTakeawayNoteId(null)}
+                                  className="px-2 py-1 rounded-lg bg-zinc-900 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  Done
+                                </button>
+                              </div>
+                            </div>
                           )}
-                          <div className="flex items-center gap-2 mt-1">
-                            <span className="font-mono text-xs font-bold text-zinc-700">
-                              ₹{item.price * item.quantity}
-                            </span>
-                            <span className="text-[10.5px] text-zinc-400 font-mono">
-                              (₹{item.price} each)
-                            </span>
-                          </div>
                         </div>
-
-                        {/* Quantity Stepper & Remove */}
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <div className="flex items-center bg-white border border-zinc-200/80 rounded-lg p-0.5 shadow-2xs">
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateTakeawayQty(item.id, -1)}
-                              className="w-6 h-6 flex items-center justify-center text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 rounded cursor-pointer"
-                            >
-                              <Minus size={11} />
-                            </button>
-                            <span className="w-6 text-center font-mono font-bold text-xs text-zinc-900">
-                              {item.quantity}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateTakeawayQty(item.id, 1)}
-                              className="w-6 h-6 flex items-center justify-center text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 rounded cursor-pointer"
-                            >
-                              <Plus size={11} />
-                            </button>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveTakeawayItem(item.id)}
-                            className="w-6 h-6 flex items-center justify-center text-zinc-400 hover:text-red-500 rounded hover:bg-red-50 transition-colors cursor-pointer"
-                          >
-                            <X size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
-                {/* Compact Luxury Takeaway Dock — Ultra-clean 1-Row Controls & Space Reclaimed */}
+                {/* Compact Luxury Takeaway Dock — Order Note + Dynamic Packaging + Payment Controls */}
                 <div className="p-3.5 bg-white border-t border-zinc-100 space-y-2.5 shrink-0">
-                  {/* Row 1: Packaging Capsule + Payment Mode Pills + Discount Toggle */}
+                  {/* Order-level Note Bar (Kitchen / Packing instructions) */}
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      placeholder="Order note (e.g. no cutlery, extra chutney, call on arrival)..."
+                      value={takeawayBatchNote}
+                      onChange={(e) => setTakeawayBatchNote(e.target.value)}
+                      className="flex-1 px-2.5 py-1.5 bg-zinc-50 border border-zinc-200/80 rounded-xl text-[11px] font-medium outline-none focus:border-[#E46254] focus:bg-white placeholder:text-zinc-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTakeawayBatchNote((prev) =>
+                          prev.toLowerCase().includes("no cutlery")
+                            ? prev
+                            : prev
+                              ? `${prev}, No cutlery`
+                              : "No cutlery"
+                        )
+                      }
+                      className="px-2 py-1.5 rounded-xl bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 text-[10px] font-bold text-zinc-600 shrink-0 cursor-pointer"
+                    >
+                      No Cutlery
+                    </button>
+                  </div>
+
+                  {/* Row 1: Configurable Packaging Capsule + Cash Change Calculator + Discount */}
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    {/* Packaging Selector Capsule */}
                     <div className="flex items-center bg-zinc-50 border border-zinc-200/70 p-0.5 rounded-xl">
                       {(
                         [
-                          { id: "NONE", label: "No Bag", price: 0 },
-                          { id: "BAG_5", label: "Paper Bag", price: 5 },
-                          { id: "BOX_15", label: "Box", price: 15 },
+                          { id: "NONE", label: "No Bag", unitPrice: 0 },
+                          { id: "BAG_5", label: "Paper Bag", unitPrice: takeawayBagPrice },
+                          { id: "BOX_15", label: "Box", unitPrice: takeawayBoxPrice },
                         ] as const
                       ).map((pkg) => (
                         <button
                           key={pkg.id}
                           type="button"
                           onClick={() => setTakeawayPackagingTier(pkg.id)}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
+                          className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
                             takeawayPackagingTier === pkg.id
                               ? "bg-white text-zinc-900 shadow-2xs border border-zinc-200/80"
                               : "text-zinc-500 hover:text-zinc-800"
                           }`}
                         >
-                          {pkg.label} {pkg.price > 0 && <span className="font-mono text-[10px] text-[#E46254]">+₹{pkg.price}</span>}
+                          {pkg.label}{" "}
+                          {pkg.unitPrice > 0 && (
+                            <span className="font-mono text-[10px] text-[#E46254]">
+                              +₹{pkg.unitPrice}
+                              {takeawayPackagingMode === "PER_ITEM" ? "/it" : ""}
+                            </span>
+                          )}
                         </button>
                       ))}
                     </div>
 
-                    {/* Payment Mode Pills */}
-                    <div className="flex items-center gap-1">
-                      {(["UPI", "CASH", "CARD"] as const).map((mode) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => {
-                            setTakeawayPaymentMethod(mode);
-                            if (mode === "CASH") setShowCashTenderModal(true);
-                          }}
-                          className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
-                            takeawayPaymentMethod === mode
-                              ? "bg-[#E46254] text-white border-[#E46254] shadow-xs"
-                              : "bg-white text-zinc-600 border-zinc-200/80 hover:bg-zinc-50"
-                          }`}
-                        >
-                          {mode === "UPI" ? "UPI / QR" : mode === "CASH" ? "Cash" : "Card"}
-                        </button>
-                      ))}
-                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTakeawayPaymentMethod("CASH");
+                          setCashTenderContext("TAKEAWAY");
+                          setShowCashTenderModal(true);
+                        }}
+                        disabled={takeawayCart.length === 0}
+                        className="px-2 py-1 rounded-xl text-[11px] font-bold border border-zinc-200/80 bg-zinc-50 hover:bg-zinc-100 text-zinc-700 disabled:opacity-40 transition-colors cursor-pointer"
+                        title="Calculate change for Cash tender"
+                      >
+                        ₹ Change
+                      </button>
 
-                    {/* Discount Button */}
-                    <button
-                      type="button"
-                      onClick={() => setTakeawayShowDiscount((v) => !v)}
-                      className={`px-2 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
-                        takeawayDiscountAmount > 0
-                          ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                          : "text-zinc-400 hover:text-[#E46254]"
-                      }`}
-                    >
-                      <Tag size={10} />
-                      <span>{takeawayDiscountAmount > 0 ? `-₹${takeawayDiscountAmount.toFixed(0)}` : "+ Discount"}</span>
-                    </button>
+                      {/* Discount Button */}
+                      <button
+                        type="button"
+                        onClick={() => setTakeawayShowDiscount((v) => !v)}
+                        className={`px-2 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                          takeawayDiscountAmount > 0
+                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                            : "text-zinc-400 hover:text-[#E46254]"
+                        }`}
+                      >
+                        <Tag size={10} />
+                        <span>{takeawayDiscountAmount > 0 ? `-₹${takeawayDiscountAmount.toFixed(0)}` : "+ Discount"}</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Popdown Discount Slider */}
@@ -4209,133 +5799,255 @@ export default function PosPage() {
                     </div>
                   )}
 
-                  {/* Big Action Punch Button */}
-                  <button
-                    type="button"
-                    disabled={takeawayCart.length === 0 || isSubmitting}
-                    onClick={() => {
-                      if (takeawayPaymentMethod === "CASH" && (!cashTenderAmount || Number(cashTenderAmount) < takeawayTotal)) {
-                        setShowCashTenderModal(true);
-                        return;
-                      }
-                      handleCollectAndFireTakeaway();
-                    }}
-                    className={`w-full py-3 rounded-2xl font-black text-sm tracking-wide shadow-xs flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                      takeawayCart.length === 0 || isSubmitting
-                        ? "bg-zinc-200 text-zinc-400 cursor-not-allowed"
-                        : "bg-[#E46254] hover:bg-[#d55345] text-white active:scale-[0.99]"
-                    }`}
-                  >
-                    {isSubmitting ? (
-                      <>
-                        <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                        <span>Punching Token #{currentToken}...</span>
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle2 size={16} />
-                        <span>COLLECT & FIRE TOKEN #{currentToken} (₹{takeawayTotal})</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              /* TAB 2: READY ORDERS & ACTIVE QUEUE */
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 slim-scrollbar bg-[#FAF8F7]">
-                {activeTakeawayOrders.length === 0 ? (
-                  <div className="h-full min-h-[240px] flex flex-col items-center justify-center text-center text-zinc-400 p-6">
-                    <div className="w-12 h-12 rounded-2xl bg-white border border-zinc-200/80 flex items-center justify-center text-zinc-400 mb-3 shadow-2xs">
-                      <Clock size={20} />
-                    </div>
-                    <h4 className="font-bold text-xs text-zinc-700">No active orders in queue</h4>
-                    <p className="text-[11px] text-zinc-400 mt-1 max-w-[220px]">
-                      When orders are fired to kitchen, they appear here. Ready orders can be handed over to guests.
-                    </p>
-                  </div>
-                ) : (
-                  activeTakeawayOrders.map((order) => {
-                    const elapsed = Math.max(
-                      0,
-                      Math.floor((Date.now() - new Date(order.created_at).getTime()) / 60000)
-                    );
-                    const isReady = (order.status as string) === "READY";
-                    const tokenNum = order.table_no.replace("Takeaway", "Token #");
-                    const itemsSummary = Array.isArray(order.items_json)
-                      ? order.items_json.map((it: any) => `${it.quantity}x ${it.item?.name || it.name}`).join(", ")
-                      : "";
-
-                    return (
-                      <div
-                        key={order.id}
-                        className={`p-3.5 rounded-2xl border transition-all space-y-2.5 ${
-                          isReady
-                            ? "bg-emerald-50/80 border-emerald-300 ring-1 ring-emerald-300/40"
-                            : "bg-white border-zinc-200 shadow-2xs"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono font-black text-sm text-zinc-900">
-                                {tokenNum}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded text-[10.5px] font-bold ${
-                                  isReady
-                                    ? "bg-emerald-100 text-emerald-800"
-                                    : "bg-amber-100 text-amber-800"
-                                }`}
-                              >
-                                {isReady ? "Ready for Pickup" : "Kitchen Preparing"}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-zinc-500 mt-1 flex items-center gap-1.5">
-                              <span>{elapsed}m ago</span>
-                              {order.customer_name && <span>· {order.customer_name}</span>}
-                              {order.customer_phone && <span className="font-mono text-zinc-400">({order.customer_phone})</span>}
-                            </div>
-                          </div>
-
-                          <div className="text-right">
-                            <span className="font-mono font-bold text-sm text-zinc-900 block">
-                              ₹{order.total}
-                            </span>
-                            <span className="text-[10px] font-semibold text-zinc-500">
-                              {order.payment_method || "Paid"}
-                            </span>
-                          </div>
-                        </div>
-
-                        {itemsSummary && (
-                          <p className="text-[11px] text-zinc-600 line-clamp-2 bg-white/70 p-2 rounded-lg border border-zinc-200/60 font-medium">
-                            {itemsSummary}
-                          </p>
-                        )}
-
-                        <div className="flex items-center gap-2 pt-1 border-t border-zinc-200/60">
+                  {/* Petpooja-style Safe Payment Mode Selector + Pay Later Toggle + Save & Print */}
+                  <div className="space-y-2 pt-0.5">
+                    {takeawayFlowMode === "PICKUP_QUEUE" && (
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-50 border border-zinc-200/70">
+                        <span className="text-[11px] font-bold text-zinc-700">Payment Timing</span>
+                        <div className="inline-flex bg-white p-0.5 rounded-lg border border-zinc-200/80">
                           <button
                             type="button"
-                            onClick={() => handleMarkTakeawayHandedOver(order.id, order.table_no)}
-                            className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
+                            onClick={() => setTakeawayPayLater(false)}
+                            className={`px-2.5 py-0.5 rounded-md text-[10.5px] font-bold transition-all cursor-pointer ${
+                              !takeawayPayLater
+                                ? "bg-zinc-900 text-white shadow-2xs"
+                                : "text-zinc-500 hover:text-zinc-800"
+                            }`}
                           >
-                            <CheckCircle2 size={13} />
-                            <span>Hand Over to Customer</span>
+                            Collect Now
                           </button>
-
                           <button
                             type="button"
-                            onClick={() => handleReprintTakeawayOrder(order)}
-                            className="px-3 py-2 bg-white hover:bg-zinc-100 text-zinc-700 border border-zinc-200 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center gap-1 cursor-pointer"
-                            title="Reprint Receipt"
+                            onClick={() => setTakeawayPayLater(true)}
+                            className={`px-2.5 py-0.5 rounded-md text-[10.5px] font-bold transition-all cursor-pointer ${
+                              takeawayPayLater
+                                ? "bg-amber-500 text-white shadow-2xs"
+                                : "text-zinc-500 hover:text-zinc-800"
+                            }`}
                           >
-                            <Printer size={13} />
+                            Pay on Pickup
                           </button>
                         </div>
                       </div>
-                    );
-                  })
-                )}
+                    )}
+
+                    {!(takeawayFlowMode === "PICKUP_QUEUE" && takeawayPayLater) && (
+                      <>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {(
+                            [
+                              { id: "UPI", label: "UPI" },
+                              { id: "CASH", label: "Cash" },
+                              { id: "CARD", label: "Card" },
+                              { id: "SPLIT", label: "Split" },
+                            ] as const
+                          ).map((pm) => {
+                            const isSelected = takeawayPaymentMethod === pm.id;
+                            return (
+                              <button
+                                key={pm.id}
+                                type="button"
+                                onClick={() => {
+                                  setTakeawayPaymentMethod(pm.id);
+                                  if (pm.id !== "CASH") setCashTenderAmount("");
+                                  if (pm.id === "SPLIT" && !splitCashAmount && takeawayTotal > 1) {
+                                    setSplitCashAmount(String(Math.floor(takeawayTotal / 2)));
+                                  }
+                                }}
+                                className={`py-2 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                                  isSelected
+                                    ? "bg-zinc-900 text-white border-zinc-900 shadow-2xs"
+                                    : "bg-zinc-50 text-zinc-600 border-zinc-200 hover:bg-zinc-100 hover:text-zinc-900"
+                                }`}
+                              >
+                                {pm.id === "CARD" && <CreditCard size={12} />}
+                                <span>{pm.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {takeawayPaymentMethod === "SPLIT" && takeawayCart.length > 0 && (
+                          <div className="p-2.5 rounded-xl bg-zinc-50 border border-zinc-200/80 grid grid-cols-2 gap-2 animate-in fade-in duration-100">
+                            <div>
+                              <label className="text-[10px] font-bold text-zinc-500 block mb-0.5">Cash Part (₹)</label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={Math.max(1, takeawayTotal - 1)}
+                                placeholder="Cash ₹"
+                                value={splitCashAmount}
+                                onChange={(e) => setSplitCashAmount(e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs font-mono font-bold outline-none focus:border-[#E46254]"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[10px] font-bold text-zinc-500 block mb-0.5">UPI Balance (₹)</label>
+                              <div className="px-2.5 py-1.5 bg-white border border-zinc-200/70 rounded-lg text-xs font-mono font-black text-emerald-700">
+                                ₹{Math.max(0, takeawayTotal - Math.round(Number(splitCashAmount) || 0))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={takeawayCart.length === 0 || isSubmitting}
+                      onClick={() => handleCollectAndFireTakeaway()}
+                      className={`w-full py-3.5 rounded-2xl font-black text-xs sm:text-sm tracking-wide shadow-xs flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                        takeawayCart.length === 0 || isSubmitting
+                          ? "bg-zinc-200 text-zinc-400 cursor-not-allowed"
+                          : takeawayFlowMode === "PICKUP_QUEUE" && takeawayPayLater
+                            ? "bg-amber-600 hover:bg-amber-700 text-white active:scale-[0.99]"
+                            : "bg-[#E46254] hover:bg-[#d55345] text-white active:scale-[0.99]"
+                      }`}
+                    >
+                      <Printer size={15} />
+                      <span>
+                        {takeawayFlowMode === "PICKUP_QUEUE" && takeawayPayLater
+                          ? `Fire Token #${currentToken} (Pay on Pickup) · ₹${takeawayTotal}`
+                          : `Save & Print Token #${currentToken} · ₹${takeawayTotal}`}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* TAB 2: PICKUP QUEUE (Shown only in Queue Mode) */
+              <div className="flex-1 overflow-y-auto p-3.5 space-y-3 slim-scrollbar bg-[#FAF8F7]">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between px-0.5">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                      Active Pickup Queue ({activeTakeawayOrders.length})
+                    </span>
+                    {activeTakeawayOrders.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleClearOldTakeawayQueue}
+                        className="text-[11px] font-bold text-[#E46254] hover:underline cursor-pointer"
+                      >
+                        Clear Served / Old
+                      </button>
+                    )}
+                  </div>
+
+                  {activeTakeawayOrders.length === 0 ? (
+                    <div className="rounded-2xl bg-white border border-zinc-200/80 p-6 flex flex-col items-center justify-center text-center text-zinc-400">
+                      <Clock size={18} className="mb-2 text-zinc-400" />
+                      <h4 className="font-bold text-xs text-zinc-700">Pickup queue is clear</h4>
+                      <p className="text-[11px] text-zinc-400 mt-1">
+                        New tokens punched in Queue mode appear here until handed over.
+                      </p>
+                    </div>
+                  ) : (
+                    activeTakeawayOrders.map((order) => {
+                      const elapsed = Math.max(
+                        0,
+                        Math.floor((Date.now() - new Date(order.created_at).getTime()) / 60000)
+                      );
+                      const isReady = ["READY", "SERVED"].includes(order.status as string);
+                      const isUnpaid = order.payment_status !== "PAID";
+                      const tokenNum = order.table_no.replace("Takeaway", "Token");
+                      const parsedTokenInt = parseInt((order.table_no || "").match(/\d+/)?.[0] || "0", 10);
+                      const itemsSummary = Array.isArray(order.items_json)
+                        ? order.items_json.map((it: any) => `${it.quantity}x ${it.item?.name || it.name}`).join(", ")
+                        : "";
+
+                      return (
+                        <div
+                          key={order.id}
+                          className={`p-3.5 rounded-2xl border transition-all space-y-2.5 ${
+                            isReady
+                              ? "bg-emerald-50/80 border-emerald-300 ring-1 ring-emerald-300/40"
+                              : "bg-white border-zinc-200 shadow-2xs"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between">
+                            <div>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono font-black text-sm text-zinc-900">
+                                  {tokenNum}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10.5px] font-bold ${
+                                    isReady
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : "bg-amber-100 text-amber-800"
+                                  }`}
+                                >
+                                  {isReady ? "Ready for Pickup" : "Kitchen Preparing"}
+                                </span>
+                                {isUnpaid && (
+                                  <span className="px-2 py-0.5 rounded text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">
+                                    UNPAID · DUE
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-zinc-500 mt-1 flex items-center gap-1.5">
+                                <span>{elapsed}m ago</span>
+                                {order.customer_name && <span>· {order.customer_name}</span>}
+                                {order.customer_phone && <span className="font-mono text-zinc-400">({order.customer_phone})</span>}
+                              </div>
+                            </div>
+
+                            <div className="text-right">
+                              <span className="font-mono font-bold text-sm text-zinc-900 block">
+                                ₹{order.total}
+                              </span>
+                              <span className={`text-[10px] font-semibold ${isUnpaid ? "text-rose-600" : "text-zinc-500"}`}>
+                                {isUnpaid ? "Pay on Pickup" : order.payment_method || "Paid"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {itemsSummary && (
+                            <p className="text-[11px] text-zinc-600 line-clamp-2 bg-white/70 p-2 rounded-lg border border-zinc-200/60 font-medium">
+                              {itemsSummary}
+                            </p>
+                          )}
+
+                          <div className="flex items-center gap-2 pt-1 border-t border-zinc-200/60">
+                            <button
+                              type="button"
+                              onClick={() => handleMarkTakeawayHandedOver(order.id, order.table_no)}
+                              className={`flex-1 py-2 text-white rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer ${
+                                isUnpaid
+                                  ? "bg-[#E46254] hover:bg-[#d55345]"
+                                  : "bg-emerald-600 hover:bg-emerald-700"
+                              }`}
+                            >
+                              <CheckCircle2 size={13} />
+                              <span>{isUnpaid ? `Collect ₹${order.total} & Hand Over` : "Hand Over"}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleReprintTakeawayOrder(order)}
+                              className="px-2.5 py-2 bg-white hover:bg-zinc-100 text-zinc-700 border border-zinc-200 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center cursor-pointer"
+                              title="Reprint Receipt"
+                            >
+                              <Printer size={13} />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCancelTokenReason("Customer changed mind");
+                                setCancelTokenModal({ order, token: parsedTokenInt || 0 });
+                              }}
+                              className="px-2.5 py-2 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center cursor-pointer"
+                              title="Cancel & Refund Token"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -4343,118 +6055,301 @@ export default function PosPage() {
       </div>
 
       {/* ═════════════════════════════════════════════════════════════════ */}
-      {/* ── ZERO-FRICTION CASH TENDER CALCULATOR MODAL ── */}
-      {showCashTenderModal && (
-        <div className="fixed inset-0 z-[80] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+      {/* ── CANCEL / REFUND TAKEAWAY TOKEN MODAL ── */}
+      {cancelTokenModal && (
+        <div className="fixed inset-0 z-[85] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
           <div className="bg-white rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl overflow-hidden p-5 space-y-4 animate-in zoom-in-95 duration-150">
-            {/* Modal Header */}
             <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
               <div>
-                <h3 className="font-black text-base text-zinc-900 tracking-tight">Cash Payment Calculator</h3>
-                <p className="text-[11px] text-zinc-400 font-mono">Token #{currentToken} • Total Due: ₹{takeawayTotal}</p>
+                <h3 className="font-black text-base text-zinc-900 tracking-tight">
+                  Cancel Token #{cancelTokenModal.token}
+                </h3>
+                <p className="text-[11px] text-zinc-500 font-mono">
+                  {cancelTokenModal.order.payment_status === "PAID"
+                    ? `Paid ₹${cancelTokenModal.order.total} (${cancelTokenModal.order.payment_method || "PAID"}) — Refund logged`
+                    : `Unpaid Token · ₹${cancelTokenModal.order.total}`}
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setShowCashTenderModal(false)}
+                onClick={() => setCancelTokenModal(null)}
                 className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-zinc-100 text-zinc-400 hover:text-zinc-700 cursor-pointer"
               >
                 <X size={15} />
               </button>
             </div>
 
-            {/* Quick Cash Presets */}
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <span className="text-[10.5px] font-bold text-zinc-400 uppercase tracking-wider block">
-                Quick Preset Notes
+                Select Reason (Recorded in Audit Log)
               </span>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {[
-                  takeawayTotal,
-                  Math.ceil(takeawayTotal / 100) * 100,
-                  500,
-                  2000,
-                ]
-                  .filter((v, i, a) => a.indexOf(v) === i && v >= takeawayTotal)
-                  .map((amount) => (
-                    <button
-                      key={amount}
-                      type="button"
-                      onClick={() => setCashTenderAmount(String(amount))}
-                      className={`py-2 px-1 rounded-xl text-xs font-mono font-bold border transition-all cursor-pointer text-center ${
-                        cashTenderAmount === String(amount)
-                          ? "bg-[#E46254] text-white border-[#E46254] shadow-2xs"
-                          : "bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-50"
-                      }`}
-                    >
-                      {amount === takeawayTotal ? `Exact` : `₹${amount}`}
-                    </button>
-                  ))}
+                  "Customer changed mind",
+                  "Wrong item punched",
+                  "Kitchen out of stock",
+                  "Duplicate token",
+                ].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setCancelTokenReason(r)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      cancelTokenReason === r
+                        ? "bg-rose-600 text-white border-rose-600"
+                        : "bg-zinc-50 text-zinc-700 border-zinc-200 hover:bg-zinc-100"
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
               </div>
+              <input
+                type="text"
+                placeholder="Or enter custom reason..."
+                value={cancelTokenReason}
+                onChange={(e) => setCancelTokenReason(e.target.value)}
+                className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-rose-500 focus:bg-white"
+              />
             </div>
 
-            {/* Cash Received Input */}
-            <div className="space-y-1">
-              <label className="text-[11px] font-bold text-zinc-700">Cash Received from Customer</label>
-              <div className="relative">
-                <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400 font-mono font-bold text-sm">₹</span>
-                <input
-                  type="number"
-                  autoFocus
-                  placeholder="e.g. 500"
-                  value={cashTenderAmount}
-                  onChange={(e) => setCashTenderAmount(e.target.value)}
-                  className="w-full pl-8 pr-3 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-base font-mono font-black outline-none focus:border-[#E46254] focus:bg-white"
-                />
-              </div>
-            </div>
-
-            {/* Change to Return Banner */}
-            {cashChangeDue !== null && (
-              <div
-                className={`p-3 rounded-2xl text-xs font-bold flex items-center justify-between border ${
-                  cashChangeDue >= 0
-                    ? "bg-emerald-50 text-emerald-900 border-emerald-200"
-                    : "bg-amber-50 text-amber-900 border-amber-200"
-                }`}
+            <div className="pt-1 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCancelTokenModal(null)}
+                className="flex-1 py-2.5 rounded-xl border border-zinc-200 text-zinc-600 font-bold text-xs hover:bg-zinc-50 cursor-pointer"
               >
+                Keep Token
+              </button>
+              <button
+                type="button"
+                onClick={handleCancelTakeawayOrder}
+                className="flex-2 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs shadow-xs cursor-pointer active:scale-98 transition-all"
+              >
+                {cancelTokenModal.order.payment_status === "PAID"
+                  ? `Confirm Cancel & Refund ₹${cancelTokenModal.order.total}`
+                  : "Confirm Cancel Token"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── COLLECT PAYMENT ON PICKUP MODAL (PAY-LATER QUEUE TOKENS) ── */}
+      {collectQueueModal && (
+        <div className="fixed inset-0 z-[85] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl overflow-hidden p-5 space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+              <div>
+                <h3 className="font-black text-base text-zinc-900 tracking-tight">
+                  Collect Payment & Hand Over
+                </h3>
+                <p className="text-[11px] text-zinc-500 font-mono">
+                  {collectQueueModal.table_no.replace("Takeaway", "Token")} • Due: ₹{collectQueueModal.total}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCollectQueueModal(null)}
+                className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-zinc-100 text-zinc-400 hover:text-zinc-700 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1.5">
+              {(["UPI", "CASH", "CARD", "SPLIT"] as const).map((pm) => (
+                <button
+                  key={pm}
+                  type="button"
+                  onClick={() => {
+                    setCollectQueuePayMode(pm);
+                    if (pm === "SPLIT" && !collectQueueSplitCash && collectQueueModal.total > 1) {
+                      setCollectQueueSplitCash(String(Math.floor(collectQueueModal.total / 2)));
+                    }
+                  }}
+                  className={`py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                    collectQueuePayMode === pm
+                      ? "bg-zinc-900 text-white border-zinc-900"
+                      : "bg-zinc-50 text-zinc-600 border-zinc-200 hover:bg-zinc-100"
+                  }`}
+                >
+                  {pm}
+                </button>
+              ))}
+            </div>
+
+            {collectQueuePayMode === "SPLIT" && (
+              <div className="p-2.5 rounded-xl bg-zinc-50 border border-zinc-200/80 grid grid-cols-2 gap-2">
                 <div>
-                  <span className="text-[11px] uppercase tracking-wider block">
-                    {cashChangeDue >= 0 ? "Change to Return" : "Short Amount"}
-                  </span>
-                  <span className="text-[10px] text-zinc-500 font-normal">
-                    {cashChangeDue >= 0 ? "Return this exact balance" : "Customer still owes"}
-                  </span>
+                  <label className="text-[10px] font-bold text-zinc-500 block mb-0.5">Cash Part (₹)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={Math.max(1, collectQueueModal.total - 1)}
+                    value={collectQueueSplitCash}
+                    onChange={(e) => setCollectQueueSplitCash(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs font-mono font-bold outline-none focus:border-[#E46254]"
+                  />
                 </div>
-                <span className="font-mono text-xl font-black">
-                  ₹{Math.abs(cashChangeDue)}
-                </span>
+                <div>
+                  <label className="text-[10px] font-bold text-zinc-500 block mb-0.5">UPI Balance (₹)</label>
+                  <div className="px-2.5 py-1.5 bg-white border border-zinc-200/70 rounded-lg text-xs font-mono font-black text-emerald-700">
+                    ₹{Math.max(0, collectQueueModal.total - Math.round(Number(collectQueueSplitCash) || 0))}
+                  </div>
+                </div>
               </div>
             )}
 
-            {/* Confirm & Punch */}
-            <div className="pt-2 flex items-center gap-2">
+            <div className="pt-1 flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowCashTenderModal(false)}
+                onClick={() => setCollectQueueModal(null)}
                 className="flex-1 py-2.5 rounded-xl border border-zinc-200 text-zinc-600 font-bold text-xs hover:bg-zinc-50 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={takeawayCart.length === 0 || isSubmitting || (cashChangeDue !== null && cashChangeDue < 0)}
-                onClick={() => {
-                  setShowCashTenderModal(false);
-                  handleCollectAndFireTakeaway();
-                }}
-                className="flex-2 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55345] disabled:opacity-40 text-white font-black text-xs shadow-xs cursor-pointer active:scale-98 transition-all"
+                onClick={handleCollectQueuePaymentAndHandOver}
+                className="flex-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs shadow-xs cursor-pointer active:scale-98 transition-all"
               >
-                Confirm & Fire Token
+                Settle ₹{collectQueueModal.total} & Hand Over
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* ── ZERO-FRICTION CASH TENDER CALCULATOR MODAL (Takeaway & Dine-In) ── */}
+      {showCashTenderModal && (() => {
+        const isDineCtx = cashTenderContext === "DINE_IN";
+        const ctxTotal = isDineCtx ? grandTotal : takeawayTotal;
+        const ctxVal = isDineCtx ? dineInCashTender : cashTenderAmount;
+        const setCtxVal = isDineCtx ? setDineInCashTender : setCashTenderAmount;
+        const ctxParsed = parseFloat(ctxVal);
+        const ctxChange = !isNaN(ctxParsed) && ctxParsed > 0 ? Math.round(ctxParsed - ctxTotal) : null;
+
+        return (
+          <div className="fixed inset-0 z-[80] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+            <div className="bg-white rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl overflow-hidden p-5 space-y-4 animate-in zoom-in-95 duration-150">
+              {/* Modal Header */}
+              <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+                <div>
+                  <h3 className="font-black text-base text-zinc-900 tracking-tight">Cash Payment Calculator</h3>
+                  <p className="text-[11px] text-zinc-400 font-mono">
+                    {isDineCtx ? `${activeTableModal || "Table"}` : `Token #${currentToken}`} • Total Due: ₹{ctxTotal}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCashTenderModal(false)}
+                  className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-zinc-100 text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              {/* Quick Cash Presets */}
+              <div className="space-y-1.5">
+                <span className="text-[10.5px] font-bold text-zinc-400 uppercase tracking-wider block">
+                  Quick Preset Notes
+                </span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[
+                    ctxTotal,
+                    Math.ceil(ctxTotal / 100) * 100,
+                    500,
+                    2000,
+                  ]
+                    .filter((v, i, a) => a.indexOf(v) === i && v >= ctxTotal)
+                    .map((amount) => (
+                      <button
+                        key={amount}
+                        type="button"
+                        onClick={() => setCtxVal(String(amount))}
+                        className={`py-2 px-1 rounded-xl text-xs font-mono font-bold border transition-all cursor-pointer text-center ${
+                          ctxVal === String(amount)
+                            ? "bg-[#E46254] text-white border-[#E46254] shadow-2xs"
+                            : "bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-50"
+                        }`}
+                      >
+                        {amount === ctxTotal ? `Exact` : `₹${amount}`}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              {/* Cash Received Input */}
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-zinc-700">Cash Received from Customer</label>
+                <div className="relative">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400 font-mono font-bold text-sm">₹</span>
+                  <input
+                    type="number"
+                    autoFocus
+                    placeholder="e.g. 500"
+                    value={ctxVal}
+                    onChange={(e) => setCtxVal(e.target.value)}
+                    className="w-full pl-8 pr-3 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-base font-mono font-black outline-none focus:border-[#E46254] focus:bg-white"
+                  />
+                </div>
+              </div>
+
+              {/* Change to Return Banner */}
+              {ctxChange !== null && (
+                <div
+                  className={`p-3 rounded-2xl text-xs font-bold flex items-center justify-between border ${
+                    ctxChange >= 0
+                      ? "bg-emerald-50 text-emerald-900 border-emerald-200"
+                      : "bg-amber-50 text-amber-900 border-amber-200"
+                  }`}
+                >
+                  <div>
+                    <span className="text-[11px] uppercase tracking-wider block">
+                      {ctxChange >= 0 ? "Change to Return" : "Short Amount"}
+                    </span>
+                    <span className="text-[10px] text-zinc-500 font-normal">
+                      {ctxChange >= 0 ? "Return this exact balance" : "Customer still owes"}
+                    </span>
+                  </div>
+                  <span className="font-mono text-xl font-black">
+                    ₹{Math.abs(ctxChange)}
+                  </span>
+                </div>
+              )}
+
+              {/* Confirm */}
+              <div className="pt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCashTenderModal(false)}
+                  className="flex-1 py-2.5 rounded-xl border border-zinc-200 text-zinc-600 font-bold text-xs hover:bg-zinc-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    (isDineCtx ? subtotal === 0 : takeawayCart.length === 0) ||
+                    isSubmitting ||
+                    (ctxChange !== null && ctxChange < 0)
+                  }
+                  onClick={() => {
+                    setShowCashTenderModal(false);
+                    if (!isDineCtx) {
+                      handleCollectAndFireTakeaway("CASH");
+                    }
+                  }}
+                  className="flex-2 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55345] disabled:opacity-40 text-white font-black text-xs shadow-xs cursor-pointer active:scale-98 transition-all"
+                >
+                  {isDineCtx ? "Apply Cash Tender" : "Confirm & Fire Token"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── FULL-SCREEN TABLE COMMAND STATION MODAL ── */}
       {/* ═════════════════════════════════════════════════════════════════ */}
@@ -4487,7 +6382,7 @@ export default function PosPage() {
                   {isTablePaid ? (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-bold border border-emerald-200/70">
                       <CheckCircle2 size={11} />
-                      <span>Settled & Paid</span>
+                      <span>Paid · Still Seated</span>
                     </span>
                   ) : !isVacantTable ? (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254] text-[11px] font-bold border border-[#E46254]/20 shadow-2xs">
@@ -4526,15 +6421,17 @@ export default function PosPage() {
                 </button>
               </div>
 
-              {/* Guest CRM Button */}
+              {/* Guest CRM + Pax Button */}
               <button
                 type="button"
                 onClick={() => setIsGuestInfoModalOpen(true)}
-                className="flex items-center gap-1 px-3 py-1 rounded-full bg-white hover:bg-zinc-50 text-zinc-600 hover:text-zinc-900 text-xs font-semibold border border-zinc-200/70 transition-all cursor-pointer shadow-2xs"
-                title="Edit Guest Name / Phone"
+                className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-white hover:bg-zinc-50 text-zinc-600 hover:text-zinc-900 text-xs font-semibold border border-zinc-200/70 transition-all cursor-pointer shadow-2xs"
+                title="Edit Guest Name / Phone / Pax"
               >
-                <User size={12} className="text-zinc-400" />
-                <span className="truncate max-w-[120px]">{manualCustomerName || activeSession?.customerName || "Guest Details"}</span>
+                <Users size={12} className="text-[#E46254]" />
+                <span className="font-mono font-bold text-zinc-800">{dineInPax}P</span>
+                <span className="text-zinc-300">·</span>
+                <span className="truncate max-w-[110px]">{manualCustomerName || activeSession?.customerName || "Guest"}</span>
               </button>
 
               {!isVacantTable && (
@@ -4559,27 +6456,55 @@ export default function PosPage() {
               
               {/* Top Search Bar & Category Tabs */}
               <div className="bg-white/95 backdrop-blur-2xl border-b border-zinc-100 shrink-0">
-                {/* Search Row */}
-                <div className="px-4 pt-3.5 pb-2">
-                  <div className="relative">
+                {/* Search Row + Veg Filter Toggle */}
+                <div className="px-4 pt-3.5 pb-2 flex items-center gap-2">
+                  <div className="relative flex-1">
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" size={13} />
                     <input
+                      ref={dineInSearchInputRef}
                       type="text"
-                      placeholder="Search dishes..."
+                      placeholder="Search dish, #12, or '2 MT' + Enter (Press '/' to focus)..."
                       value={dishSearchQuery}
                       onChange={(e) => setDishSearchQuery(e.target.value)}
-                      className="w-full pl-8 pr-7 py-1.5 bg-zinc-50 border border-zinc-200/70 rounded-xl text-xs font-medium outline-none focus:border-[#E46254]/60 focus:bg-white text-zinc-900 transition-all placeholder-zinc-400"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleCatalogSearchEnter("DINE_IN");
+                        }
+                      }}
+                      className="w-full pl-8 pr-16 py-1.5 bg-zinc-50 border border-zinc-200/70 rounded-xl text-xs font-medium outline-none focus:border-[#E46254]/60 focus:bg-white text-zinc-900 transition-all placeholder-zinc-400"
                     />
-                    {dishSearchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setDishSearchQuery("")}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600"
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
+                    <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                      {dishSearchQuery && (
+                        <span className="hidden sm:inline text-[10px] font-mono text-zinc-400 bg-white px-1 py-0.2 rounded border border-zinc-200">
+                          ↵ Add
+                        </span>
+                      )}
+                      {dishSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setDishSearchQuery("")}
+                          className="text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setDineInVegOnly((v) => !v)}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                      dineInVegOnly
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-300 shadow-2xs"
+                        : "bg-zinc-50 text-zinc-600 border-zinc-200/80 hover:bg-zinc-100"
+                    }`}
+                    title="Filter Veg dishes only"
+                  >
+                    <span className={`w-2 h-2 rounded-sm border-[1.5px] ${dineInVegOnly ? "border-emerald-600 bg-emerald-500" : "border-emerald-500 bg-emerald-50"}`} />
+                    <span>Veg Only</span>
+                  </button>
                 </div>
 
                 {/* Category Bar with Full Mouse Wheel Scroll + Left/Right Chevron Controls */}
@@ -4638,6 +6563,7 @@ export default function PosPage() {
                       const cartMatches = manualCart.filter((c) => c.dishId === dish.id || c.name === dish.name);
                       const totalSelectedQty = cartMatches.reduce((s, it) => s + it.quantity, 0);
                       const firstCartItem = cartMatches[0];
+                      const shortMeta = menuShortCodes.get(dish.id);
 
                       return (
                         <div
@@ -4648,7 +6574,7 @@ export default function PosPage() {
                               : "bg-white border-zinc-200/70 hover:border-[#E46254]/30 hover:shadow-md"
                           }`}
                         >
-                          {/* Card Header: Veg dot + Clean Name with Ellipsis & Title */}
+                          {/* Card Header: Veg dot + Clean Name with Ellipsis & Short Code */}
                           <div className="flex items-start gap-1.5 mb-2">
                             <span
                               className={`mt-1 w-2.5 h-2.5 rounded-sm border-[1.5px] shrink-0 ${
@@ -4664,9 +6590,16 @@ export default function PosPage() {
                               >
                                 {dish.name}
                               </span>
-                              <span className="text-[10px] text-zinc-400 font-medium block truncate mt-0.5">
-                                {dish.category}
-                              </span>
+                              <div className="flex items-center gap-1.5 mt-0.5">
+                                <span className="text-[10px] text-zinc-400 font-medium truncate">
+                                  {dish.category}
+                                </span>
+                                {shortMeta && (
+                                  <span className="text-[9.5px] font-mono font-bold text-zinc-400 bg-zinc-100 px-1 rounded shrink-0">
+                                    #{shortMeta.indexNum}·{shortMeta.code}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -4811,70 +6744,136 @@ export default function PosPage() {
                       </button>
                     </div>
 
-                    <div className="space-y-1">
-                      {manualCart.map((it) => (
-                        <div key={it.id} className="flex items-center justify-between text-xs py-1.5 px-2 rounded-xl bg-white/60 hover:bg-white transition-colors">
-                          <div className="flex items-start gap-2 flex-1 pr-2 min-w-0">
-                            <span className="font-mono font-bold text-[#E46254] w-5 shrink-0 mt-0.5">
-                              {it.quantity}×
-                            </span>
-                            <div className="min-w-0">
-                              <span className="font-semibold text-zinc-900 block leading-tight truncate">{it.name}</span>
-                              {it.notes && (
-                                <span className="text-[10px] text-[#C2410C] font-medium block mt-0.5 truncate max-w-[190px]">
-                                  {it.notes}
+                    <div className="space-y-1.5">
+                      {manualCart.map((it) => {
+                        const isInlineNoteOpen = editingManualNoteId === it.id;
+                        return (
+                          <div key={it.id} className="py-1.5 px-2 rounded-xl bg-white/75 hover:bg-white transition-colors space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <div className="flex items-start gap-2 flex-1 pr-2 min-w-0">
+                                <span className="font-mono font-bold text-[#E46254] w-5 shrink-0 mt-0.5">
+                                  {it.quantity}×
                                 </span>
-                              )}
-                              <span className="text-[10px] text-zinc-400 font-mono">₹{it.price} each</span>
+                                <div className="min-w-0">
+                                  <span className="font-semibold text-zinc-900 block leading-tight truncate">{it.name}</span>
+                                  {it.notes && !isInlineNoteOpen && (
+                                    <span className="text-[10px] text-[#C2410C] font-medium block mt-0.5 truncate max-w-[190px]">
+                                      {it.notes}
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] text-zinc-400 font-mono">₹{it.price} each</span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingManualNoteId(isInlineNoteOpen ? null : it.id)}
+                                  className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
+                                    isInlineNoteOpen || it.notes
+                                      ? "bg-amber-50 text-amber-800 border-amber-300"
+                                      : "bg-white text-zinc-500 border-zinc-200 hover:text-zinc-800"
+                                  }`}
+                                  title="Quick inline note (e.g. less spicy)"
+                                >
+                                  Note
+                                </button>
+
+                                <div className="flex items-center bg-white rounded-lg border border-zinc-200">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateManualQty(it.id, -1)}
+                                    className="w-5 h-5 flex items-center justify-center text-zinc-600 hover:text-black cursor-pointer"
+                                  >
+                                    <Minus size={10} />
+                                  </button>
+                                  <span className="w-4 text-center font-mono font-bold text-xs">
+                                    {it.quantity}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateManualQty(it.id, 1)}
+                                    className="w-5 h-5 flex items-center justify-center text-zinc-600 hover:text-black cursor-pointer"
+                                  >
+                                    <Plus size={10} />
+                                  </button>
+                                </div>
+
+                                <span className="w-11 text-right font-mono font-bold text-zinc-900 tabular-nums text-xs">
+                                  ₹{it.price * it.quantity}
+                                </span>
+
+                                {/* Full customizer modal (portions/addons) */}
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditManualCartItem(it)}
+                                  className="text-zinc-400 hover:text-zinc-700 p-1 cursor-pointer"
+                                  title="Edit portion, addons, or notes"
+                                >
+                                  <Pencil size={11} />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setManualCart((prev) => prev.filter((i) => i.id !== it.id))}
+                                  className="text-zinc-300 hover:text-rose-600 p-1 cursor-pointer"
+                                  title="Remove item"
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
                             </div>
+
+                            {isInlineNoteOpen && (
+                              <div className="pt-1 border-t border-zinc-100 space-y-1">
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {["Less spicy", "No onion/garlic", "Extra crispy", "Pack separate"].map((chip) => (
+                                    <button
+                                      key={chip}
+                                      type="button"
+                                      onClick={() => {
+                                        const cur = (it.notes || "").trim();
+                                        const next = cur
+                                          ? cur.toLowerCase().includes(chip.toLowerCase())
+                                            ? cur
+                                            : `${cur}, ${chip}`
+                                          : chip;
+                                        handleUpdateManualItemNote(it.id, next);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-amber-50 hover:text-amber-900 text-zinc-600 text-[10px] font-semibold cursor-pointer"
+                                    >
+                                      + {chip}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    placeholder="Quick cooking note..."
+                                    value={it.notes || ""}
+                                    onChange={(e) => handleUpdateManualItemNote(it.id, e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        setEditingManualNoteId(null);
+                                      }
+                                    }}
+                                    className="flex-1 px-2 py-1 bg-zinc-50 border border-zinc-200 rounded-lg text-[11px] outline-none focus:border-[#E46254]"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingManualNoteId(null)}
+                                    className="px-2 py-1 rounded-lg bg-zinc-900 text-white text-[10px] font-bold cursor-pointer"
+                                  >
+                                    Done
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <div className="flex items-center bg-white rounded-lg border border-zinc-200">
-                              <button
-                                type="button"
-                                onClick={() => updateManualQty(it.id, -1)}
-                                className="w-5 h-5 flex items-center justify-center text-zinc-600 hover:text-black cursor-pointer"
-                              >
-                                <Minus size={10} />
-                              </button>
-                              <span className="w-4 text-center font-mono font-bold text-xs">
-                                {it.quantity}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => updateManualQty(it.id, 1)}
-                                className="w-5 h-5 flex items-center justify-center text-zinc-600 hover:text-black cursor-pointer"
-                              >
-                                <Plus size={10} />
-                              </button>
-                            </div>
-
-                            <span className="w-12 text-right font-mono font-bold text-zinc-900 tabular-nums text-xs">
-                              ₹{it.price * it.quantity}
-                            </span>
-
-                            {/* Edit customizations on staged item */}
-                            <button
-                              type="button"
-                              onClick={() => handleEditManualCartItem(it)}
-                              className="text-zinc-400 hover:text-zinc-700 p-1 cursor-pointer"
-                              title="Edit item customization"
-                            >
-                              <Pencil size={11} />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => setManualCart((prev) => prev.filter((i) => i.id !== it.id))}
-                              className="text-zinc-300 hover:text-rose-600 p-1 cursor-pointer"
-                              title="Remove item"
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     {/* Batch Instructions & Fire Button */}
@@ -4902,11 +6901,11 @@ export default function PosPage() {
                   </div>
                 )}
 
-                {/* 2. CHRONOLOGICAL FIRED ROUNDS STREAM */}
+                {/* 2. CHRONOLOGICAL FIRED ROUNDS STREAM (Latest Round on Top) */}
                 {activeSession && activeSession.rounds.length > 0 ? (
                   <div className="space-y-3">
                     {activeSession.rounds.map((round, roundIdx) => {
-                    const isNewest = roundIdx === activeSession.rounds.length - 1;
+                    const isNewest = roundIdx === 0;
                     const isHighlighted = highlightRoundId === round.orderId;
                     return (
                       <div
@@ -4919,17 +6918,22 @@ export default function PosPage() {
                         }`}
                       >
                         {/* Round Header */}
-                        <div className="flex items-center justify-between text-xs pb-1">
-                          <div className="flex items-center gap-2">
+                        <div className="flex items-center justify-between text-xs pb-1 gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-black text-zinc-900 font-mono text-xs">
                               Round #{round.roundNumber}
                             </span>
-                            {isHighlighted && (
+                            {round.status === "NEW" ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/20 text-[10px] font-bold">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
+                                <span>Pending</span>
+                              </span>
+                            ) : isHighlighted ? (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-black tracking-wide animate-pulse shadow-xs">
                                 <Sparkles size={10} />
                                 <span>NEW ROUND</span>
                               </span>
-                            )}
+                            ) : null}
                             <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border flex items-center gap-1 ${
                               round.source === "STAFF"
                                 ? "bg-blue-50 text-blue-700 border-blue-200"
@@ -4959,51 +6963,61 @@ export default function PosPage() {
                             </span>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleReprintKOT(round)}
-                              className="px-2 py-1 rounded-lg text-[11px] font-semibold text-zinc-600 bg-white hover:bg-zinc-50 border border-zinc-200 flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
-                              title="Reprint KOT"
-                            >
-                              <Printer size={11} />
-                              <span>KOT</span>
-                            </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {round.status === "NEW" ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isSubmitting}
+                                  onClick={() => handleApproveOrder(round.orderId, round.roundNumber)}
+                                  className="px-3 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-all active:scale-95 shadow-2xs"
+                                  title="Confirm order & print KOT"
+                                >
+                                  <Check size={11} strokeWidth={2.5} />
+                                  <span>Confirm</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSubmitting}
+                                  onClick={() => {
+                                    const matchedOrd = activeOrders.find((o) => o.id === round.orderId);
+                                    if (matchedOrd) {
+                                      setRejectOrderReason("Wrong table / unverified");
+                                      setRejectOrderModal(matchedOrd);
+                                    }
+                                  }}
+                                  className="p-1 rounded-lg text-zinc-400 hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition-colors cursor-pointer"
+                                  title="Decline unconfirmed order"
+                                >
+                                  <X size={12} />
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleReprintKOT(round)}
+                                  className="px-2 py-1 rounded-lg text-[11px] font-semibold text-zinc-600 bg-white hover:bg-zinc-50 border border-zinc-200 flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
+                                  title="Reprint KOT"
+                                >
+                                  <Printer size={11} />
+                                  <span>KOT</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setVoidRoundReason("Wrong round punched");
+                                    setVoidRoundModal(round);
+                                  }}
+                                  className="p-1 rounded-lg text-zinc-400 hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition-colors cursor-pointer"
+                                  title="Void entire round (Audit logged)"
+                                >
+                                  <X size={12} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
-
-                        {/* QR Approval Banner for Pending Orders */}
-                        {round.status === "NEW" && (
-                          <div className="bg-amber-50 border border-amber-200/80 rounded-xl p-2.5 flex items-center justify-between gap-2 animate-in fade-in">
-                            <div>
-                              <div className="text-[11px] font-bold text-amber-900">
-                                Guest QR Order Pending Approval
-                              </div>
-                              <div className="text-[10px] text-amber-700">
-                                Confirm table & fire to kitchen
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={isSubmitting}
-                                onClick={() => handleApproveOrder(round.orderId)}
-                                className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shadow-2xs cursor-pointer flex items-center gap-1 transition-colors active:scale-95"
-                              >
-                                <Check size={12} strokeWidth={2.5} />
-                                <span>Accept & Fire</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isSubmitting}
-                                onClick={() => handleRejectOrder(round.orderId)}
-                                className="px-2 py-1.5 rounded-lg bg-white hover:bg-zinc-100 text-zinc-600 text-[11px] font-medium border border-zinc-200 cursor-pointer transition-colors"
-                              >
-                                Reject
-                              </button>
-                            </div>
-                          </div>
-                        )}
 
                         {/* Round Items with Clean Edit & Remove controls */}
                         <div className="space-y-1.5">
@@ -5028,8 +7042,17 @@ export default function PosPage() {
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <span className="font-bold font-mono tabular-nums text-zinc-900 text-xs mr-0.5">
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleRepeatFiredItem(it)}
+                                  className="px-1.5 py-0.5 rounded-md bg-zinc-100 hover:bg-[#E46254] text-zinc-700 hover:text-white text-[10px] font-bold transition-colors cursor-pointer"
+                                  title="Repeat +1 into Unfired Round"
+                                >
+                                  +1
+                                </button>
+
+                                <span className="font-bold font-mono tabular-nums text-zinc-900 text-xs mx-0.5">
                                   ₹{it.price * it.quantity}
                                 </span>
 
@@ -5073,34 +7096,37 @@ export default function PosPage() {
                     </p>
                   </div>
                 ) : null}
+              </div>
 
-{/* 3. PREMIUM EDITORIAL BILL SUMMARY (No Grey Dullness) */}
+              {/* ── DOCKED BILL SUMMARY, PAYMENT MODES & 2-STAGE SETTLE DOCK ── */}
+              <div className="p-3.5 bg-white border-t border-zinc-200/80 space-y-2.5 shrink-0">
                 {subtotal > 0 && (
-                  <div className="rounded-2xl border border-zinc-200/80 bg-white overflow-hidden text-xs shadow-xs transition-all">
-                    {/* Compact Primary Bar — Clean Luxury White & Soft Brand */}
-                    <div className="px-4 py-3 flex items-center justify-between gap-3 bg-gradient-to-r from-white via-zinc-50/30 to-white">
-                      <div className="flex items-center gap-2">
+                  <div className="rounded-2xl border border-zinc-200/80 bg-zinc-50/40 overflow-hidden text-xs">
+                    {/* Compact Summary Bar — Always Visible Without Scrolling */}
+                    <div className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <button
                           type="button"
                           onClick={() => setShowBillBreakdown((v) => !v)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-[#E46254]/5 text-zinc-800 hover:text-[#E46254] text-[11px] font-bold border border-zinc-200/80 cursor-pointer transition-all shadow-2xs active:scale-95"
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-50 hover:bg-[#E46254]/5 text-zinc-700 hover:text-[#E46254] text-[11px] font-bold border border-zinc-200/80 cursor-pointer transition-all"
                         >
-                          <span>{showBillBreakdown ? "Hide Taxes" : "Taxes & Breakdown"}</span>
+                          <span>{showBillBreakdown ? "Hide Taxes" : "Taxes"}</span>
                           <span className="text-[10px] text-zinc-400 font-mono">({activeSession?.allItems?.length || 0})</span>
                         </button>
 
-                        {effectiveDiscount > 0 ? (
-                          <div className="flex items-center gap-1 text-emerald-700 font-bold text-[11px] bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200/80 shadow-2xs">
+                        {effectiveDiscount > 0 || isComplimentaryNC ? (
+                          <div className="flex items-center gap-1 text-emerald-700 font-bold text-[10.5px] bg-emerald-50 px-2 py-1 rounded-full border border-emerald-200/80">
                             <Tag size={10} />
-                            <span>-₹{effectiveDiscount.toFixed(0)}</span>
+                            <span>{isComplimentaryNC ? "NC (100%)" : `-₹${effectiveDiscount.toFixed(0)}`}</span>
                             <button
                               type="button"
                               onClick={() => {
+                                setIsComplimentaryNC(false);
                                 setDiscountPercent(0);
                                 setCustomDiscountRupees("");
                                 setShowDiscountControls(false);
                               }}
-                              className="text-[10px] text-zinc-400 hover:text-rose-600 underline ml-1 cursor-pointer"
+                              className="text-[10px] text-zinc-400 hover:text-rose-600 ml-0.5 cursor-pointer"
                             >
                               ✕
                             </button>
@@ -5115,22 +7141,35 @@ export default function PosPage() {
                             <span>+ Discount</span>
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSplitBillMode("EQUAL");
+                            setSplitBillWays(2);
+                            setSplitSelectedItemKeys(new Set());
+                            setIsSplitBillModalOpen(true);
+                          }}
+                          className="px-2 py-1 rounded-full bg-zinc-50 hover:bg-zinc-100 text-zinc-700 text-[10.5px] font-bold border border-zinc-200/80 cursor-pointer transition-colors"
+                          title="Split bill equally or by items"
+                        >
+                          Split
+                        </button>
                       </div>
 
-                      <div className="text-right">
-                        <div className="flex items-baseline justify-end gap-1.5">
-                          <span className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">Total</span>
-                          <span className="font-mono font-black text-lg text-zinc-900 tracking-tight">₹{grandTotal}</span>
+                      <div className="text-right shrink-0">
+                        <div className="flex items-baseline justify-end gap-1">
+                          <span className="text-[10.5px] font-bold text-zinc-400 uppercase">Total</span>
+                          <span className="font-mono font-black text-base text-zinc-900 tracking-tight">₹{grandTotal}</span>
                         </div>
-                        <span className="text-[10px] text-emerald-600 font-medium block">All taxes included</span>
                       </div>
                     </div>
 
-                    {/* Discount Input Popdown */}
+                    {/* Discount & 100% NC Popdown */}
                     {showDiscountControls && (
-                      <div className="px-4 py-3 bg-zinc-50/50 border-t border-zinc-100 space-y-2.5 animate-in fade-in duration-150">
+                      <div className="px-3 py-2.5 bg-zinc-50/70 border-t border-zinc-100 space-y-2 animate-in fade-in duration-150">
                         <div className="flex items-center justify-between text-zinc-700 text-[11px]">
-                          <span className="font-bold">Apply Bill Discount</span>
+                          <span className="font-bold">Bill Discount / Complimentary</span>
                           <button
                             type="button"
                             onClick={() => setShowDiscountControls(false)}
@@ -5139,19 +7178,20 @@ export default function PosPage() {
                             Close
                           </button>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           {[5, 10, 15, 20].map((pct) => (
                             <button
                               key={pct}
                               type="button"
                               onClick={() => {
+                                setIsComplimentaryNC(false);
                                 setDiscountPercent(pct);
                                 setCustomDiscountRupees("");
                               }}
-                              className={`flex-1 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer transition-all ${
-                                discountPercent === pct && !customDiscountRupees
-                                  ? "bg-[#E46254] text-white border-[#E46254] shadow-2xs"
-                                  : "bg-white text-zinc-700 border-zinc-200 hover:border-[#E46254]/40 hover:bg-[#E46254]/5"
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                                !isComplimentaryNC && discountPercent === pct && !customDiscountRupees
+                                  ? "bg-[#E46254] text-white border-[#E46254]"
+                                  : "bg-white text-zinc-700 border-zinc-200 hover:border-[#E46254]/40"
                               }`}
                             >
                               {pct}%
@@ -5162,27 +7202,59 @@ export default function PosPage() {
                             placeholder="Flat ₹"
                             value={customDiscountRupees}
                             onChange={(e) => {
+                              setIsComplimentaryNC(false);
                               setCustomDiscountRupees(e.target.value);
                               setDiscountPercent(0);
                             }}
-                            className="w-24 px-2.5 py-1.5 bg-white border border-zinc-200 rounded-xl text-xs font-mono font-bold outline-none focus:border-[#E46254] shadow-2xs"
+                            className="w-20 px-2 py-1 bg-white border border-zinc-200 rounded-lg text-xs font-mono font-bold outline-none focus:border-[#E46254]"
                           />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsComplimentaryNC((v) => !v);
+                              setDiscountPercent(0);
+                              setCustomDiscountRupees("");
+                            }}
+                            className={`px-2 py-1 rounded-lg text-[10.5px] font-bold border cursor-pointer transition-all ${
+                              isComplimentaryNC
+                                ? "bg-emerald-600 text-white border-emerald-600"
+                                : "bg-white text-zinc-600 border-zinc-200 hover:bg-emerald-50 hover:text-emerald-700"
+                            }`}
+                            title="Mark table 100% Complimentary / No Charge"
+                          >
+                            100% NC
+                          </button>
                         </div>
                       </div>
                     )}
 
-                    {/* Expandable Breakdown Drawer */}
+                    {/* Expandable Tax Breakdown + Per-Table Service Charge Waive */}
                     {showBillBreakdown && (
-                      <div className="px-4 py-3 bg-white border-t border-zinc-100 space-y-2 animate-in fade-in duration-150 text-[11.5px]">
+                      <div className="px-3 py-2.5 bg-white border-t border-zinc-100 space-y-1.5 animate-in fade-in duration-150 text-[11px]">
                         <div className="flex justify-between text-zinc-600">
                           <span>Items Subtotal</span>
                           <span className="font-mono font-bold text-zinc-800">₹{subtotal}</span>
                         </div>
 
-                        {serviceChargeAmount > 0 && (
-                          <div className="flex justify-between text-zinc-500">
-                            <span>Service Charge ({taxSettings.serviceChargeRate}%)</span>
-                            <span className="font-mono font-medium text-zinc-700">₹{serviceChargeAmount.toFixed(1)}</span>
+                        {taxSettings.serviceChargeEnabled && (
+                          <div className="flex items-center justify-between text-zinc-500">
+                            <div className="flex items-center gap-1.5">
+                              <span>Service Charge ({taxSettings.serviceChargeRate}%)</span>
+                              <button
+                                type="button"
+                                onClick={() => setWaiveServiceCharge((v) => !v)}
+                                className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold border cursor-pointer ${
+                                  waiveServiceCharge
+                                    ? "bg-amber-50 text-amber-800 border-amber-300"
+                                    : "bg-zinc-50 text-zinc-500 border-zinc-200 hover:text-zinc-800"
+                                }`}
+                              >
+                                {waiveServiceCharge ? "Waived (Restore)" : "Waive"}
+                              </button>
+                            </div>
+                            <span className={`font-mono font-medium ${waiveServiceCharge ? "line-through text-zinc-300" : "text-zinc-700"}`}>
+                              ₹{serviceChargeAmount.toFixed(1)}
+                            </span>
                           </div>
                         )}
 
@@ -5212,7 +7284,7 @@ export default function PosPage() {
                         )}
 
                         {roundOff !== 0 && (
-                          <div className="flex justify-between text-zinc-400 text-[10.5px]">
+                          <div className="flex justify-between text-zinc-400 text-[10px]">
                             <span>Round-off</span>
                             <span className="font-mono">
                               {roundOff > 0 ? `+₹${roundOff}` : `-₹${Math.abs(roundOff)}`}
@@ -5223,10 +7295,114 @@ export default function PosPage() {
                     )}
                   </div>
                 )}
-              </div>
 
-              {/* ── ACTION DOCK: PRINT BILL & SIMPLE SETTLE BUTTON (NO EMOJI, NO DESCRIPTION) ── */}
-              <div className="p-4 bg-white border-t border-zinc-100 space-y-2 shrink-0">
+                {/* Payment Mode Selector (Shown cleanly before Stage 1 Payment Collected) */}
+                {!isTablePaid && subtotal > 0 && !isComplimentaryNC && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <div className="grid grid-cols-4 gap-1 flex-1">
+                        {(
+                          [
+                            { id: "UPI", label: "UPI" },
+                            { id: "CASH", label: "Cash" },
+                            { id: "CARD", label: "Card" },
+                            { id: "SPLIT", label: "Split" },
+                          ] as const
+                        ).map((pm) => {
+                          const isSelected = dineInPaymentMethod === pm.id;
+                          return (
+                            <button
+                              key={pm.id}
+                              type="button"
+                              onClick={() => {
+                                setDineInPaymentMethod(pm.id);
+                                if (pm.id !== "CASH") setDineInCashTender("");
+                                if (pm.id === "SPLIT" && !dineInSplitCash && grandTotal > 1) {
+                                  setDineInSplitCash(String(Math.floor(grandTotal / 2)));
+                                }
+                              }}
+                              className={`py-1.5 px-2 rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                                isSelected
+                                  ? "bg-zinc-900 text-white border-zinc-900 shadow-2xs"
+                                  : "bg-zinc-50 text-zinc-600 border-zinc-200 hover:bg-zinc-100 hover:text-zinc-900"
+                              }`}
+                            >
+                              {pm.id === "CARD" && <CreditCard size={11} />}
+                              <span>{pm.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDineInPaymentMethod("CASH");
+                          setCashTenderContext("DINE_IN");
+                          setShowCashTenderModal(true);
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold border border-zinc-200/80 bg-zinc-50 hover:bg-zinc-100 text-zinc-700 transition-colors cursor-pointer shrink-0"
+                        title="Calculate Cash change"
+                      >
+                        ₹ Change
+                      </button>
+                    </div>
+
+                    {dineInPaymentMethod === "CASH" && dineInCashTender && dineInCashChangeDue !== null && (
+                      <div
+                        onClick={() => {
+                          setCashTenderContext("DINE_IN");
+                          setShowCashTenderModal(true);
+                        }}
+                        className={`px-3 py-1 rounded-xl text-[11px] font-bold flex items-center justify-between cursor-pointer border ${
+                          dineInCashChangeDue >= 0
+                            ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                            : "bg-red-50 text-red-700 border-red-200"
+                        }`}
+                      >
+                        <span>Cash: ₹{dineInCashTender} · {dineInCashChangeDue >= 0 ? "Change:" : "Short:"}</span>
+                        <span className="font-mono font-black">₹{Math.abs(dineInCashChangeDue)}</span>
+                      </div>
+                    )}
+
+                    {dineInPaymentMethod === "SPLIT" && (
+                      <div className="p-2 rounded-xl bg-zinc-50 border border-zinc-200/80 grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[10px] font-bold text-zinc-500 block mb-0.5">Cash Part (₹)</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={Math.max(1, grandTotal - 1)}
+                            value={dineInSplitCash}
+                            onChange={(e) => setDineInSplitCash(e.target.value)}
+                            className="w-full px-2 py-1 bg-white border border-zinc-200 rounded-lg text-xs font-mono font-bold outline-none focus:border-[#E46254]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-zinc-500 block mb-0.5">UPI Balance (₹)</label>
+                          <div className="px-2 py-1 bg-white border border-zinc-200/70 rounded-lg text-xs font-mono font-black text-emerald-700">
+                            ₹{Math.max(0, grandTotal - Math.round(Number(dineInSplitCash) || 0))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Per-Table Override: 1-Click Free Table vs Guest Still Seated */}
+                {!isTablePaid && subtotal > 0 && activeSession && activeSession.rounds.length > 0 && (
+                  <label className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-[#FAF8F7] border border-zinc-200/70 cursor-pointer select-none hover:bg-zinc-100/70 transition-colors">
+                    <span className="text-[11px] font-semibold text-zinc-600">
+                      Guest still seated after paying <span className="text-zinc-400 font-normal">(keep Green Paid)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={keepTableSeatedAfterPay}
+                      onChange={(e) => setKeepTableSeatedAfterPay(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#E46254] rounded cursor-pointer"
+                    />
+                  </label>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
@@ -5237,35 +7413,58 @@ export default function PosPage() {
                     <span>Print Bill</span>
                   </button>
 
-                  {!isTablePaid ? (
+                  {!isTablePaid ? (() => {
+                    const hasUnfiredStaged = manualCart.length > 0;
+                    const hasPendingRound = Boolean(activeSession?.rounds.some((r) => r.status === "NEW"));
+                    const noFiredRounds = !activeSession || activeSession.rounds.length === 0;
+                    return (
                     <button
                       type="button"
                       disabled={
                         subtotal === 0 ||
                         isSubmitting ||
-                        !activeSession ||
-                        activeSession.rounds.length === 0
+                        noFiredRounds ||
+                        hasUnfiredStaged ||
+                        hasPendingRound
                       }
                       onClick={handlePaymentCollected}
-                      className="sm:col-span-2 py-3 px-4 rounded-xl bg-[#E46254] hover:bg-[#d55345] disabled:opacity-30 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center justify-center cursor-pointer transition-all shadow-xs"
+                      className={`sm:col-span-2 py-3 px-4 rounded-xl disabled:opacity-30 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center justify-center cursor-pointer transition-all shadow-xs ${
+                        keepTableSeatedAfterPay
+                          ? "bg-emerald-600 hover:bg-emerald-700"
+                          : "bg-[#E46254] hover:bg-[#d55345]"
+                      }`}
                       title={
-                        !activeSession || activeSession.rounds.length === 0
-                          ? "Fire round to kitchen (KOT) before collecting payment"
-                          : "Record payment for this table"
+                        hasUnfiredStaged
+                          ? "Fire the unfired round to kitchen (KOT) before collecting payment"
+                          : hasPendingRound
+                            ? "Confirm or decline pending round before collecting payment"
+                            : noFiredRounds
+                              ? "Fire round to kitchen (KOT) before collecting payment"
+                              : keepTableSeatedAfterPay
+                                ? "Collect payment & keep table marked Paid until guests walk out"
+                                : "Collect payment & free table immediately"
                       }
                     >
-                      {!activeSession || activeSession.rounds.length === 0
-                        ? "Fire KOT First to Collect"
-                        : "Payment Collected"}
+                      {hasUnfiredStaged
+                        ? "Fire Unfired Round First"
+                        : hasPendingRound
+                          ? "Confirm Pending Round First"
+                          : noFiredRounds
+                            ? "Fire KOT First to Collect"
+                            : keepTableSeatedAfterPay
+                              ? `Collect & Hold Paid (${isComplimentaryNC ? "NC" : dineInPaymentMethod} ₹${grandTotal})`
+                              : `Collect & Free Table (${isComplimentaryNC ? "NC" : dineInPaymentMethod} ₹${grandTotal})`}
                     </button>
-                  ) : (
+                    );
+                  })() : (
                     <button
                       type="button"
                       disabled={isSubmitting}
                       onClick={handleSettleAndFreeTable}
-                      className="sm:col-span-2 py-3 px-4 rounded-xl bg-zinc-900 hover:bg-black disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center cursor-pointer transition-all shadow-xs"
+                      className="sm:col-span-2 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-xs"
                     >
-                      Settle
+                      <CheckCircle2 size={14} />
+                      <span>Clear &amp; Free Table</span>
                     </button>
                   )}
                 </div>
@@ -5458,14 +7657,14 @@ export default function PosPage() {
         </div>
       )}
 
-      {/* ── GUEST INFO / CRM MODAL ── */}
+      {/* ── GUEST INFO / CRM MODAL (With Pax & Phone Lookup) ── */}
       {isGuestInfoModalOpen && (
         <div className="fixed inset-0 z-[75] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
           <div className="bg-white rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <User size={16} className="text-[#E46254]" />
-                <h3 className="font-bold text-sm text-zinc-900">Guest Details</h3>
+                <h3 className="font-bold text-sm text-zinc-900">Guest Details & Pax</h3>
               </div>
               <button
                 type="button"
@@ -5477,6 +7676,45 @@ export default function PosPage() {
             </div>
 
             <div className="space-y-3">
+              {/* Guest Count (Pax) Stepper */}
+              <div className="flex items-center justify-between bg-[#FAF8F7] border border-zinc-200/80 rounded-xl px-3 py-2">
+                <span className="text-xs font-bold text-zinc-700">Guest Count (Pax)</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDineInPax((p) => Math.max(1, p - 1))}
+                    className="w-7 h-7 rounded-lg bg-white border border-zinc-200 flex items-center justify-center text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+                  >
+                    <Minus size={12} />
+                  </button>
+                  <span className="w-6 text-center font-mono font-black text-sm text-zinc-900">{dineInPax}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDineInPax((p) => Math.min(30, p + 1))}
+                    className="w-7 h-7 rounded-lg bg-white border border-zinc-200 flex items-center justify-center text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-zinc-700 block mb-1">Phone Number (Auto-Lookup)</label>
+                <input
+                  type="tel"
+                  placeholder="e.g. 9876543210"
+                  value={manualCustomerPhone}
+                  onChange={(e) => setManualCustomerPhone(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#FAF8F7] border border-zinc-200 rounded-xl text-xs font-mono outline-none focus:border-[#E46254]"
+                />
+              </div>
+
+              {matchedDineInGuest && (
+                <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200/80 text-[11px] font-semibold text-amber-900">
+                  Returning Guest: {matchedDineInGuest.name} · {matchedDineInGuest.visits} visit{matchedDineInGuest.visits === 1 ? "" : "s"}
+                </div>
+              )}
+
               <div>
                 <label className="text-[11px] font-semibold text-zinc-700 block mb-1">Guest Name</label>
                 <input
@@ -5485,17 +7723,6 @@ export default function PosPage() {
                   value={manualCustomerName}
                   onChange={(e) => setManualCustomerName(e.target.value)}
                   className="w-full px-3 py-2 bg-[#FAF8F7] border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-[#E46254]"
-                />
-              </div>
-
-              <div>
-                <label className="text-[11px] font-semibold text-zinc-700 block mb-1">Phone Number</label>
-                <input
-                  type="tel"
-                  placeholder="e.g. 9876543210"
-                  value={manualCustomerPhone}
-                  onChange={(e) => setManualCustomerPhone(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#FAF8F7] border border-zinc-200 rounded-xl text-xs font-mono outline-none focus:border-[#E46254]"
                 />
               </div>
             </div>
@@ -5513,14 +7740,14 @@ export default function PosPage() {
         </div>
       )}
 
-      {/* ── TABLE TRANSFER MODAL ── */}
+      {/* ── TABLE TRANSFER MODAL (Full Table OR Move Specific Items) ── */}
       {isTransferModalOpen && (
         <div className="fixed inset-0 z-[75] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4">
-            <div className="flex items-center justify-between">
+          <div className="bg-white rounded-3xl max-w-md w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col">
+            <div className="flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <ArrowRightLeft size={16} className="text-[#E46254]" />
-                <h3 className="font-bold text-sm text-zinc-900">Transfer {activeTableModal}</h3>
+                <h3 className="font-bold text-sm text-zinc-900">Transfer / Split {activeTableModal}</h3>
               </div>
               <button
                 type="button"
@@ -5531,40 +7758,98 @@ export default function PosPage() {
               </button>
             </div>
 
-            <p className="text-xs text-zinc-500">
-              Move all active orders and running bill to another dining table on the floor.
-            </p>
-
-            <div className="space-y-1.5 max-h-60 overflow-y-auto slim-scrollbar pr-1">
-              {locations
-                .filter((loc) => loc.name !== activeTableModal)
-                .map((loc) => {
-                  const isTargetOccupied =
-                    tableSessionMap.get(loc.name)?.status !== "VACANT";
-                  const isSelected = transferTargetTable === loc.name;
-
-                  return (
-                    <div
-                      key={loc.id}
-                      onClick={() => setTransferTargetTable(loc.name)}
-                      className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition-colors ${
-                        isSelected
-                          ? "bg-[#E46254]/10 border-[#E46254] text-[#C2410C]"
-                          : isTargetOccupied
-                          ? "bg-amber-50/50 border-amber-200 text-zinc-700"
-                          : "bg-[#FAF8F7] border-zinc-200/80 text-zinc-800 hover:bg-zinc-100"
-                      }`}
-                    >
-                      <span className="font-bold text-xs">{loc.name}</span>
-                      <span className="text-[10.5px] font-semibold text-zinc-400">
-                        {isTargetOccupied ? "Occupied (Merge)" : "Vacant"}
-                      </span>
-                    </div>
-                  );
-                })}
+            {/* Mode Switch */}
+            <div className="grid grid-cols-2 gap-1 bg-zinc-100 p-1 rounded-xl shrink-0">
+              <button
+                type="button"
+                onClick={() => setTransferMode("ALL")}
+                className={`py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  transferMode === "ALL" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-500"
+                }`}
+              >
+                Move Whole Table
+              </button>
+              <button
+                type="button"
+                onClick={() => setTransferMode("ITEMS")}
+                className={`py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  transferMode === "ITEMS" ? "bg-white text-[#E46254] shadow-2xs" : "text-zinc-500"
+                }`}
+              >
+                Move Specific Items
+              </button>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-zinc-100">
+            <div className="space-y-3 overflow-y-auto flex-1 slim-scrollbar pr-1">
+              {transferMode === "ITEMS" && activeSession && (
+                <div className="space-y-1.5">
+                  <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400 block">
+                    Select Dishes to Move
+                  </span>
+                  {activeSession.rounds.map((rnd) =>
+                    rnd.items.map((it) => {
+                      const isSel = Boolean(transferSelectedItems[rnd.orderId]?.has(it.itemIndex));
+                      return (
+                        <button
+                          key={`${rnd.orderId}_${it.itemIndex}`}
+                          type="button"
+                          onClick={() => {
+                            setTransferSelectedItems((prev) => {
+                              const nextSet = new Set(prev[rnd.orderId] || []);
+                              if (nextSet.has(it.itemIndex)) nextSet.delete(it.itemIndex);
+                              else nextSet.add(it.itemIndex);
+                              return { ...prev, [rnd.orderId]: nextSet };
+                            });
+                          }}
+                          className={`w-full p-2.5 rounded-xl border text-xs flex items-center justify-between cursor-pointer transition-colors ${
+                            isSel
+                              ? "bg-[#E46254]/10 border-[#E46254] text-[#C2410C] font-bold"
+                              : "bg-[#FAF8F7] border-zinc-200 text-zinc-700"
+                          }`}
+                        >
+                          <span>{it.quantity}× {it.name}</span>
+                          <span className="font-mono">₹{it.price * it.quantity}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400 block">
+                  Destination Table
+                </span>
+                {locations
+                  .filter((loc) => loc.name !== activeTableModal)
+                  .map((loc) => {
+                    const isTargetOccupied =
+                      tableSessionMap.get(loc.name)?.status !== "VACANT";
+                    const isSelected = transferTargetTable === loc.name;
+
+                    return (
+                      <div
+                        key={loc.id}
+                        onClick={() => setTransferTargetTable(loc.name)}
+                        className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition-colors ${
+                          isSelected
+                            ? "bg-[#E46254]/10 border-[#E46254] text-[#C2410C]"
+                            : isTargetOccupied
+                            ? "bg-amber-50/50 border-amber-200 text-zinc-700"
+                            : "bg-[#FAF8F7] border-zinc-200/80 text-zinc-800 hover:bg-zinc-100"
+                        }`}
+                      >
+                        <span className="font-bold text-xs">{loc.name}</span>
+                        <span className="text-[10.5px] font-semibold text-zinc-400">
+                          {isTargetOccupied ? "Occupied (Merge)" : "Vacant"}
+                        </span>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-zinc-100 shrink-0">
               <button
                 type="button"
                 onClick={() => setIsTransferModalOpen(false)}
@@ -5578,7 +7863,314 @@ export default function PosPage() {
                 onClick={handleExecuteTransfer}
                 className="px-4 py-2 bg-[#E46254] hover:bg-[#d55345] disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"
               >
-                Confirm Transfer
+                {transferMode === "ITEMS" ? "Move Selected Items" : "Confirm Transfer"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── DECLINE PENDING QR ORDER MODAL ── */}
+      {rejectOrderModal && (
+        <div className="fixed inset-0 z-[85] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+              <div>
+                <h3 className="font-black text-base text-zinc-900">
+                  Decline QR Order · {rejectOrderModal.table_no}
+                </h3>
+                <p className="text-[11px] text-zinc-500">
+                  Guest phone will be notified with this reason
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRejectOrderModal(null)}
+                className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-zinc-100 text-zinc-400 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[10.5px] font-bold text-zinc-400 uppercase tracking-wider block">
+                Decline Reason (Audit Logged)
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {["Wrong table / unverified", "Item out of stock", "Duplicate order", "Kitchen closed"].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setRejectOrderReason(r)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                      rejectOrderReason === r
+                        ? "bg-rose-600 text-white border-rose-600"
+                        : "bg-zinc-50 text-zinc-700 border-zinc-200"
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={rejectOrderReason}
+                onChange={(e) => setRejectOrderReason(e.target.value)}
+                placeholder="Custom reason for guest..."
+                className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setRejectOrderModal(null)}
+                className="flex-1 py-2.5 rounded-xl border border-zinc-200 text-zinc-600 font-bold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleRejectOrder(rejectOrderModal.id, rejectOrderReason)}
+                className="flex-2 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs cursor-pointer"
+              >
+                Decline & Notify Guest
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── VOID WHOLE FIRED ROUND MODAL ── */}
+      {voidRoundModal && (
+        <div className="fixed inset-0 z-[85] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-sm w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
+              <div>
+                <h3 className="font-black text-base text-zinc-900">
+                  Void Round #{voidRoundModal.roundNumber}
+                </h3>
+                <p className="text-[11px] text-zinc-500">
+                  {activeTableModal} · {voidRoundModal.items.length} dish line(s)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVoidRoundModal(null)}
+                className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-zinc-100 text-zinc-400 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[10.5px] font-bold text-zinc-400 uppercase tracking-wider block">
+                Void Reason (Audit Logged)
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {["Wrong round punched", "Guest cancelled", "Kitchen out of stock", "Duplicate KOT"].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setVoidRoundReason(r)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                      voidRoundReason === r
+                        ? "bg-rose-600 text-white border-rose-600"
+                        : "bg-zinc-50 text-zinc-700 border-zinc-200"
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={voidRoundReason}
+                onChange={(e) => setVoidRoundReason(e.target.value)}
+                placeholder="Custom reason..."
+                className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setVoidRoundModal(null)}
+                className="flex-1 py-2.5 rounded-xl border border-zinc-200 text-zinc-600 font-bold text-xs cursor-pointer"
+              >
+                Keep Round
+              </button>
+              <button
+                type="button"
+                onClick={handleVoidFiredRound}
+                className="flex-2 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs cursor-pointer"
+              >
+                Void Round #{voidRoundModal.roundNumber}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── SPLIT BILL MODAL (Equal / Item-Wise + Print Split Slip) ── */}
+      {isSplitBillModalOpen && (
+        <div className="fixed inset-0 z-[85] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-md w-full border border-zinc-200/80 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-100 shrink-0">
+              <div>
+                <h3 className="font-black text-base text-zinc-900">Split Bill · {activeTableModal}</h3>
+                <p className="text-[11px] text-zinc-500 font-mono">Full Table Total: ₹{grandTotal}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSplitBillModalOpen(false)}
+                className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-zinc-100 text-zinc-400 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1 bg-zinc-100 p-1 rounded-xl shrink-0">
+              <button
+                type="button"
+                onClick={() => setSplitBillMode("EQUAL")}
+                className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  splitBillMode === "EQUAL" ? "bg-white text-zinc-900 shadow-2xs" : "text-zinc-500"
+                }`}
+              >
+                Split Equally
+              </button>
+              <button
+                type="button"
+                onClick={() => setSplitBillMode("ITEMS")}
+                className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  splitBillMode === "ITEMS" ? "bg-white text-[#E46254] shadow-2xs" : "text-zinc-500"
+                }`}
+              >
+                By Items
+              </button>
+            </div>
+
+            {splitBillMode === "EQUAL" ? (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  {[2, 3, 4, 5, 6].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setSplitBillWays(n)}
+                      className={`flex-1 py-2.5 rounded-xl font-mono text-xs font-black border cursor-pointer ${
+                        splitBillWays === n
+                          ? "bg-[#E46254] text-white border-[#E46254]"
+                          : "bg-[#FAF8F7] text-zinc-700 border-zinc-200"
+                      }`}
+                    >
+                      {n}×
+                    </button>
+                  ))}
+                </div>
+
+                <div className="p-4 rounded-2xl bg-[#FAF8F7] border border-zinc-200/80 text-center space-y-1">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 block">
+                    Per Person Share ({splitBillWays} Guests)
+                  </span>
+                  <span className="font-mono text-3xl font-black text-zinc-900 block">
+                    ₹{(grandTotal / splitBillWays).toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              (() => {
+                const allTableItems = [
+                  ...(activeSession?.allItems || []).map((it, idx) => ({
+                    key: `f_${it.orderId}_${it.itemIndex}_${idx}`,
+                    name: it.name,
+                    quantity: it.quantity,
+                    price: it.price,
+                    notes: it.notes,
+                  })),
+                  ...manualCart.map((it, idx) => ({
+                    key: `m_${it.id}_${idx}`,
+                    name: it.name,
+                    quantity: it.quantity,
+                    price: it.price,
+                    notes: it.notes,
+                  })),
+                ];
+                const chosenItems = allTableItems.filter((it) => splitSelectedItemKeys.has(it.key));
+                const chosenSub = chosenItems.reduce((s, it) => s + it.price * it.quantity, 0);
+                const chosenCalc = calculateBillTaxes({
+                  subtotal: chosenSub,
+                  discountAmount: 0,
+                  isDineIn: true,
+                  settings: effectiveDineInTaxSettings,
+                });
+
+                return (
+                  <div className="space-y-3 overflow-y-auto flex-1 slim-scrollbar pr-1">
+                    <div className="space-y-1.5">
+                      {allTableItems.map((it) => {
+                        const checked = splitSelectedItemKeys.has(it.key);
+                        return (
+                          <button
+                            key={it.key}
+                            type="button"
+                            onClick={() => {
+                              setSplitSelectedItemKeys((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(it.key)) next.delete(it.key);
+                                else next.add(it.key);
+                                return next;
+                              });
+                            }}
+                            className={`w-full p-2.5 rounded-xl border text-xs flex items-center justify-between cursor-pointer ${
+                              checked
+                                ? "bg-[#E46254]/10 border-[#E46254] text-[#C2410C] font-bold"
+                                : "bg-[#FAF8F7] border-zinc-200 text-zinc-700"
+                            }`}
+                          >
+                            <span>{it.quantity}× {it.name}</span>
+                            <span className="font-mono">₹{it.price * it.quantity}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-zinc-50 border border-zinc-200/80 flex items-center justify-between">
+                      <span className="text-xs font-bold text-zinc-600">Selected Split Total (incl. tax)</span>
+                      <span className="font-mono text-lg font-black text-zinc-900">₹{chosenCalc.grandTotal}</span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={chosenItems.length === 0}
+                      onClick={() => {
+                        handlePrintGuestBill({
+                          tableName: `${activeTableModal} (Split)`,
+                          items: chosenItems,
+                          customSubtotal: chosenSub,
+                          customDiscount: 0,
+                          customCalc: chosenCalc,
+                          paymentMode: dineInPaymentMethod,
+                        });
+                      }}
+                      className="w-full py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55345] disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Printer size={13} />
+                      <span>Print Selected Split Slip (₹{chosenCalc.grandTotal})</span>
+                    </button>
+                  </div>
+                );
+              })()
+            )}
+
+            <div className="flex justify-end pt-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsSplitBillModalOpen(false)}
+                className="px-4 py-2 bg-zinc-900 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Done
               </button>
             </div>
           </div>
@@ -5779,14 +8371,6 @@ export default function PosPage() {
         </div>
       )}
 
-      {/* ── TOAST NOTIFICATION ── */}
-      {toastMessage && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[90] bg-zinc-900 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-xl border border-zinc-700 flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2 duration-150">
-          <CheckCircle2 size={14} className="text-[#E46254]" />
-          <span>{toastMessage}</span>
-        </div>
-      )}
-
       {/* ── THERMAL CHIT PRINT COMPONENT (Hidden from screen, visible during window.print()) ── */}
       {printChit && (
         <div id="thermal-chit" className="hidden print:block fixed inset-0 bg-white p-4 font-mono text-black text-xs">
@@ -5977,6 +8561,34 @@ export default function PosPage() {
             )}
           </div>
         </div>
+      )}
+
+      {isShiftModalOpen && restaurantId && (
+        <ShiftCloseModal
+          restaurantId={restaurantId}
+          restaurantName={restaurantName}
+          closedByName={
+            typeof window !== "undefined"
+              ? localStorage.getItem("tabletapy_staff_name") || "Cashier"
+              : "Cashier"
+          }
+          variant="POS_DAY"
+          blindClose={shiftBlindClose}
+          defaultFloat={shiftDefaultFloat}
+          openOrdersCount={openOrdersSummary.count}
+          openOrdersTotal={openOrdersSummary.total}
+          initialMode="CLOSE"
+          onClose={() => setIsShiftModalOpen(false)}
+          onShiftChanged={(next) => setActiveShift(next)}
+          onSaved={(rec) => {
+            setActiveShift(null);
+            showToast(
+              `Business day closed · ${rec.order_count ?? 0} bills (₹${Math.round(
+                Number(rec.gross_sales ?? 0)
+              ).toLocaleString("en-IN")})`
+            );
+          }}
+        />
       )}
     </div>
   );

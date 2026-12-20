@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
 import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
+import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
 import { generateRandomFourDigitPin, generateRestaurantPosUid } from "@/utils/adminConfig";
 
@@ -45,18 +46,18 @@ export default function DashboardOverview() {
       }
 
       const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
-      if (!activeUser && !isOffline) {
+      const restId =
+        (await getCanonicalRestaurantId(supabase)) ||
+        activeUser?.user_metadata?.restaurant_id ||
+        (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
+
+      if (!activeUser && !restId && !isOffline) {
         router.push('/login');
         return;
       }
       setEmail(activeUser?.email ?? "");
 
-      const restId = activeUser?.user_metadata?.restaurant_id || (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
       if (restId) {
-        if (isDesktopAppRuntime()) {
-          router.replace(APP_DEFAULT_PATH);
-          return;
-        }
         // Fetch their specific restaurant
         const { data: rData } = await supabase.from('restaurants').select('*').eq('id', restId).single();
         if (rData) {
@@ -239,7 +240,8 @@ export default function DashboardOverview() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">Overview</h1>
           <p className="text-zinc-500 mt-1 text-sm">
-            Managing <strong className="text-zinc-300">{restaurantData?.name}</strong> as {email}
+            Managing <strong className="text-zinc-300">{restaurantData?.name}</strong>
+            {email ? ` as ${email}` : ""}
           </p>
         </div>
         <a href={`https://${restaurantData?.slug}.tabletapy.online`} target="_blank" rel="noreferrer" className="px-5 py-2.5 bg-zinc-800 text-white text-sm font-semibold rounded-lg hover:bg-zinc-700 transition-colors flex items-center gap-2 border border-zinc-700">
@@ -260,7 +262,7 @@ export default function DashboardOverview() {
           <div className="flex justify-between items-center mb-4">
             <h3 className="text-zinc-400 text-sm font-medium">Today's Orders</h3>
           </div>
-          <p className="text-3xl font-semibold text-white">48</p>
+          <p className="text-3xl font-semibold text-white">{todaysOrders}</p>
         </div>
         
         <div className="bg-zinc-900/40 border border-zinc-800/80 p-5 rounded-xl">

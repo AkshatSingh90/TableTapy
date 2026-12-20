@@ -893,7 +893,13 @@ export function DigitalBillModal({
                 {orders.map((order, orderIdx) => {
                   const groupedItems = getGroupedItems(order.items_json);
                   const orderTime = new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                  const kotLabel = order.status === 'SERVED' ? 'Served' : 'Sent to Kitchen';
+                  const isPendingApproval = order.status === 'NEW';
+                  const isServed = order.status === 'SERVED' || order.status === 'COMPLETED';
+                  const kotLabel = isPendingApproval
+                    ? 'Awaiting Confirmation'
+                    : isServed
+                    ? 'Served'
+                    : 'Sent to Kitchen';
 
                   return (
                     <div key={order.id} className="p-4 space-y-2.5">
@@ -906,7 +912,15 @@ export function DigitalBillModal({
                             {orderTime}
                           </span>
                         </div>
-                        <span className={`text-[11px] font-medium ${order.status === 'SERVED' ? 'text-emerald-700' : 'text-zinc-400'}`}>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            isPendingApproval
+                              ? 'text-amber-600'
+                              : isServed
+                              ? 'text-emerald-700'
+                              : 'text-zinc-400'
+                          }`}
+                        >
                           {kotLabel}
                         </span>
                       </div>

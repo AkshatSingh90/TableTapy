@@ -24,6 +24,8 @@ import {
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
+import { showDashboardAlert } from "@/utils/toastAlert";
+import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 
 /* ─── Interfaces ─────────────────────────────────────────── */
 interface MenuItem {
@@ -102,12 +104,8 @@ export default function PromotionsPage() {
   // Configuration
   const [config, setConfig] = useState<PromotionsConfig>(DEFAULT_CONFIG);
 
-  // Toast
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-
   const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
+    showDashboardAlert(msg);
   };
 
   /* ─── Load Initial Data ─────────────────────────────────── */
@@ -128,12 +126,15 @@ export default function PromotionsPage() {
       }
 
       const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
-      if (!activeUser && !isOffline) {
+      const restId =
+        (await getCanonicalRestaurantId(supabase)) ||
+        activeUser?.user_metadata?.restaurant_id ||
+        (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
+
+      if (!activeUser && !restId && !isOffline) {
         router.push("/login");
         return;
       }
-
-      const restId = activeUser?.user_metadata?.restaurant_id || (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
 
       if (restId) {
         setRestaurantId(restId);
@@ -263,14 +264,6 @@ export default function PromotionsPage() {
 
   return (
     <div className="flex h-screen flex-col bg-white overflow-hidden font-sans text-zinc-900">
-      {/* ─── Top Floating Notification Toast ─── */}
-      {toastMessage && (
-        <div className="fixed top-5 right-5 z-[150] bg-zinc-900 text-white px-4 py-2.5 rounded-2xl shadow-xl border border-zinc-800 text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-top-3 duration-200">
-          <Check size={14} className="text-emerald-400" />
-          <span>{toastMessage}</span>
-        </div>
-      )}
-
       {/* ─── 1. PHYSICALLY FIXED TOP NAVBAR (Pure SVG Brand Icon, Zero Circle Wrappers) ─── */}
       <header className="shrink-0 z-30 bg-white/95 backdrop-blur-md border-b border-zinc-200/80 px-6 md:px-10 py-4 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">

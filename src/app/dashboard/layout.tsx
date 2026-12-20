@@ -4,7 +4,6 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
-  Palette,
   Menu,
   Settings,
   LogOut,
@@ -22,13 +21,35 @@ import {
   X,
   Sparkles,
   Box,
+  Lock,
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { useEffect, useState, useRef } from "react";
 import { WaterBottleSetupModal } from "@/components/WaterBottleSetupModal";
-import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
+import { DashboardAlertBox } from "@/components/DashboardAlertBox";
+import { AdminPinGate } from "@/components/AdminPinGate";
+import {
+  ADMIN_PIN_UPDATED_EVENT,
+  isAdminPinProtectedPath,
+  isAdminPinUnlocked,
+  lockAdminPinSession,
+  readAdminPinLocal,
+} from "@/utils/roleAccess";
+import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
+import {
+  ActiveShiftSession,
+  SHIFT_STATE_EVENT,
+  ensureSmartDayShift,
+  readActiveShiftLocal,
+} from "@/utils/shiftLedger";
+import {
+  dismissDashboardAlertByKey,
+  LOW_STOCK_DISMISSED_PREFIX,
+  showDashboardAlert,
+} from "@/utils/toastAlert";
+import { formatStockQty } from "@/utils/inventoryFormat";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -38,7 +59,52 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [isOpen, setIsOpen] = useState(false);
   const [businessType, setBusinessType] = useState("RESTAURANT");
   const [hasRestaurant, setHasRestaurant] = useState<boolean | null>(null);
+  const [dashboardRestaurantId, setDashboardRestaurantId] = useState<string>("");
   const [posMode, setPosMode] = useState<"DINE_IN" | "TAKEAWAY">("DINE_IN");
+  const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
+  const [adminUnlocked, setAdminUnlocked] = useState(false);
+  const [adminPinSet, setAdminPinSet] = useState(false);
+
+  useEffect(() => {
+    if (!dashboardRestaurantId) return;
+    const syncPinFlags = () => {
+      setAdminPinSet(Boolean(readAdminPinLocal(dashboardRestaurantId)));
+      setAdminUnlocked(isAdminPinUnlocked(dashboardRestaurantId));
+    };
+    syncPinFlags();
+    window.addEventListener(ADMIN_PIN_UPDATED_EVENT, syncPinFlags);
+    return () => window.removeEventListener(ADMIN_PIN_UPDATED_EVENT, syncPinFlags);
+  }, [dashboardRestaurantId, pathname]);
+
+  useEffect(() => {
+    if (!dashboardRestaurantId) return;
+    setActiveShift(readActiveShiftLocal(dashboardRestaurantId));
+    const runSmartDaySync = () => {
+      const staffName =
+        typeof window !== "undefined" ? localStorage.getItem("tabletapy_staff_name") || "POS Counter" : "POS Counter";
+      ensureSmartDayShift(supabase, dashboardRestaurantId, { staffName })
+        .then(({ activeShift: dayShift }) => setActiveShift(dayShift))
+        .catch(() => {});
+    };
+    runSmartDaySync();
+
+    const onShiftSync = (e: any) => {
+      if (!e?.detail || e.detail.restaurantId === dashboardRestaurantId) {
+        setActiveShift(e.detail?.shift || null);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") runSmartDaySync();
+    };
+    window.addEventListener(SHIFT_STATE_EVENT, onShiftSync);
+    window.addEventListener("focus", runSmartDaySync);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener(SHIFT_STATE_EVENT, onShiftSync);
+      window.removeEventListener("focus", runSmartDaySync);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [dashboardRestaurantId]);
 
   // Menu Search & Add Dish State (Scoped to /dashboard/menu)
   const [menuSearch, setMenuSearch] = useState("");
@@ -221,6 +287,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       }
 
       setHasRestaurant(true);
+      setDashboardRestaurantId(restId);
       // Fetch restaurant settings/business type in background without blocking
       if (typeof navigator !== "undefined" && navigator.onLine) {
         try {
@@ -237,6 +304,145 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
     fetchUserRestaurant();
   }, []);
+
+  // Global Low-Stock Watcher (Persistent across all pages until user clicks X or restocks)
+  useEffect(() => {
+    if (!dashboardRestaurantId) return;
+
+    const storageKey = `${LOW_STOCK_DISMISSED_PREFIX}${dashboardRestaurantId}`;
+    const readDismissed = (): Record<string, number> => {
+      try {
+        const raw = sessionStorage.getItem(storageKey);
+        return raw ? JSON.parse(raw) : {};
+      } catch {
+        return {};
+      }
+    };
+    const writeDismissed = (map: Record<string, number>) => {
+      try {
+        sessionStorage.setItem(storageKey, JSON.stringify(map));
+      } catch {}
+    };
+
+    const evaluateRows = (rows: any[]) => {
+      const dismissed = readDismissed();
+      let dismissedChanged = false;
+      const toAlert: Array<{ id: string; name: string; stock: number; threshold: number; unit: string }> = [];
+
+      for (const row of rows) {
+        if (!row || row.category === "STAFF_ROSTER") continue;
+        if (row.threshold === null || row.threshold === undefined || row.threshold === "") continue;
+        const stockNum = Number(row.stock ?? 0);
+        const threshNum = Number(row.threshold);
+        if (isNaN(stockNum) || isNaN(threshNum)) continue;
+
+        const cleanName = String(row.name || "Ingredient").replace(/^\[REST:[^\]]+\]\s*/, "");
+        const unit = row.storage_unit ?? row.storageUnit ?? "";
+
+        if (stockNum > threshNum) {
+          if (row.id in dismissed) {
+            delete dismissed[row.id];
+            dismissedChanged = true;
+          }
+          dismissDashboardAlertByKey(`low_stock_${row.id}`);
+          continue;
+        }
+
+        const dismissedAtStock = dismissed[row.id];
+        // Show unless the user explicitly clicked X at this stock level (or higher)
+        if (dismissedAtStock === undefined || stockNum < dismissedAtStock) {
+          if (dismissedAtStock !== undefined && stockNum < dismissedAtStock) {
+            delete dismissed[row.id];
+            dismissedChanged = true;
+          }
+          toAlert.push({ id: row.id, name: cleanName, stock: stockNum, threshold: threshNum, unit });
+        }
+      }
+
+      if (dismissedChanged) writeDismissed(dismissed);
+      if (toAlert.length === 0) return;
+
+      if (toAlert.length <= 2) {
+        toAlert.forEach((it) => {
+          showDashboardAlert(
+            `${it.name} is at ${formatStockQty(it.stock, it.unit)} (Limit: ${formatStockQty(it.threshold, it.unit)})`,
+            it.stock <= 0 ? "error" : "warning",
+            0,
+            {
+              alertKey: `low_stock_${it.id}`,
+              meta: {
+                type: "LOW_STOCK",
+                restaurantId: dashboardRestaurantId,
+                items: [{ id: it.id, stock: it.stock }],
+              },
+            }
+          );
+        });
+      } else {
+        const preview = toAlert
+          .slice(0, 3)
+          .map((it) => `${it.name}: ${formatStockQty(it.stock, it.unit)}`)
+          .join(", ");
+        showDashboardAlert(
+          `${toAlert.length} materials below limit (${preview}${toAlert.length > 3 ? "…" : ""})`,
+          toAlert.some((it) => it.stock <= 0) ? "error" : "warning",
+          0,
+          {
+            alertKey: `low_stock_summary_${dashboardRestaurantId}`,
+            meta: {
+              type: "LOW_STOCK",
+              restaurantId: dashboardRestaurantId,
+              items: toAlert.map((it) => ({ id: it.id, stock: it.stock })),
+            },
+          }
+        );
+      }
+    };
+
+    const runInitialCheck = async () => {
+      try {
+        if (typeof navigator === "undefined" || navigator.onLine) {
+          const { data } = await supabase
+            .from("inventory_items")
+            .select("id, name, category, stock, threshold, storage_unit")
+            .eq("restaurant_id", dashboardRestaurantId)
+            .not("threshold", "is", null);
+          if (data && data.length > 0) {
+            evaluateRows(data);
+            return;
+          }
+        }
+        const localRows = await LocalSqliteStore.getInventoryItems(dashboardRestaurantId);
+        if (localRows && localRows.length > 0) {
+          evaluateRows(localRows);
+        }
+      } catch {}
+    };
+
+    void runInitialCheck();
+
+    const channel = supabase
+      .channel(`dashboard_low_stock_${dashboardRestaurantId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "inventory_items",
+          filter: `restaurant_id=eq.${dashboardRestaurantId}`,
+        },
+        (payload: any) => {
+          if (payload?.new) {
+            evaluateRows([payload.new]);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [dashboardRestaurantId]);
 
   // Isolate preview-header if accessed directly
   if (pathname === "/dashboard/preview-header") {
@@ -263,7 +469,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           {
             title: "BACK OFFICE",
             items: [
-              { name: "Hardware Studio", href: "/dashboard/studio", icon: Palette },
               { name: "Settings", href: "/dashboard/settings", icon: Settings },
             ],
           },
@@ -299,7 +504,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               { name: "Inventory", href: "/dashboard/inventory", icon: Package },
               { name: "Invoices", href: "/dashboard/invoices", icon: Receipt },
               { name: "Reports", href: "/dashboard/reports", icon: BarChart3 },
-              { name: "Hardware Studio", href: "/dashboard/studio", icon: Palette },
               { name: "Settings", href: "/dashboard/settings", icon: Settings },
             ],
           },
@@ -521,10 +725,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </div>
         )}
 
-        {/* Right Side: Status Pill & Sign Out */}
+        {/* Right Side: Live Status & Sign Out */}
         <div className="flex items-center gap-2 sm:gap-2.5">
-          
-
           <div className="flex items-center gap-2 px-3 py-1 bg-zinc-100/70 border border-transparent rounded-full text-[12px] text-zinc-600 font-semibold select-none">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
             <span className="hidden xs:inline">Live</span>
@@ -615,6 +817,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                         }`}
                       />
                       <span>{item.name}</span>
+                      {adminPinSet && !adminUnlocked && isAdminPinProtectedPath(item.href) && (
+                        <Lock size={11} className="ml-auto text-zinc-300 shrink-0" />
+                      )}
                     </Link>
                   );
                 })}
@@ -624,7 +829,59 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           <div className="h-4" />
         </nav>
 
-        
+        {hasRestaurant && dashboardRestaurantId && (
+          <div className="px-3 py-3 border-t border-zinc-100 bg-zinc-50/60 shrink-0 space-y-2">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      activeShift ? "bg-emerald-500" : "bg-zinc-300"
+                    }`}
+                  />
+                  <span className="text-[11.5px] font-semibold text-zinc-800 truncate">
+                    {activeShift ? "Business Day Active" : "Day Ended"}
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-zinc-400 pl-3 truncate">
+                  {activeShift
+                    ? `Started ${new Date(activeShift.openedAt).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}`
+                    : "Opens automatically next day"}
+                </p>
+              </div>
+              {pathname === "/dashboard/pos" && activeShift ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsOpen(false);
+                    window.dispatchEvent(new CustomEvent("pos_open_shift_drawer", { detail: { mode: "CLOSE" } }));
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-[11px] font-semibold shrink-0 cursor-pointer transition-colors"
+                >
+                  End Day
+                </button>
+              ) : adminUnlocked && adminPinSet ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    lockAdminPinSession(dashboardRestaurantId);
+                    setAdminUnlocked(false);
+                    setIsOpen(false);
+                    router.push("/dashboard/pos");
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-700 text-[11px] font-semibold shrink-0 flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Re-lock Admin Pages"
+                >
+                  <Lock size={11} />
+                  <span>Lock</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )}
       </aside>
 
       {/* Main Content Area */}
@@ -636,8 +893,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         {children}
       </main>
 
+      {/* Admin PIN Setup / Protected Page Gate */}
+      <AdminPinGate restaurantId={dashboardRestaurantId} pathname={pathname || ""} />
+
       {/* Mandatory Owner Water Bottle Setup Blocker */}
       {hasRestaurant && <WaterBottleSetupModal />}
+
+      {/* Unified Bottom-Right Alert / Toast Box */}
+      <DashboardAlertBox />
     </div>
   );
 }

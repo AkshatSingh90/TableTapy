@@ -13,7 +13,7 @@ export interface ThermalPrintChitData {
   restaurantPhone?: string;
   gstin?: string;
   fssai?: string;
-  type: 'KOT' | 'BILL' | 'TOKEN';
+  type: 'KOT' | 'BILL' | 'TOKEN' | 'Z_REPORT';
   title?: string;
   orderNumber?: string | number;
   tableName?: string;
@@ -21,6 +21,8 @@ export interface ThermalPrintChitData {
   serverName?: string;
   timestamp?: string;
   customerName?: string;
+  reportLines?: Array<{ label: string; value: string; bold?: boolean }>;
+  kickDrawer?: boolean;
   items: Array<{
     name: string;
     quantity: number;
@@ -623,7 +625,8 @@ export async function printThermalChit(
 
     const isKot = chit.type === 'KOT';
     const isToken = chit.type === 'TOKEN';
-    const copies = !isKot && typeof window !== 'undefined'
+    const isZReport = chit.type === 'Z_REPORT';
+    const copies = !isKot && !isZReport && typeof window !== 'undefined'
       ? parseInt(localStorage.getItem('tabletapy_print_copies') || '1', 10)
       : 1;
     const totalCopies = Math.min(5, Math.max(1, isNaN(copies) ? 1 : copies));

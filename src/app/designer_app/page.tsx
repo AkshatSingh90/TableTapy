@@ -25,6 +25,8 @@ import {
   uploadBrandAssetToImageKit,
 } from "@/utils/imagekitUpload";
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
+import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
+import { AdminPinGate } from "@/components/AdminPinGate";
 
 export default function StudioDesignerPage() {
   const supabase = createClient();
@@ -101,12 +103,16 @@ export default function StudioDesignerPage() {
       }
 
       const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (!activeUser && !isOffline) {
+      const restId =
+        (await getCanonicalRestaurantId(supabase)) ||
+        activeUser?.user_metadata?.restaurant_id ||
+        (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_id') : null);
+
+      if (!activeUser && !restId && !isOffline) {
         window.location.href = '/login';
         return;
       }
-      
-      const restId = activeUser?.user_metadata?.restaurant_id || (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_id') : null);
+
       if (!restId) {
         alert("You need to create a restaurant in the dashboard first!");
         window.location.href = '/dashboard';
@@ -898,6 +904,8 @@ export default function StudioDesignerPage() {
           <span>{toastMessage}</span>
         </div>
       )}
+
+      <AdminPinGate restaurantId={restaurantId} pathname="/designer_app" />
     </div>
   );
 }

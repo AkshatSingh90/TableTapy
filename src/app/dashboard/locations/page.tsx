@@ -121,11 +121,18 @@ export default function TableManagerPage() {
         if (restData.bg_image) {
           try {
             const parsed = typeof restData.bg_image === 'string' ? JSON.parse(restData.bg_image) : restData.bg_image;
-            if (parsed?.tableZones && Object.keys(loadedTableZones).length === 0) {
-              loadedTableZones = parsed.tableZones;
+            if (parsed?.tableZones && typeof parsed.tableZones === 'object') {
+              loadedTableZones = { ...loadedTableZones, ...parsed.tableZones };
+              if (typeof window !== 'undefined') {
+                localStorage.setItem(`tabletapy_table_zones_${restId}`, JSON.stringify(loadedTableZones));
+              }
             }
-            if (Array.isArray(parsed?.zones) && loadedZonesList.length === 0) {
-              loadedZonesList = parsed.zones;
+            if (Array.isArray(parsed?.zones)) {
+              const mergedList = Array.from(new Set([...loadedZonesList, ...parsed.zones].map((z: any) => String(z || '').trim()).filter(Boolean)));
+              loadedZonesList = mergedList;
+              if (typeof window !== 'undefined') {
+                localStorage.setItem(`tabletapy_restaurant_zones_${restId}`, JSON.stringify(mergedList));
+              }
             }
           } catch {}
         }
@@ -312,9 +319,15 @@ export default function TableManagerPage() {
         is_active: formData.isActive
       });
 
-      // 2. Instant UI update & modal close (0ms)
+      // 2. Instant UI update & localStorage sync BEFORE broadcasting (0ms)
       const nextTableZones = { ...tableZones, [tableId]: trimmedZone };
       setTableZones(nextTableZones);
+      if (typeof window !== 'undefined' && restaurantId) {
+        try {
+          localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(nextTableZones));
+          localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(nextZones));
+        } catch {}
+      }
       setLocations([...locations, newLocObj as any]);
       setShowAddModal(false);
       setIsSaving(false);
@@ -432,9 +445,15 @@ export default function TableManagerPage() {
         });
       }
 
-      // 2. Instant UI update
+      // 2. Instant UI update + localStorage sync BEFORE broadcasting (0ms)
       const nextTableZones = { ...tableZones, [formData.id]: trimmedZone };
       setTableZones(nextTableZones);
+      if (typeof window !== 'undefined' && restaurantId) {
+        try {
+          localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(nextTableZones));
+          localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(nextZones));
+        } catch {}
+      }
       setLocations(locs => locs.map(l => l.id === formData.id ? {
         ...l,
         name: trimmedName,

@@ -3,11 +3,17 @@
 import React, { useState, useEffect } from "react";
 import { 
   KeyRound, Copy, Check, Loader2, Plus, 
-  Eye, EyeOff, Smartphone, ShieldCheck, Users, 
-  Trash2, X, AlertCircle
+  Eye, EyeOff, Smartphone, Users, 
+  Trash2, X, AlertCircle, Pencil, Phone, RotateCcw
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
-import { mergePatternTokens } from "@/utils/adminConfig";
+import {
+  extractPatternToken,
+  formatRestaurantCode,
+  loadRestaurantStaffRoster,
+  mergePatternTokens,
+  resolveOwnerSessionAndRestaurant,
+} from "@/utils/adminConfig";
 
 export interface StaffRecord {
   id: string;
@@ -29,16 +35,19 @@ export default function StaffsDashboardPage() {
   const [isEditingPin, setIsEditingPin] = useState(false);
   const [pinDraft, setPinDraft] = useState('');
   const [savingPin, setSavingPin] = useState(false);
+  const [showCode, setShowCode] = useState(true);
   const [showPin, setShowPin] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
 
   // Available Tables
   const [availableTables, setAvailableTables] = useState<string[]>([]);
 
   // Staff List State
   const [staffList, setStaffList] = useState<StaffRecord[]>([]);
+  const [editingStaff, setEditingStaff] = useState<StaffRecord | null>(null);
 
-  // Add Staff Modal State
+  // Add / Edit Staff Modal State
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [newStaff, setNewStaff] = useState({
     name: '',
@@ -66,126 +75,79 @@ export default function StaffsDashboardPage() {
   const loadData = async () => {
     try {
       setLoading(true);
-      const { data: { user } } = await supabase.auth.getUser();
-      const restId = user?.user_metadata?.restaurant_id;
+      setLoadError('');
+      const { restaurantId: resolvedRestId, restaurant: resolvedRest } =
+        await resolveOwnerSessionAndRestaurant(supabase);
 
-      if (restId) {
-        setRestaurantId(restId);
+      if (!resolvedRestId) {
+        setLoadError('Could not detect your restaurant session. Please sign in or refresh.');
+        return;
+      }
 
-        // 1. Restaurant credentials
-        const { data: restData } = await supabase
+      const restId = resolvedRestId;
+      setRestaurantId(restId);
+
+      // 1. Restaurant credentials (from resolved session or fresh query)
+      let restData = resolvedRest;
+      if (!restData) {
+        const { data: fetchedRest } = await supabase
           .from('restaurants')
           .select('id, name, slug, bg_pattern')
           .eq('id', restId)
           .maybeSingle();
-
-        if (restData) {
-          if (restData.name) setRestaurantName(restData.name);
-
-          // Extract or compute deterministic 5-character ID
-          let computedCode = '';
-          if (restData.bg_pattern && restData.bg_pattern.includes('CODE:')) {
-            computedCode = restData.bg_pattern.split('CODE:')[1].split('|')[0].trim().toUpperCase();
-          } else {
-            const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-            let hash = 0;
-            for (let i = 0; i < restId.length; i++) {
-              hash = (hash * 31 + restId.charCodeAt(i)) >>> 0;
-            }
-            for (let i = 0; i < 5; i++) {
-              computedCode += chars[hash % chars.length];
-              hash = Math.floor(hash / chars.length) ^ (i * 7);
-            }
-          }
-          setRestaurantCode(computedCode);
-
-          // Extract PIN
-          let currentPin = '1234';
-          if (restData.bg_pattern && restData.bg_pattern.includes('PIN:')) {
-            currentPin = restData.bg_pattern.split('PIN:')[1].split('|')[0].trim();
-          } else {
-            const savedLocalPin = localStorage.getItem(`tabletapy_staff_pin_${restId}`);
-            if (savedLocalPin) currentPin = savedLocalPin;
-          }
-          setStaffPin(currentPin);
-        }
-
-        // 2. Fetch tables for restaurant
-        const { data: locData } = await supabase
-          .from('locations')
-          .select('name')
-          .eq('restaurant_id', restId)
-          .order('name', { ascending: true });
-
-        if (locData && locData.length > 0) {
-          setAvailableTables(locData.map(l => l.name));
-        } else {
-          // Standard floor tables fallback
-          setAvailableTables(['Table 01', 'Table 02', 'Table 03', 'Table 04', 'Table 05', 'Table 06', 'Table 07', 'Table 08']);
-        }
-
-        // 3. Fetch Staff roster
-        const { data: staffData } = await supabase
-          .from('inventory_items')
-          .select('*')
-          .eq('restaurant_id', restId)
-          .eq('category', 'STAFF_ROSTER')
-          .order('created_at', { ascending: false });
-
-        let roster: StaffRecord[] = [];
-        if (staffData && staffData.length > 0) {
-          roster = staffData
-            .map((item: any) => {
-              let meta: any = {};
-              try {
-                if (item.name.startsWith('STAFF:')) {
-                  meta = JSON.parse(item.name.replace('STAFF:', ''));
-                }
-              } catch {}
-              return {
-                id: item.id,
-                name: meta.name || item.name.replace('STAFF:', ''),
-                role: meta.role || 'CAPTAIN',
-                phone: meta.phone || '',
-                assigned_tables: meta.assigned_tables || ['ALL'],
-                restaurant_id: meta.restaurant_id || null,
-                created_at: item.created_at || new Date().toISOString(),
-              };
-            })
-            // Strictly isolate to the current restaurant!
-            .filter((s: any) => s.restaurant_id === restId);
-        }
-
-        // Filter out legacy mock members (e.g. stf_1, stf_2) so only user-created staff exist
-        const isMockStaff = (s: any) => 
-          s.id === 'stf_1' || s.id === 'stf_2' || s.id === 'stf_3' || s.id === 'stf_4' || s.id === 'stf_5' ||
-          s.name === 'Rahul Sharma' || s.name === 'Vikram Singh' || s.name === 'Amit Patel' || s.name === 'Suresh Kumar' || s.name === 'Manager on Duty';
-
-        roster = roster.filter(s => !isMockStaff(s));
-
-        // Check local storage for real added staff
-        const localStaffRaw = localStorage.getItem(`tabletapy_custom_staff_${restId}`);
-        if (localStaffRaw) {
-          try {
-            const localStaffList: StaffRecord[] = JSON.parse(localStaffRaw);
-            const filteredLocal = localStaffList.filter(s => !isMockStaff(s));
-            
-            // Clean up localStorage if old mock data was in there
-            if (filteredLocal.length !== localStaffList.length) {
-              localStorage.setItem(`tabletapy_custom_staff_${restId}`, JSON.stringify(filteredLocal));
-            }
-
-            const existingIds = new Set(roster.map(s => s.id));
-            filteredLocal.forEach(ls => {
-              if (!existingIds.has(ls.id)) roster.push(ls);
-            });
-          } catch {}
-        }
-
-        setStaffList(roster);
+        restData = fetchedRest;
       }
-    } catch (err) {
+
+      if (restData) {
+        if (restData.name) setRestaurantName(restData.name);
+
+        const existingCode = extractPatternToken(restData.bg_pattern, 'CODE');
+        const computedCode = formatRestaurantCode(restId, restData.bg_pattern);
+        setRestaurantCode(computedCode);
+
+        // Extract exact PIN token (never matching POS_PIN:)
+        const tokenPin = extractPatternToken(restData.bg_pattern, 'PIN');
+        let currentPin = tokenPin || '1234';
+        if (!tokenPin) {
+          const savedLocalPin = localStorage.getItem(`tabletapy_staff_pin_${restId}`);
+          if (savedLocalPin) currentPin = savedLocalPin;
+        }
+        setStaffPin(currentPin);
+
+        // Persist CODE token into Supabase if missing so Captain login lookup finds it immediately
+        if (!existingCode && computedCode) {
+          const patchedPattern = mergePatternTokens(restData.bg_pattern, {
+            CODE: computedCode,
+            ...(tokenPin ? {} : { PIN: currentPin }),
+          });
+          void supabase
+            .from('restaurants')
+            .update({ bg_pattern: patchedPattern })
+            .eq('id', restId);
+        }
+      } else {
+        setRestaurantCode(formatRestaurantCode(restId));
+      }
+
+      // 2. Fetch tables for restaurant
+      const { data: locData } = await supabase
+        .from('locations')
+        .select('name')
+        .eq('restaurant_id', restId)
+        .order('name', { ascending: true });
+
+      if (locData && locData.length > 0) {
+        setAvailableTables(locData.map((l: any) => l.name));
+      } else {
+        setAvailableTables([]);
+      }
+
+      // 3. Fetch Staff roster from unified loader (includes legacy restaurant_id: null records!)
+      const roster = await loadRestaurantStaffRoster(supabase, restId);
+      setStaffList(roster.map((r) => ({ ...r, created_at: r.created_at || new Date().toISOString() })));
+    } catch (err: any) {
       console.error("Error loading credentials:", err);
+      setLoadError(err?.message || 'Failed to load staff roster.');
     } finally {
       setLoading(false);
     }
@@ -254,18 +216,50 @@ export default function StaffsDashboardPage() {
     }
   };
 
-  // Add Staff Member
+  const openAddStaffModal = () => {
+    setEditingStaff(null);
+    setAddError('');
+    setNewStaff({
+      name: '',
+      role: 'CAPTAIN',
+      phone: '',
+      tableSelection: 'ALL',
+      selectedTables: [],
+    });
+    setIsAddModalOpen(true);
+  };
+
+  const openEditStaffModal = (staff: StaffRecord) => {
+    setEditingStaff(staff);
+    setAddError('');
+    const isAll = !staff.assigned_tables || staff.assigned_tables.length === 0 || staff.assigned_tables.includes('ALL');
+    setNewStaff({
+      name: staff.name,
+      role: staff.role,
+      phone: staff.phone || '',
+      tableSelection: isAll ? 'ALL' : 'CUSTOM',
+      selectedTables: isAll ? [] : staff.assigned_tables,
+    });
+    setIsAddModalOpen(true);
+  };
+
+  // Add or Update Staff Member
   const handleAddStaffSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddError('');
 
-    if (newStaff.phone && newStaff.phone.length !== 10) {
-      setAddError('Mobile number must be exactly 10 digits.');
+    if (newStaff.phone && newStaff.phone.length < 10) {
+      setAddError('Mobile number must be at least 10 digits.');
       return;
     }
 
     if (!newStaff.name.trim()) {
       setAddError('Staff name is required.');
+      return;
+    }
+
+    if (!restaurantId) {
+      setAddError('Restaurant session not found. Please reload and try again.');
       return;
     }
 
@@ -275,6 +269,41 @@ export default function StaffsDashboardPage() {
 
     try {
       setSubmittingStaff(true);
+
+      if (editingStaff) {
+        const updatedPayload: StaffRecord & { restaurant_id?: string } = {
+          id: editingStaff.id,
+          name: newStaff.name.trim(),
+          role: newStaff.role,
+          phone: newStaff.phone.trim() || undefined,
+          assigned_tables: assigned,
+          created_at: editingStaff.created_at || new Date().toISOString(),
+          restaurant_id: restaurantId,
+        };
+
+        if (!String(editingStaff.id).startsWith('stf_')) {
+          const { error: updateErr } = await supabase
+            .from('inventory_items')
+            .update({
+              restaurant_id: restaurantId,
+              name: `STAFF:${JSON.stringify(updatedPayload)}`,
+            })
+            .eq('id', editingStaff.id);
+
+          if (updateErr) {
+            setAddError(updateErr.message || 'Failed to update staff member.');
+            return;
+          }
+        }
+
+        const updatedList = staffList.map((s) => (s.id === editingStaff.id ? updatedPayload : s));
+        setStaffList(updatedList);
+        localStorage.setItem(`tabletapy_custom_staff_${restaurantId}`, JSON.stringify(updatedList));
+        setEditingStaff(null);
+        setIsAddModalOpen(false);
+        return;
+      }
+
       const newId = `stf_${Date.now()}`;
       const payload: StaffRecord & { restaurant_id?: string } = {
         id: newId,
@@ -285,11 +314,6 @@ export default function StaffsDashboardPage() {
         created_at: new Date().toISOString(),
         restaurant_id: restaurantId,
       };
-
-      if (!restaurantId) {
-        setAddError('Restaurant session not found. Please reload and try again.');
-        return;
-      }
 
       const { data: dbItem, error: insertError } = await supabase
         .from('inventory_items')
@@ -328,7 +352,7 @@ export default function StaffsDashboardPage() {
       });
       setIsAddModalOpen(false);
     } catch (err: any) {
-      setAddError(err.message || 'Failed to add staff member.');
+      setAddError(err.message || 'Failed to save staff member.');
     } finally {
       setSubmittingStaff(false);
     }
@@ -379,7 +403,7 @@ export default function StaffsDashboardPage() {
         </div>
 
         <button
-          onClick={() => setIsAddModalOpen(true)}
+          onClick={openAddStaffModal}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#E46254] hover:bg-[#d04e41] text-white text-[13px] font-semibold transition-all shadow-2xs cursor-pointer"
         >
           <Plus size={15} />
@@ -388,6 +412,22 @@ export default function StaffsDashboardPage() {
       </div>
 
       <div className="px-6 md:px-10 pt-6 pb-20">
+      {loadError && (
+        <div className="mb-6 rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-rose-800 text-[12.5px] font-medium">
+            <AlertCircle size={15} className="shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={loadData}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 text-[11.5px] font-semibold hover:bg-rose-100/60 cursor-pointer shrink-0"
+          >
+            <RotateCcw size={12} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
 
       {/* ─── 3-Step Guide Across Full Horizontal Space ────── */}
       <div className="mb-6 rounded-2xl bg-[#E46254]/5 border border-[#E46254]/15 p-5">
@@ -446,16 +486,27 @@ export default function StaffsDashboardPage() {
                 <Loader2 size={18} className="animate-spin text-[#E46254]" />
               ) : (
                 <span className="text-[26px] font-black font-mono text-zinc-900 tracking-wider">
-                  {restaurantCode || '•••••'}
+                  {restaurantCode ? (showCode ? restaurantCode : '•••••') : 'Not loaded'}
                 </span>
+              )}
+              {restaurantCode && (
+                <button
+                  type="button"
+                  onClick={() => setShowCode((v) => !v)}
+                  className="p-1 text-zinc-400 hover:text-zinc-700 cursor-pointer transition-colors"
+                  title={showCode ? "Hide Restaurant ID" : "Show Restaurant ID"}
+                >
+                  {showCode ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
               )}
               <span className="text-[12px] text-zinc-400">Share this ID with floor staff</span>
             </div>
           </div>
           <button
+            type="button"
             onClick={() => handleCopy(restaurantCode, 'code')}
             disabled={loading || !restaurantCode}
-            className="p-2.5 rounded-xl hover:bg-zinc-100 text-zinc-500 hover:text-zinc-900 transition-colors border border-zinc-200/80 cursor-pointer"
+            className="p-2.5 rounded-xl hover:bg-zinc-100 text-zinc-500 hover:text-zinc-900 transition-colors border border-zinc-200/80 cursor-pointer disabled:opacity-40"
             title="Copy Restaurant ID"
           >
             {copiedField === 'code' ? <Check size={16} className="text-emerald-600" /> : <Copy size={16} />}
@@ -545,75 +596,134 @@ export default function StaffsDashboardPage() {
 
       </div>
 
-      {/* ─── Active Staff Section (if any added) ─────────── */}
-      {staffList.length > 0 && (
-        <div className="rounded-2xl border border-zinc-200/90 bg-white overflow-hidden shadow-2xs">
-          <div className="px-5 py-3 border-b border-zinc-100 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Users size={15} className="text-[#E46254]" />
-              <h3 className="text-[13px] font-bold text-zinc-900">Floor Staff Roster</h3>
-              <span className="px-1.5 py-0.2 bg-zinc-100 text-zinc-600 text-[11px] font-bold rounded-full">
-                {staffList.length}
-              </span>
-            </div>
-            <p className="text-[11.5px] text-zinc-400">Available to select on captain terminal</p>
+      {/* ─── Active Staff Section (Always Visible with Clear Details) ─────────── */}
+      <div className="rounded-2xl border border-zinc-200/90 bg-white overflow-hidden shadow-2xs">
+        <div className="px-5 py-3.5 border-b border-zinc-100 flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <Users size={15} className="text-[#E46254]" />
+            <h3 className="text-[13.5px] font-bold text-zinc-900">Floor Staff Roster</h3>
+            <span className="px-2 py-0.5 bg-zinc-100 text-zinc-700 text-[11px] font-bold rounded-full tabular-nums">
+              {staffList.length}
+            </span>
           </div>
+          <p className="text-[11.5px] text-zinc-400">Visible to staff on captain.tabletapy.online after ID + PIN login</p>
+        </div>
 
+        {loading ? (
+          <div className="py-12 flex items-center justify-center gap-2 text-zinc-400 text-xs">
+            <Loader2 size={16} className="animate-spin text-[#E46254]" />
+            <span>Loading floor staff...</span>
+          </div>
+        ) : staffList.length === 0 ? (
+          <div className="py-12 px-6 text-center space-y-2.5">
+            <div className="w-10 h-10 rounded-full bg-zinc-100 text-zinc-400 flex items-center justify-center mx-auto">
+              <Users size={18} />
+            </div>
+            <div>
+              <p className="text-[13.5px] font-bold text-zinc-800">No floor staff added yet</p>
+              <p className="text-[12px] text-zinc-400 mt-0.5 max-w-sm mx-auto">
+                Add Captains, Waiters, or Managers so they can select their profile and see assigned tables on the Captain app.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openAddStaffModal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-[12px] font-semibold cursor-pointer transition-colors"
+            >
+              <Plus size={14} />
+              <span>Add First Staff Member</span>
+            </button>
+          </div>
+        ) : (
           <div className="divide-y divide-zinc-100">
             {staffList.map(staff => (
-              <div key={staff.id} className="px-5 py-3 flex items-center justify-between hover:bg-zinc-50/60 transition-colors">
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-full bg-[#E46254]/10 text-[#E46254] font-bold text-[12px] flex items-center justify-center shrink-0">
+              <div key={staff.id} className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-zinc-50/60 transition-colors">
+                <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                  <div className="w-9 h-9 rounded-full bg-[#E46254]/10 text-[#E46254] font-bold text-[13px] flex items-center justify-center shrink-0">
                     {staff.name.slice(0, 1).toUpperCase()}
                   </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[13px] font-bold text-zinc-900">{staff.name}</span>
-                      <span className="px-1.5 py-0.2 text-[10px] font-bold rounded bg-zinc-100 text-zinc-600 border border-zinc-200/70">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[13.5px] font-bold text-zinc-900">{staff.name}</span>
+                      <span className="px-2 py-0.5 text-[10px] font-bold rounded-md bg-zinc-100 text-zinc-700 border border-zinc-200/70">
                         {staff.role}
                       </span>
+                      {staff.phone && (
+                        <span className="inline-flex items-center gap-1 text-[11.5px] font-mono text-zinc-500">
+                          <Phone size={10.5} className="text-zinc-400" />
+                          <span>{staff.phone}</span>
+                        </span>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2 text-[11.5px] text-zinc-400 mt-0.5">
-                      {staff.phone && <span>{staff.phone}</span>}
-                      {staff.phone && <span>·</span>}
-                      <span>
-                        Assigned: {staff.assigned_tables && staff.assigned_tables.includes('ALL') ? (
-                          <strong className="text-zinc-700">All Tables</strong>
-                        ) : (
-                          <strong className="text-zinc-700">{(staff.assigned_tables || []).join(', ')}</strong>
-                        )}
-                      </span>
+                    <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-zinc-500">
+                      <span>Tables:</span>
+                      {staff.assigned_tables && staff.assigned_tables.includes('ALL') ? (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/60 font-semibold">
+                          All Tables
+                        </span>
+                      ) : (
+                        (staff.assigned_tables || []).map((tbl) => (
+                          <span
+                            key={tbl}
+                            className="px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-700 border border-zinc-200/70 font-medium"
+                          >
+                            {tbl}
+                          </span>
+                        ))
+                      )}
+                      {staff.created_at && (
+                        <span className="text-zinc-400 pl-1">
+                          · Added {new Date(staff.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
 
-                <button
-                  onClick={() => setStaffToDelete(staff)}
-                  className="p-1.5 text-zinc-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-                  title="Remove staff"
-                >
-                  <Trash2 size={14} />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openEditStaffModal(staff)}
+                    className="p-1.5 text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 rounded-lg transition-colors cursor-pointer"
+                    title="Edit staff details"
+                  >
+                    <Pencil size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStaffToDelete(staff)}
+                    className="p-1.5 text-zinc-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
+                    title="Remove staff"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       </div>
 
-      {/* ─── Modal: Add Staff Member ────────────────────────── */}
+      {/* ─── Modal: Add / Edit Staff Member ────────────────────────── */}
       {isAddModalOpen && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-2xs flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-2xl w-full max-w-md shadow-2xl border border-zinc-200 overflow-hidden animate-in zoom-in-95 duration-150">
             
             <div className="px-5 pt-5 pb-3.5 border-b border-zinc-100 flex items-center justify-between">
               <div>
-                <h3 className="text-[15px] font-bold text-zinc-900">Add Floor Staff Member</h3>
+                <h3 className="text-[15px] font-bold text-zinc-900">
+                  {editingStaff ? 'Edit Floor Staff Member' : 'Add Floor Staff Member'}
+                </h3>
                 <p className="text-[11.5px] text-zinc-400 mt-0.5">They will appear on the captain terminal for taking orders</p>
               </div>
               <button
-                onClick={() => setIsAddModalOpen(false)}
+                type="button"
+                onClick={() => {
+                  setEditingStaff(null);
+                  setIsAddModalOpen(false);
+                }}
                 className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
               >
                 <X size={16} />
@@ -671,6 +781,7 @@ export default function StaffsDashboardPage() {
                   <option value="CAPTAIN">Captain (Floor Lead & Orders)</option>
                   <option value="WAITER">Waiter (Order Taker)</option>
                   <option value="STEWARD">Steward (Table Servicing)</option>
+                  <option value="CHEF">Chef (Kitchen Lead)</option>
                   <option value="MANAGER">Manager on Duty</option>
                 </select>
               </div>
@@ -711,25 +822,31 @@ export default function StaffsDashboardPage() {
                 {newStaff.tableSelection === 'CUSTOM' && (
                   <div className="p-3 bg-zinc-50/70 border border-zinc-200/80 rounded-xl">
                     <p className="text-[11px] text-zinc-400 mb-2">Tap tables assigned to this staff member:</p>
-                    <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
-                      {availableTables.map(tName => {
-                        const isSelected = newStaff.selectedTables.includes(tName);
-                        return (
-                          <button
-                            key={tName}
-                            type="button"
-                            onClick={() => handleToggleTable(tName)}
-                            className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold border transition-all cursor-pointer ${
-                              isSelected
-                                ? 'bg-[#E46254] text-white border-[#E46254]'
-                                : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300'
-                            }`}
-                          >
-                            {isSelected ? `✓ ${tName}` : tName}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    {availableTables.length === 0 ? (
+                      <p className="text-[11.5px] text-zinc-500">
+                        No dining tables configured yet. Add tables in Locations or choose All Tables.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                        {availableTables.map(tName => {
+                          const isSelected = newStaff.selectedTables.includes(tName);
+                          return (
+                            <button
+                              key={tName}
+                              type="button"
+                              onClick={() => handleToggleTable(tName)}
+                              className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold border transition-all cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#E46254] text-white border-[#E46254]'
+                                  : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300'
+                              }`}
+                            >
+                              {isSelected ? `✓ ${tName}` : tName}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -749,7 +866,7 @@ export default function StaffsDashboardPage() {
                   className="px-4 py-2 bg-[#E46254] hover:bg-[#d04e41] text-white text-[12px] font-bold rounded-xl transition-all cursor-pointer shadow-2xs disabled:opacity-50 flex items-center gap-1.5"
                 >
                   {submittingStaff ? <Loader2 size={13} className="animate-spin" /> : null}
-                  Confirm & Add
+                  {editingStaff ? 'Save Changes' : 'Confirm & Add'}
                 </button>
               </div>
 

@@ -20,6 +20,7 @@ import { LocalSqliteStore, generateUUID } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
+import { getStoredRestaurantConfig } from "@/utils/tax";
 
 interface OrderItem {
   item: { id: string; name: string; basePrice?: number; category?: string; isVeg?: boolean; notes?: string };
@@ -1754,61 +1755,93 @@ export default function LiveOrdersPage() {
     setLoading(false);
   };
 
-  // Send a specific round's KOT to kitchen
+  // Send a specific round's KOT to kitchen (atomically claims NEW -> PREPARING so multi-terminal doesn't double-print)
+  const sendingKotIdsRef = React.useRef<Set<string>>(new Set());
   const handleSendKot = async (round: Order) => {
+    if (sendingKotIdsRef.current.has(round.id)) return;
+    sendingKotIdsRef.current.add(round.id);
     setActionLoadingId(`kot_${round.id}`);
-    const updatedRound: Order = { ...round, status: 'PREPARING' };
 
-    // 1. Instant 0ms Local SQLite Save
-    if (restaurantId) {
-      await LocalSqliteStore.saveOrderLocally({
-        ...updatedRound,
-        restaurant_id: restaurantId,
-        synced: false
-      });
-      SyncBus.emit("ORDERS_UPDATED", restaurantId, { id: round.id, status: 'PREPARING' });
-    }
-    setOrders(prev => prev.map(o => o.id === round.id ? updatedRound : o));
-
-    // 2. Fire Kitchen KOT Thermal Chit if auto-print enabled
-    const autoKot = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
-    if (autoKot) {
-      const kotItems = (round.items_json || []).map(it => {
-        const itemName = it.item?.name || 'Item';
-        const fallbackCat = menuCatalog.find((m: any) => m.name === itemName)?.category;
-        return {
-          name: itemName,
-          quantity: it.quantity || 1,
-          notes: it.notes || it.item?.notes,
-          category: it.item?.category || fallbackCat || 'General'
-        };
-      });
-      printThermalChit({
-        restaurantName: (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_name') : null) || 'TableTapy',
-        type: 'KOT',
-        tableName: round.table_no,
-        orderType: 'DINE_IN',
-        orderNumber: round.id.slice(0, 8),
-        customerName: round.customer_name || undefined,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        items: kotItems
-      }).catch(err => console.warn('[Orders] Auto KOT print failed:', err));
-    }
-
-    // 3. Cloud Sync with offline fallback
     try {
-      const { error } = await supabase.from('orders').update({ status: 'PREPARING' }).eq('id', round.id);
-      if (!error) {
-        await LocalSqliteStore.markOrderSynced(round.id);
-      } else {
+      let claimedByThisTerminal = true;
+      const routingMode = getStoredRestaurantConfig(restaurantId || undefined).kitchenRoutingMode || 'BOTH';
+      const nextNote =
+        routingMode === 'KOT_ONLY' && !(round.note || '').includes('[KDS_SKIP]')
+          ? `${round.note || ''} [KDS_SKIP]`.trim()
+          : round.note;
+
+      if (round.status === 'NEW' && (typeof navigator === 'undefined' || navigator.onLine)) {
+        const { data: claimed, error } = await supabase
+          .from('orders')
+          .update({
+            status: 'PREPARING',
+            ...(nextNote !== round.note ? { note: nextNote } : {}),
+          })
+          .eq('id', round.id)
+          .eq('status', 'NEW')
+          .select('id');
+
+        if (!error) {
+          claimedByThisTerminal = Boolean(claimed && claimed.length > 0);
+        } else {
+          OfflineSyncEngine.triggerSync();
+        }
+      }
+
+      const updatedRound: Order = { ...round, status: 'PREPARING', note: nextNote };
+
+      // 1. Instant 0ms Local SQLite Save
+      if (restaurantId) {
+        await LocalSqliteStore.saveOrderLocally({
+          ...updatedRound,
+          restaurant_id: restaurantId,
+          synced: claimedByThisTerminal && (typeof navigator === 'undefined' || navigator.onLine)
+        });
+        SyncBus.emit("ORDERS_UPDATED", restaurantId, { id: round.id, status: 'PREPARING' });
+      }
+      setOrders(prev => prev.map(o => o.id === round.id ? updatedRound : o));
+
+      if (round.status === 'NEW' && !claimedByThisTerminal) {
+        // Another terminal (POS or Captain) already claimed and fired this round — skip duplicate KOT print
+        setKotModal(null);
+        return;
+      }
+
+      // 2. Fire Kitchen KOT Thermal Chit if auto-print enabled (only on claiming terminal or explicit reprint)
+      const autoKot = typeof window !== 'undefined' ? localStorage.getItem('tabletapy_auto_kot_print') !== 'false' : true;
+      if (autoKot && routingMode !== 'KDS_ONLY') {
+        const kotItems = (round.items_json || []).map(it => {
+          const itemName = it.item?.name || 'Item';
+          const fallbackCat = menuCatalog.find((m: any) => m.name === itemName)?.category;
+          return {
+            name: itemName,
+            quantity: it.quantity || 1,
+            notes: it.notes || it.item?.notes,
+            category: it.item?.category || fallbackCat || 'General'
+          };
+        });
+        printThermalChit({
+          restaurantName: (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_name') : null) || 'TableTapy',
+          type: 'KOT',
+          tableName: round.table_no,
+          orderType: 'DINE_IN',
+          orderNumber: round.id.slice(0, 8),
+          customerName: round.customer_name || undefined,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          items: kotItems
+        }).catch(err => console.warn('[Orders] Auto KOT print failed:', err));
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
         OfflineSyncEngine.triggerSync();
       }
     } catch {
       OfflineSyncEngine.triggerSync();
+    } finally {
+      sendingKotIdsRef.current.delete(round.id);
+      setActionLoadingId(null);
+      setKotModal(null);
     }
-
-    setActionLoadingId(null);
-    setKotModal(null);
   };
 
   // Adjust quantity or remove an item (e.g., reduce 3x to 2x or cancel completely)

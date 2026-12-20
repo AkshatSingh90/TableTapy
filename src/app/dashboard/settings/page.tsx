@@ -33,12 +33,20 @@ import {
   Tag,
   X,
   Sliders,
-  Layers
+  Layers,
+  Eye,
+  EyeOff
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
-import { LocalSqliteStore } from "@/lib/localSqliteStore";
+import { LocalSqliteStore, getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { SyncBus } from "@/utils/syncBus";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
+import { showDashboardAlert } from "@/utils/toastAlert";
+import {
+  fetchAdminPinFromCloud,
+  lockAdminPinSession,
+  saveAdminPinCloudAndLocal,
+} from "@/utils/roleAccess";
 import { 
   getInstalledPrinters, 
   isTauriEnvironment, 
@@ -79,6 +87,7 @@ export default function SettingsPage() {
   
   // QR Menu Order Security Mode: 'PIN_DIRECT_FIRE' vs 'OPEN_STAFF_APPROVAL'
   const [qrOrderMode, setQrOrderMode] = useState<'PIN_DIRECT_FIRE' | 'OPEN_STAFF_APPROVAL'>('PIN_DIRECT_FIRE');
+  const [qrApprovalScope, setQrApprovalScope] = useState<'FIRST_ORDER_ONLY' | 'EVERY_ORDER'>('FIRST_ORDER_ONLY');
 
   // Billing & Settlement Mode: 'STAFF_ASSISTED' or 'SELF_PAY'
   const [billingMode, setBillingMode] = useState<'STAFF_ASSISTED' | 'SELF_PAY'>('STAFF_ASSISTED');
@@ -87,6 +96,17 @@ export default function SettingsPage() {
   const [paperWidth, setPaperWidth] = useState<'80MM' | '58MM'>('80MM');
   const [printCopies, setPrintCopies] = useState<1 | 2>(1);
   const [autoPrintOnSettle, setAutoPrintOnSettle] = useState(false);
+  const [kitchenRoutingMode, setKitchenRoutingMode] = useState<'KOT_ONLY' | 'KDS_ONLY' | 'BOTH'>('BOTH');
+  const [dineInSettleMode, setDineInSettleMode] = useState<'ONE_CLICK_FREE' | 'TWO_STEP_HOLD'>('ONE_CLICK_FREE');
+  const [takeawayFlowMode, setTakeawayFlowMode] = useState<'EXPRESS' | 'PICKUP_QUEUE'>('EXPRESS');
+  const [takeawayTokenStart, setTakeawayTokenStart] = useState<1 | 101>(1);
+  const [autoPrintTakeawayKot, setAutoPrintTakeawayKot] = useState(true);
+  const [takeawayPackagingMode, setTakeawayPackagingMode] = useState<'FLAT' | 'PER_ITEM'>('FLAT');
+  const [takeawayBagPrice, setTakeawayBagPrice] = useState<number>(5);
+  const [takeawayBoxPrice, setTakeawayBoxPrice] = useState<number>(15);
+  const [shiftRequireOpen, setShiftRequireOpen] = useState<boolean>(false);
+  const [shiftBlindClose, setShiftBlindClose] = useState<boolean>(true);
+  const [shiftDefaultFloat, setShiftDefaultFloat] = useState<number>(1500);
   
   // Thermal Hardware & KOT Configuration
   const [installedPrinters, setInstalledPrinters] = useState<string[]>([]);
@@ -151,6 +171,12 @@ export default function SettingsPage() {
   // Tax & Receipt Settings
   const [taxSettings, setTaxSettings] = useState<TaxSettings>(DEFAULT_TAX_SETTINGS);
 
+  // Admin Page Lock PIN State
+  const [adminPinCurrent, setAdminPinCurrent] = useState('');
+  const [adminPinDraft, setAdminPinDraft] = useState('');
+  const [showAdminPinDraft, setShowAdminPinDraft] = useState(false);
+  const [savingAdminPin, setSavingAdminPin] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const isLoadedRef = useRef(false);
@@ -160,8 +186,11 @@ export default function SettingsPage() {
 
     async function loadSettings() {
       try {
-        const { data: { user } } = await supabase.auth.getUser();
-        let restId = user?.user_metadata?.restaurant_id;
+        const { data: { user } } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+        let restId =
+          (await getCanonicalRestaurantId(supabase)) ||
+          user?.user_metadata?.restaurant_id ||
+          undefined;
 
         if (!restId && typeof window !== "undefined") {
           restId = localStorage.getItem("tabletapy_restaurant_id") || undefined;
@@ -176,6 +205,9 @@ export default function SettingsPage() {
           if (typeof window !== "undefined") {
             localStorage.setItem("tabletapy_restaurant_id", restId);
           }
+          fetchAdminPinFromCloud(supabase, restId).then((pin) => {
+            if (pin) setAdminPinCurrent(pin);
+          }).catch(() => {});
           const { data: rest } = await supabase.from('restaurants').select('*').eq('id', restId).single();
           if (rest) {
             if (rest.name) setRestaurantName(rest.name);
@@ -203,10 +235,22 @@ export default function SettingsPage() {
               if (hasCloudTax) {
                 setTaxSettings(cloudConfig.taxSettings);
                 setQrOrderMode(cloudConfig.qrOrderMode);
+                setQrApprovalScope(cloudConfig.qrApprovalScope === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY');
                 setBillingMode(cloudConfig.billingMode);
                 setPaperWidth(cloudConfig.paperWidth);
                 setPrintCopies(cloudConfig.printCopies);
                 setAutoPrintOnSettle(cloudConfig.autoPrintOnSettle);
+                setKitchenRoutingMode(cloudConfig.kitchenRoutingMode || 'BOTH');
+                setDineInSettleMode(cloudConfig.dineInSettleMode === 'TWO_STEP_HOLD' ? 'TWO_STEP_HOLD' : 'ONE_CLICK_FREE');
+                setTakeawayFlowMode(cloudConfig.takeawayFlowMode || 'EXPRESS');
+                setTakeawayTokenStart(cloudConfig.takeawayTokenStart === 101 ? 101 : 1);
+                setAutoPrintTakeawayKot(cloudConfig.autoPrintTakeawayKot !== false);
+                setTakeawayPackagingMode(cloudConfig.takeawayPackagingMode === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT');
+                setTakeawayBagPrice(typeof cloudConfig.takeawayBagPrice === 'number' ? cloudConfig.takeawayBagPrice : 5);
+                setTakeawayBoxPrice(typeof cloudConfig.takeawayBoxPrice === 'number' ? cloudConfig.takeawayBoxPrice : 15);
+                setShiftRequireOpen(Boolean(cloudConfig.shiftRequireOpen));
+                setShiftBlindClose(cloudConfig.shiftBlindClose !== false);
+                setShiftDefaultFloat(typeof cloudConfig.shiftDefaultFloat === 'number' ? cloudConfig.shiftDefaultFloat : 1500);
                 if (parsedBg?.printerSettings) {
                   const ps = parsedBg.printerSettings;
                   if (ps.selectedPrinter) setSelectedPrinter(ps.selectedPrinter);
@@ -215,6 +259,7 @@ export default function SettingsPage() {
                   if (ps.kotPrinterIp) setKotPrinterIp(ps.kotPrinterIp);
                   if (ps.kotPrinterPort) setKotPrinterPort(ps.kotPrinterPort);
                   if (typeof ps.autoKotPrint === 'boolean') setAutoKotPrint(ps.autoKotPrint);
+                  if (typeof ps.autoPrintTakeawayKot === 'boolean') setAutoPrintTakeawayKot(ps.autoPrintTakeawayKot);
                   if (
                     typeof window !== 'undefined' &&
                     !localStorage.getItem('tabletapy_printer_devices') &&
@@ -232,19 +277,43 @@ export default function SettingsPage() {
           const localConfig = getStoredRestaurantConfig(restId);
           setTaxSettings(localConfig.taxSettings);
           setQrOrderMode(localConfig.qrOrderMode);
+          setQrApprovalScope(localConfig.qrApprovalScope === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY');
           setBillingMode(localConfig.billingMode);
           setPaperWidth(localConfig.paperWidth);
           setPrintCopies(localConfig.printCopies);
           setAutoPrintOnSettle(localConfig.autoPrintOnSettle);
+          setKitchenRoutingMode(localConfig.kitchenRoutingMode || 'BOTH');
+          setDineInSettleMode(localConfig.dineInSettleMode === 'TWO_STEP_HOLD' ? 'TWO_STEP_HOLD' : 'ONE_CLICK_FREE');
+          setTakeawayFlowMode(localConfig.takeawayFlowMode || 'EXPRESS');
+          setTakeawayTokenStart(localConfig.takeawayTokenStart === 101 ? 101 : 1);
+          setAutoPrintTakeawayKot(localConfig.autoPrintTakeawayKot !== false);
+          setTakeawayPackagingMode(localConfig.takeawayPackagingMode === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT');
+          setTakeawayBagPrice(typeof localConfig.takeawayBagPrice === 'number' ? localConfig.takeawayBagPrice : 5);
+          setTakeawayBoxPrice(typeof localConfig.takeawayBoxPrice === 'number' ? localConfig.takeawayBoxPrice : 15);
+          setShiftRequireOpen(Boolean(localConfig.shiftRequireOpen));
+          setShiftBlindClose(localConfig.shiftBlindClose !== false);
+          setShiftDefaultFloat(typeof localConfig.shiftDefaultFloat === 'number' ? localConfig.shiftDefaultFloat : 1500);
           isLoadedRef.current = true;
         } else {
           const genericConfig = getStoredRestaurantConfig();
           setTaxSettings(genericConfig.taxSettings);
           setQrOrderMode(genericConfig.qrOrderMode);
+          setQrApprovalScope(genericConfig.qrApprovalScope === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY');
           setBillingMode(genericConfig.billingMode);
           setPaperWidth(genericConfig.paperWidth);
           setPrintCopies(genericConfig.printCopies);
           setAutoPrintOnSettle(genericConfig.autoPrintOnSettle);
+          setKitchenRoutingMode(genericConfig.kitchenRoutingMode || 'BOTH');
+          setDineInSettleMode(genericConfig.dineInSettleMode === 'TWO_STEP_HOLD' ? 'TWO_STEP_HOLD' : 'ONE_CLICK_FREE');
+          setTakeawayFlowMode(genericConfig.takeawayFlowMode || 'EXPRESS');
+          setTakeawayTokenStart(genericConfig.takeawayTokenStart === 101 ? 101 : 1);
+          setAutoPrintTakeawayKot(genericConfig.autoPrintTakeawayKot !== false);
+          setTakeawayPackagingMode(genericConfig.takeawayPackagingMode === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT');
+          setTakeawayBagPrice(typeof genericConfig.takeawayBagPrice === 'number' ? genericConfig.takeawayBagPrice : 5);
+          setTakeawayBoxPrice(typeof genericConfig.takeawayBoxPrice === 'number' ? genericConfig.takeawayBoxPrice : 15);
+          setShiftRequireOpen(Boolean(genericConfig.shiftRequireOpen));
+          setShiftBlindClose(genericConfig.shiftBlindClose !== false);
+          setShiftDefaultFloat(typeof genericConfig.shiftDefaultFloat === 'number' ? genericConfig.shiftDefaultFloat : 1500);
           isLoadedRef.current = true;
         }
 
@@ -574,15 +643,15 @@ export default function SettingsPage() {
 
   const handleSaveModalPrinter = () => {
     if (!modalForm.name.trim()) {
-      alert("Please provide a name for this printer station (e.g. 'Bar Counter' or 'Kitchen Line').");
+      showDashboardAlert("Please provide a name for this printer station (e.g. 'Bar Counter' or 'Kitchen Line').", "warning");
       return;
     }
     if (modalForm.type === 'NETWORK' && !modalForm.ip.trim()) {
-      alert("Please provide a valid IP address for this network printer.");
+      showDashboardAlert("Please provide a valid IP address for this network printer.", "warning");
       return;
     }
     if (modalForm.roles.length === 0) {
-      alert("Please assign at least one job role (BILL, KOT, or TOKEN) to this printer.");
+      showDashboardAlert("Please assign at least one job role (BILL, KOT, or TOKEN) to this printer.", "warning");
       return;
     }
 
@@ -742,10 +811,22 @@ export default function SettingsPage() {
           upiId: upiId || taxSettings.upiId || ''
         },
         qrOrderMode,
+        qrApprovalScope,
         billingMode,
         paperWidth,
         printCopies,
         autoPrintOnSettle,
+        kitchenRoutingMode,
+        dineInSettleMode,
+        takeawayFlowMode,
+        takeawayTokenStart,
+        autoPrintTakeawayKot,
+        takeawayPackagingMode,
+        takeawayBagPrice,
+        takeawayBoxPrice,
+        shiftRequireOpen,
+        shiftBlindClose,
+        shiftDefaultFloat,
         upiId: upiId || taxSettings.upiId || ''
       };
 
@@ -879,10 +960,11 @@ export default function SettingsPage() {
       }
 
       setSaveSuccess(true);
+      showDashboardAlert("Store settings & hardware config saved!", "success");
       setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err: any) {
       console.error("Save error:", err);
-      alert("Failed to save settings: " + (err.message || "Please check your network."));
+      showDashboardAlert("Failed to save settings: " + (err.message || "Please check your network."), "error");
     } finally {
       setSaving(false);
     }
@@ -1530,21 +1612,60 @@ export default function SettingsPage() {
                       <h3 className="text-sm font-bold text-zinc-900">
                         Open Menu
                       </h3>
-                      <span className="inline-block mt-0.5 text-[10.5px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md">
-                        Staff Approval Queue
+                      <span className="inline-block mt-0.5 text-[10.5px] font-semibold text-[#E46254] bg-[#E46254]/10 px-2 py-0.5 rounded-md">
+                        1-Tap Staff Confirmation
                       </span>
                     </div>
                     <p className="text-xs text-zinc-500 leading-relaxed">
-                      Guests order instantly without entering a PIN. Orders enter a pending queue on POS & Captain screens where staff click Accept or Reject to prevent prank orders.
+                      Guests order right away without typing a PIN. Orders highlight the table card for a quick 1-tap Confirm before cooking starts.
                     </p>
                   </div>
 
                   <div className="mt-4 pt-3 border-t border-zinc-100 text-[11px] font-medium text-zinc-600">
-                    Ideal for patio & zero-barrier cafes
+                    Fastest zero-PIN guest experience
                   </div>
                 </div>
 
               </div>
+
+              {qrOrderMode === 'OPEN_STAFF_APPROVAL' && (
+                <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-zinc-100 animate-in fade-in duration-150">
+                  <div>
+                    <span className="text-xs font-bold text-zinc-900 block">
+                      Confirmation Rule
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      {qrApprovalScope === 'FIRST_ORDER_ONLY'
+                        ? 'Verify 1st order only — repeat add-ons on the same table fire to kitchen automatically.'
+                        : 'Require staff confirmation for every round.'}
+                    </span>
+                  </div>
+                  <div className="inline-flex p-1 rounded-xl bg-zinc-100 border border-zinc-200/70 shrink-0 self-start sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => setQrApprovalScope('FIRST_ORDER_ONLY')}
+                      className={`px-3 py-1.5 rounded-lg text-[11.5px] font-semibold transition-all cursor-pointer ${
+                        qrApprovalScope === 'FIRST_ORDER_ONLY'
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      1st Order Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQrApprovalScope('EVERY_ORDER')}
+                      className={`px-3 py-1.5 rounded-lg text-[11.5px] font-semibold transition-all cursor-pointer ${
+                        qrApprovalScope === 'EVERY_ORDER'
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      Every Order
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* 2. Guest Payment & Settlement Flow */}
@@ -2063,6 +2184,233 @@ export default function SettingsPage() {
                   }`} />
                 </button>
               </div>
+
+              {/* Kitchen Routing & Takeaway Workflow */}
+              <div className="pt-4 border-t border-zinc-100 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-zinc-900 block">Kitchen Workflow (KOT vs KDS)</span>
+                    <span className="text-[11px] text-zinc-500">
+                      Turn KDS off completely if your kitchen only uses paper KOT tickets
+                    </span>
+                  </div>
+                  <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+                    {(
+                      [
+                        { id: 'KOT_ONLY', label: 'KOT Only' },
+                        { id: 'KDS_ONLY', label: 'KDS Only' },
+                        { id: 'BOTH', label: 'Both KOT + KDS' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setKitchenRoutingMode(opt.id)}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          kitchenRoutingMode === opt.id
+                            ? 'bg-white text-zinc-900 shadow-2xs'
+                            : 'text-zinc-500 hover:text-zinc-800'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-zinc-900 block">Dine-In Table Settlement Flow</span>
+                    <span className="text-[11px] text-zinc-500">
+                      1-Click frees table immediately on payment (Petpooja style); 2-Step keeps table Green Paid until guests leave
+                    </span>
+                  </div>
+                  <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+                    <button
+                      type="button"
+                      onClick={() => setDineInSettleMode('ONE_CLICK_FREE')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        dineInSettleMode === 'ONE_CLICK_FREE'
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      1-Click Free Table
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDineInSettleMode('TWO_STEP_HOLD')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        dineInSettleMode === 'TWO_STEP_HOLD'
+                          ? 'bg-white text-[#E46254] shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      2-Step (Paid → Clear)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-zinc-900 block">Takeaway Counter Mode</span>
+                    <span className="text-[11px] text-zinc-500">
+                      Normal POS completes immediately on Save &amp; Print; Queue holds tokens until handed over
+                    </span>
+                  </div>
+                  <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+                    <button
+                      type="button"
+                      onClick={() => setTakeawayFlowMode('EXPRESS')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        takeawayFlowMode === 'EXPRESS'
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      Normal POS (Instant)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTakeawayFlowMode('PICKUP_QUEUE')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        takeawayFlowMode === 'PICKUP_QUEUE'
+                          ? 'bg-white text-[#E46254] shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      Pickup Queue
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-semibold text-zinc-800 block">Daily Token Reset Starting Number</span>
+                    <span className="text-[11px] text-zinc-500">
+                      Sequential daily tokens reset automatically every morning
+                    </span>
+                  </div>
+                  <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+                    <button
+                      type="button"
+                      onClick={() => setTakeawayTokenStart(1)}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer font-mono ${
+                        takeawayTokenStart === 1
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      #1, #2, #3
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTakeawayTokenStart(101)}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer font-mono ${
+                        takeawayTokenStart === 101
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      #101, #102
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-semibold text-zinc-800 block">Print Kitchen KOT on Takeaway Orders</span>
+                    <span className="text-[11px] text-zinc-500">
+                      Prints a Kitchen KOT alongside the Takeaway Customer Bill (turn OFF only if counter prints 1 slip)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAutoPrintTakeawayKot(!autoPrintTakeawayKot)}
+                    className={`w-11 h-6 rounded-full transition-colors cursor-pointer relative p-0.5 ${
+                      autoPrintTakeawayKot ? 'bg-[#E46254]' : 'bg-zinc-200'
+                    }`}
+                  >
+                    <div className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                      autoPrintTakeawayKot ? 'translate-x-5' : 'translate-x-0'
+                    }`} />
+                  </button>
+                </div>
+
+                {/* Takeaway Packaging Configuration (Mode + Custom Prices) */}
+                <div className="pt-3 border-t border-zinc-200/70 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-semibold text-zinc-800 block">Takeaway Packaging Charge Mode</span>
+                      <span className="text-[11px] text-zinc-500">
+                        Choose flat fee per order or multiply automatically by total dishes packed
+                      </span>
+                    </div>
+                    <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+                      <button
+                        type="button"
+                        onClick={() => setTakeawayPackagingMode('FLAT')}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          takeawayPackagingMode === 'FLAT'
+                            ? 'bg-white text-zinc-900 shadow-2xs'
+                            : 'text-zinc-500 hover:text-zinc-800'
+                        }`}
+                      >
+                        Flat per Order
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTakeawayPackagingMode('PER_ITEM')}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          takeawayPackagingMode === 'PER_ITEM'
+                            ? 'bg-white text-[#E46254] shadow-2xs'
+                            : 'text-zinc-500 hover:text-zinc-800'
+                        }`}
+                      >
+                        Per Item Qty
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="bg-white rounded-xl border border-zinc-200/80 p-3 flex items-center justify-between gap-3">
+                      <div>
+                        <label className="text-xs font-semibold text-zinc-800 block">Paper Bag Rate (₹)</label>
+                        <span className="text-[10.5px] text-zinc-400">Set ₹0 for free</span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <span className="text-xs font-mono text-zinc-400">₹</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={500}
+                          value={takeawayBagPrice}
+                          onChange={(e) => setTakeawayBagPrice(Math.max(0, Number(e.target.value) || 0))}
+                          className="w-20 px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-mono font-bold text-right outline-none focus:border-[#E46254]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="bg-white rounded-xl border border-zinc-200/80 p-3 flex items-center justify-between gap-3">
+                      <div>
+                        <label className="text-xs font-semibold text-zinc-800 block">Container / Box Rate (₹)</label>
+                        <span className="text-[10.5px] text-zinc-400">Set ₹0 for free</span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <span className="text-xs font-mono text-zinc-400">₹</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={500}
+                          value={takeawayBoxPrice}
+                          onChange={(e) => setTakeawayBoxPrice(Math.max(0, Number(e.target.value) || 0))}
+                          className="w-20 px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-mono font-bold text-right outline-none focus:border-[#E46254]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </section>
 
             {/* 4. Touchscreen Monitor & On-Screen Numpad */}
@@ -2115,6 +2463,132 @@ export default function SettingsPage() {
                       </div>
                     ))}
                   </div>
+                </div>
+              </div>
+            </section>
+
+            {/* 3. Admin Page Lock PIN (Protects Reports, Menu Designer, Invoices & Settings) */}
+            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 sm:p-7 shadow-xs space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                    Admin Security PIN
+                  </h2>
+                  <p className="text-zinc-500 text-xs mt-1">
+                    Required to unlock Dashboard, Reports, Invoices, Menu Designer, Inventory &amp; Settings. Automatically re-locks when returning to POS.
+                  </p>
+                </div>
+                {adminPinCurrent && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (restaurantId) lockAdminPinSession(restaurantId);
+                      showDashboardAlert("Admin pages locked.", "info");
+                    }}
+                    className="px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer self-start sm:self-auto shrink-0"
+                  >
+                    Lock Now
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1">
+                <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200 text-xs font-mono font-bold text-zinc-800 w-fit">
+                  <span>Current:</span>
+                  <span>{adminPinCurrent ? (showAdminPinDraft ? adminPinCurrent : "••••") : "Not set"}</span>
+                  {adminPinCurrent && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPinDraft((v) => !v)}
+                      className="text-zinc-400 hover:text-zinc-700 cursor-pointer ml-1"
+                    >
+                      {showAdminPinDraft ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type={showAdminPinDraft ? "text" : "password"}
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={adminPinDraft}
+                    onChange={(e) => setAdminPinDraft(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                    placeholder="New 4-digit PIN"
+                    className="w-36 px-3 py-2 rounded-xl border border-zinc-200 bg-zinc-50 focus:bg-white focus:border-[#E46254] text-xs font-bold tracking-[0.25em] text-center outline-none tabular-nums"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingAdminPin || adminPinDraft.length !== 4 || !restaurantId}
+                    onClick={async () => {
+                      if (!restaurantId) return;
+                      setSavingAdminPin(true);
+                      const { error } = await saveAdminPinCloudAndLocal(supabase, restaurantId, adminPinDraft);
+                      setSavingAdminPin(false);
+                      if (error) {
+                        showDashboardAlert(error.message || "Could not update Admin PIN", "error");
+                      } else {
+                        setAdminPinCurrent(adminPinDraft);
+                        setAdminPinDraft("");
+                        showDashboardAlert("Admin Security PIN updated cleanly.", "success");
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-45 text-white text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    {savingAdminPin ? "Saving..." : adminPinCurrent ? "Update PIN" : "Set PIN"}
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* 4. Cash Drawer & Day-End Rules (Reports & Admin Back-Office) */}
+            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 sm:p-7 shadow-xs space-y-5">
+              <div>
+                <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                  Cash Drawer &amp; Day-End Rules
+                </h2>
+                <p className="text-zinc-500 text-xs mt-1">
+                  Business days start and roll over automatically on app open. Configure cash float and reconciliation in Admin &amp; Reports.
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-4 py-2 border-b border-zinc-100">
+                  <div>
+                    <p className="text-xs font-bold text-zinc-900">Blind Cash Close in Reports &amp; Admin (Recommended)</p>
+                    <p className="text-[11px] text-zinc-500 mt-0.5">
+                      Hide Expected Cash until the manager counts physical notes in the Z-Report drawer.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShiftBlindClose((v) => !v)}
+                    className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                      shiftBlindClose ? 'bg-[#E46254]' : 'bg-zinc-200'
+                    }`}
+                  >
+                    <span
+                      className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                        shiftBlindClose ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <div>
+                    <p className="text-xs font-bold text-zinc-900">Default Opening Cash Float (₹)</p>
+                    <p className="text-[11px] text-zinc-500 mt-0.5">
+                      Tracked silently in Reports &amp; Admin if no prior day left cash in drawer.
+                    </p>
+                  </div>
+                  <input
+                    type="number"
+                    min={0}
+                    value={shiftDefaultFloat}
+                    onChange={(e) => setShiftDefaultFloat(Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                    className="w-32 px-3 py-2 rounded-xl border border-zinc-200 bg-zinc-50 focus:bg-white focus:border-[#E46254] text-sm font-bold text-right outline-none tabular-nums"
+                  />
                 </div>
               </div>
             </section>

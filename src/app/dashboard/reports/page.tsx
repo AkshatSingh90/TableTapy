@@ -31,6 +31,25 @@ import {
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
 import { groupOrdersIntoSessions, extractUserNote } from "@/utils/orderSession";
+import { showDashboardAlert } from "@/utils/toastAlert";
+import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
+import { ShiftCloseModal } from "@/components/ShiftCloseModal";
+import {
+  ActiveShiftSession,
+  ExtendedShiftClosureRecord,
+  loadShiftHistory,
+  readNextShiftFloatLocal,
+  recordDrawerMovement,
+  summarizeDrawerMovements,
+  syncActiveShiftFromCloud,
+} from "@/utils/shiftLedger";
+import {
+  calculateBillTaxes,
+  DEFAULT_TAX_SETTINGS,
+  getStoredRestaurantConfig,
+  parseConfigFromRestaurant,
+  TaxSettings,
+} from "@/utils/tax";
 
 /* ─── Interfaces ─────────────────────────────────────────── */
 interface OrderItem {
@@ -110,7 +129,9 @@ interface Invoice {
   sgst: number;
   discountAmount: number;
   grandTotal: number;
-  paymentMethod: "UPI" | "CASH";
+  paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT";
+  cashSplit?: number;
+  upiSplit?: number;
 }
 
 interface PettyCashExpense {
@@ -164,6 +185,7 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [restaurant, setRestaurant] = useState<RestaurantProfile | null>(null);
+  const [taxSettings, setTaxSettings] = useState<TaxSettings>(DEFAULT_TAX_SETTINGS);
   const [rawOrders, setRawOrders] = useState<OrderRecord[]>([]);
   const [menuItems, setMenuItems] = useState<MenuItemV2[]>([]);
   const [staffList, setStaffList] = useState<StaffRecord[]>([]);
@@ -176,26 +198,24 @@ export default function ReportsPage() {
   // Interactive Heatmap Hour Selection
   const [selectedHour, setSelectedHour] = useState<number | null>(null);
 
-  // 30-Second Register Closing State (Fully customizable & saved per owner)
+  // 30-Second Register Closing & Live Shift Ledger State
   const [openingFloat, setOpeningFloat] = useState<number>(1500);
   const [countedCash, setCountedCash] = useState<string>("");
-  const [pettyCashSlips, setPettyCashSlips] = useState<PettyCashExpense[]>([
-    { id: "pe-1", time: "01:15 PM", reason: "Dairy & Fresh Mint", amount: 240 },
-    { id: "pe-2", time: "04:30 PM", reason: "Emergency Ice Blocks", amount: 150 },
-  ]);
+  const [pettyCashSlips, setPettyCashSlips] = useState<PettyCashExpense[]>([]);
   const [showAddPettyCash, setShowAddPettyCash] = useState(false);
   const [pettyReason, setPettyReason] = useState("");
   const [pettyAmount, setPettyAmount] = useState("");
+  const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
+  const [shiftHistory, setShiftHistory] = useState<ExtendedShiftClosureRecord[]>([]);
+  const [isShiftModalOpen, setIsShiftModalOpen] = useState(false);
+  const [shiftBlindClose, setShiftBlindClose] = useState(true);
+  const [shiftDefaultFloat, setShiftDefaultFloat] = useState(1500);
 
   // Integrity Guard Expansion
   const [showAnomalyDetails, setShowAnomalyDetails] = useState(false);
 
-  // Toast
-  const [noticeToast, setNoticeToast] = useState<string | null>(null);
-
   const showToast = (msg: string) => {
-    setNoticeToast(msg);
-    setTimeout(() => setNoticeToast(null), 4000);
+    showDashboardAlert(msg);
   };
 
   /* ─── Fetch Initial Data ───────────────────────────────── */
@@ -215,31 +235,68 @@ export default function ReportsPage() {
       }
 
       const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
-      if (!activeUser && !isOffline) {
+      const restId =
+        (await getCanonicalRestaurantId(supabase)) ||
+        activeUser?.user_metadata?.restaurant_id ||
+        (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
+
+      if (!activeUser && !restId && !isOffline) {
         router.push("/login");
         return;
       }
 
-      const restId = activeUser?.user_metadata?.restaurant_id || (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
-
       if (restId) {
-        // Load custom saved opening float from localStorage for this restaurant
+        const storedCfg = getStoredRestaurantConfig(restId);
+        setTaxSettings(storedCfg.taxSettings);
+        setShiftBlindClose(storedCfg.shiftBlindClose !== false);
+        setShiftDefaultFloat(storedCfg.shiftDefaultFloat ?? 1500);
+
+        const defaultCarry = readNextShiftFloatLocal(restId, storedCfg.shiftDefaultFloat ?? 1500);
         const savedFloat = localStorage.getItem(`tabletapy_opening_float_${restId}`);
         if (savedFloat !== null && !isNaN(parseFloat(savedFloat))) {
           setOpeningFloat(parseFloat(savedFloat));
+        } else {
+          setOpeningFloat(defaultCarry);
+        }
+
+        // Sync live Shift & Drawer Ledger + Shift History
+        const [{ activeShift: liveShift }, history] = await Promise.all([
+          syncActiveShiftFromCloud(supabase, restId),
+          loadShiftHistory(supabase, restId, 10),
+        ]);
+        setActiveShift(liveShift);
+        setShiftHistory(history);
+        if (liveShift) {
+          setOpeningFloat(liveShift.openingFloat);
+          setPettyCashSlips(
+            liveShift.movements
+              .filter((m) => m.kind === "PETTY_OUT" || m.kind === "SAFE_DROP")
+              .map((m) => ({
+                id: m.id,
+                time: new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                reason: `${m.kind === "SAFE_DROP" ? "[Safe Drop] " : ""}${m.label}`,
+                amount: m.amount,
+              }))
+          );
+        } else {
+          setPettyCashSlips([]);
         }
 
         // 1. Restaurant Profile
         const { data: restData } = await supabase.from("restaurants").select("*").eq("id", restId).maybeSingle();
         if (restData) {
+          const parsedCfg = parseConfigFromRestaurant(restData);
+          setTaxSettings(parsedCfg.taxSettings);
+          setShiftBlindClose(parsedCfg.shiftBlindClose !== false);
+          setShiftDefaultFloat(parsedCfg.shiftDefaultFloat ?? 1500);
           setRestaurant({
             id: restData.id,
             name: restData.name || "My Restaurant",
             slug: restData.slug,
             address: restData.address || "",
             phone: restData.phone || "",
-            gstin: restData.gstin || "27AABCU9603R1ZM",
-            fssai: restData.fssai || "11521012000348",
+            gstin: parsedCfg.taxSettings.gstin || restData.gstin || "",
+            fssai: parsedCfg.taxSettings.fssai || restData.fssai || "",
             upi_id: restData.upi_id || "",
             primary_color: restData.primary_color || "#E46254",
           });
@@ -367,7 +424,7 @@ export default function ReportsPage() {
     return invoicesList.sort(
       (a, b) => new Date(b.settledAt).getTime() - new Date(a.settledAt).getTime()
     );
-  }, [rawOrders, restaurant, menuLookup]);
+  }, [rawOrders, restaurant, menuLookup, taxSettings]);
 
   function createInvoiceFromBatch(batch: OrderRecord[], restId: string): Invoice {
     const primary = batch[0];
@@ -412,6 +469,7 @@ export default function ReportsPage() {
     const subtotal = itemsSubtotal > 0 ? itemsSubtotal : orderSum;
 
     let discountAmount = 0;
+    let packagingAmount = 0;
     batch.forEach((o) => {
       if (o.note && o.note.includes("Discount: ₹")) {
         const match = o.note.match(/Discount:\s*₹([0-9.]+)/);
@@ -419,25 +477,61 @@ export default function ReportsPage() {
           discountAmount += parseFloat(match[1]);
         }
       }
+      if (o.note && o.note.includes("Paper Bag: ₹")) {
+        const bagM = o.note.match(/Paper Bag:\s*₹([0-9.]+)/);
+        if (bagM && bagM[1]) packagingAmount += parseFloat(bagM[1]);
+      }
+      if (o.note && o.note.includes("Carrier/Box: ₹")) {
+        const boxM = o.note.match(/Carrier\/Box:\s*₹([0-9.]+)/);
+        if (boxM && boxM[1]) packagingAmount += parseFloat(boxM[1]);
+      }
     });
 
-    const taxRate = 5;
-    const effectiveBase = Math.max(0, subtotal - discountAmount);
-    const taxTotal = (effectiveBase * taxRate) / 100;
-    const cgst = taxTotal / 2;
-    const sgst = taxTotal / 2;
-    const grandTotal = Math.max(0, orderSum > 0 ? orderSum : effectiveBase + taxTotal);
-
-    let paymentMethod: "UPI" | "CASH" = "CASH";
-    const hasUpi = batch.some(
-      (o) =>
-        o.payment_method?.toUpperCase() === "UPI" ||
-        o.payment_status === "UPI_VERIFICATION_PENDING" ||
-        (o.note && o.note.toLowerCase().includes("upi"))
+    const isDineIn = !(
+      (primary.table_no || "").toLowerCase().includes("takeaway") ||
+      (primary.table_no || "").toLowerCase().includes("token")
     );
+    const taxCalc = calculateBillTaxes({
+      subtotal,
+      discountAmount,
+      packagingAmount,
+      isDineIn,
+      settings: taxSettings,
+    });
+    const cgst = taxCalc.cgstAmount;
+    const sgst = taxCalc.sgstAmount;
+    const taxRate = Number((taxCalc.effectiveCgstRate + taxCalc.effectiveSgstRate).toFixed(2));
+    const grandTotal = Math.max(0, orderSum > 0 ? orderSum : taxCalc.grandTotal);
 
-    if (hasUpi) {
-      paymentMethod = "UPI";
+    let paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT" = "CASH";
+    let cashSplit = 0;
+    let upiSplit = 0;
+    const rawMethods = batch.map((o) => String(o.payment_method || "").toUpperCase());
+    const joinedNotes = batch.map((o) => o.note || "").join(" ");
+    const splitMatch =
+      joinedNotes.match(/\[Split:\s*Cash\s*(?:₹|Rs\.?\s*)?([0-9.]+)\s*\+\s*UPI\s*(?:₹|Rs\.?\s*)?([0-9.]+)\]/i) ||
+      rawMethods.join(" ").match(/SPLIT\s*\(\s*Cash\s*(?:Rs\.?\s*|₹)?([0-9.]+)\s*\+\s*UPI\s*(?:Rs\.?\s*|₹)?([0-9.]+)\s*\)/i);
+
+    if (splitMatch) {
+      paymentMethod = "SPLIT";
+      cashSplit = Math.round(Number(splitMatch[1]) || 0);
+      upiSplit = Math.max(0, grandTotal - cashSplit);
+    } else if (rawMethods.some((m) => m.includes("SPLIT"))) {
+      paymentMethod = "SPLIT";
+      cashSplit = Math.round(grandTotal / 2);
+      upiSplit = Math.max(0, grandTotal - cashSplit);
+    } else if (rawMethods.some((m) => m === "CARD")) {
+      paymentMethod = "CARD";
+    } else {
+      const hasUpi = batch.some(
+        (o) =>
+          o.payment_method?.toUpperCase() === "UPI" ||
+          o.payment_status === "UPI_VERIFICATION_PENDING" ||
+          (o.note && o.note.toLowerCase().includes("upi"))
+      );
+      if (hasUpi) {
+        paymentMethod = "UPI";
+      }
     }
 
     const dateObj = new Date(latest.created_at);
@@ -470,6 +564,8 @@ export default function ReportsPage() {
       discountAmount,
       grandTotal,
       paymentMethod,
+      cashSplit,
+      upiSplit,
     };
   }
 
@@ -521,11 +617,18 @@ export default function ReportsPage() {
     const totalDuration = filteredInvoices.reduce((sum, inv) => sum + inv.diningDurationMinutes, 0);
     const avgDuration = count > 0 ? Math.round(totalDuration / count) : 0;
 
-    const upiInvoices = filteredInvoices.filter((inv) => inv.paymentMethod === "UPI");
-    const cashInvoices = filteredInvoices.filter((inv) => inv.paymentMethod === "CASH");
-
-    const upiTotal = upiInvoices.reduce((sum, inv) => sum + inv.grandTotal, 0);
-    const cashTotal = cashInvoices.reduce((sum, inv) => sum + inv.grandTotal, 0);
+    const upiTotal = filteredInvoices.reduce((sum, inv) => {
+      if (inv.paymentMethod === "UPI") return sum + inv.grandTotal;
+      if (inv.paymentMethod === "SPLIT") return sum + (inv.upiSplit || 0);
+      return sum;
+    }, 0);
+    const cashTotal = filteredInvoices.reduce((sum, inv) => {
+      if (inv.paymentMethod === "CASH") return sum + inv.grandTotal;
+      if (inv.paymentMethod === "SPLIT") return sum + (inv.cashSplit || 0);
+      return sum;
+    }, 0);
+    const upiCount = filteredInvoices.filter((inv) => inv.paymentMethod === "UPI" || inv.paymentMethod === "SPLIT").length;
+    const cashCount = filteredInvoices.filter((inv) => inv.paymentMethod === "CASH" || inv.paymentMethod === "SPLIT").length;
 
     const upiPercent = netSales > 0 ? Math.round((upiTotal / netSales) * 100) : 0;
     const cashPercent = netSales > 0 ? 100 - upiPercent : 0;
@@ -541,18 +644,20 @@ export default function ReportsPage() {
       aov,
       avgDuration,
       upiTotal,
-      upiCount: upiInvoices.length,
+      upiCount,
       upiPercent,
       cashTotal,
-      cashCount: cashInvoices.length,
+      cashCount,
       cashPercent,
     };
   }, [filteredInvoices]);
 
   /* ─── 30-Second Register Closing Math ──────────────────── */
   const registerClosing = useMemo(() => {
+    const mv = activeShift ? summarizeDrawerMovements(activeShift.movements) : null;
+    const cashInTotal = mv ? mv.cashInTotal : 0;
     const pettyTotal = pettyCashSlips.reduce((sum, p) => sum + p.amount, 0);
-    const expectedDrawerCash = openingFloat + summaryKPIs.cashTotal - pettyTotal;
+    const expectedDrawerCash = openingFloat + summaryKPIs.cashTotal + cashInTotal - pettyTotal;
 
     const countedVal = countedCash.trim() !== "" ? parseFloat(countedCash) || 0 : null;
     const discrepancy = countedVal !== null ? countedVal - expectedDrawerCash : null;
@@ -560,12 +665,13 @@ export default function ReportsPage() {
     return {
       openingFloat,
       cashSales: summaryKPIs.cashTotal,
+      cashInTotal,
       pettyTotal,
       expectedDrawerCash,
       countedVal,
       discrepancy,
     };
-  }, [openingFloat, summaryKPIs.cashTotal, pettyCashSlips, countedCash]);
+  }, [openingFloat, summaryKPIs.cashTotal, pettyCashSlips, countedCash, activeShift]);
 
   /* ─── Rush Radar (Hourly Density 9 AM – 11 PM) ─────────── */
   const rushRadar = useMemo(() => {
@@ -831,22 +937,33 @@ export default function ReportsPage() {
   }, [rawOrders, filteredInvoices]);
 
   /* ─── Add Petty Cash Slip ──────────────────────────────── */
-  const handleAddPettyCash = (e: React.FormEvent) => {
+  const handleAddPettyCash = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pettyReason.trim() || !pettyAmount) return;
+    const amt = parseFloat(pettyAmount);
+    if (!pettyReason.trim() || !amt || amt <= 0) return;
 
     const newSlip: PettyCashExpense = {
       id: `pe-${Date.now()}`,
       time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       reason: pettyReason.trim(),
-      amount: parseFloat(pettyAmount),
+      amount: amt,
     };
+
+    if (restaurant?.id && activeShift) {
+      const updated = await recordDrawerMovement(supabase, restaurant.id, {
+        kind: "PETTY_OUT",
+        amount: amt,
+        label: pettyReason.trim(),
+        actorName: "Owner",
+      });
+      setActiveShift(updated);
+    }
 
     setPettyCashSlips((prev) => [newSlip, ...prev]);
     setPettyReason("");
     setPettyAmount("");
     setShowAddPettyCash(false);
-    showToast(`✅ Recorded ₹${newSlip.amount} petty cash expense`);
+    showToast(`Recorded ₹${newSlip.amount} petty cash expense`);
   };
 
   /* ─── 1-Click Clean CSV Exports ────────────────────────── */
@@ -893,17 +1010,27 @@ export default function ReportsPage() {
     const lines: string[] = [];
     lines.push(`"GSTR-1 B2C Tax Ledger (HSN 996331 Restaurant Services)"`);
     lines.push(`"Restaurant","${(restaurant?.name || "TableTapy Restaurant").replace(/"/g, '""')}"`);
-    lines.push(`"GSTIN","${restaurant?.gstin || "27AABCU9603R1ZM"}"`);
+    lines.push(`"GSTIN","${restaurant?.gstin || taxSettings.gstin || "Unregistered"}"`);
     lines.push(`"Period","${datePreset}"`);
     lines.push(``);
     lines.push(
-      `"Invoice No","Date","Table","Taxable Base (INR)","CGST 2.5% (INR)","SGST 2.5% (INR)","Total Tax (INR)","Invoice Value (INR)","Payment Mode"`
+      `"Invoice No","Date","Table","Taxable Base (INR)","CGST Rate","CGST (INR)","SGST Rate","SGST (INR)","Total Tax (INR)","Invoice Value (INR)","Payment Mode"`
     );
 
     filteredInvoices.forEach((inv) => {
-      const taxableBase = Math.max(0, inv.subtotal - inv.discountAmount);
+      const totalTax = inv.cgst + inv.sgst;
+      const taxableBase = taxSettings.pricingType === "INCLUSIVE"
+        ? Math.max(0, inv.grandTotal - totalTax)
+        : Math.max(0, inv.subtotal - inv.discountAmount);
+      const cgstPct = taxableBase > 0 && inv.cgst > 0
+        ? `${((inv.cgst / taxableBase) * 100).toFixed(2).replace(/\.00$/, "")}%`
+        : "0%";
+      const sgstPct = taxableBase > 0 && inv.sgst > 0
+        ? `${((inv.sgst / taxableBase) * 100).toFixed(2).replace(/\.00$/, "")}%`
+        : "0%";
+
       lines.push(
-        `"${inv.invoiceNumber}","${new Date(inv.settledAt).toLocaleDateString()}","${inv.tableNo}","${taxableBase.toFixed(2)}","2.5%","${inv.cgst.toFixed(2)}","2.5%","${inv.sgst.toFixed(2)}","${(inv.cgst + inv.sgst).toFixed(2)}","${inv.grandTotal.toFixed(2)}","${inv.paymentMethod}"`
+        `"${inv.invoiceNumber}","${new Date(inv.settledAt).toLocaleDateString()}","${inv.tableNo}","${taxableBase.toFixed(2)}","${cgstPct}","${inv.cgst.toFixed(2)}","${sgstPct}","${inv.sgst.toFixed(2)}","${totalTax.toFixed(2)}","${inv.grandTotal.toFixed(2)}","${inv.paymentMethod}"`
       );
     });
 
@@ -936,13 +1063,6 @@ export default function ReportsPage() {
 
   return (
     <div className="flex h-screen flex-col bg-white overflow-hidden font-sans text-zinc-900">
-      {/* ─── Top Floating Notification Toast ─── */}
-      {noticeToast && (
-        <div className="fixed top-5 right-5 z-[150] bg-zinc-900 text-white px-4 py-2.5 rounded-2xl shadow-xl border border-zinc-800 text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-top-3 duration-200">
-          <span>{noticeToast}</span>
-        </div>
-      )}
-
       {/* ─── 1. PHYSICALLY FIXED TOP NAVBAR (Pure SVG Brand Icon, Zero Circle Badge Wrappers) ─── */}
       <header className="shrink-0 z-30 bg-white/95 backdrop-blur-md border-b border-zinc-200/80 px-6 md:px-10 py-4 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
@@ -1169,13 +1289,29 @@ export default function ReportsPage() {
               </div>
             </div>
 
-            <button
-              onClick={() => setShowAddPettyCash(!showAddPettyCash)}
-              className="px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:border-zinc-300 flex items-center gap-1.5 self-start sm:self-auto cursor-pointer"
-            >
-              <Plus size={13} className="text-[#E46254]" />
-              <span>Record Cash Payout</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              {activeShift && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-700">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  Shift Open · {formatCurrency(activeShift.openingFloat)} Float
+                </span>
+              )}
+              <button
+                onClick={() => setShowAddPettyCash(!showAddPettyCash)}
+                className="px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:border-zinc-300 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus size={13} className="text-[#E46254]" />
+                <span>Record Cash Payout</span>
+              </button>
+              <button
+                onClick={() => setIsShiftModalOpen(true)}
+                disabled={!restaurant?.id}
+                className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <ShieldCheck size={13} />
+                <span>{activeShift ? "Close Shift & Z-Report" : "Open Shift / Reconcile"}</span>
+              </button>
+            </div>
           </div>
 
           {/* Quick Expense Drawer Form if Toggled */}
@@ -1243,8 +1379,14 @@ export default function ReportsPage() {
                   <span>+ Cash Billed:</span>
                   <span className="font-semibold text-zinc-900">{formatCurrency(registerClosing.cashSales)}</span>
                 </div>
+                {registerClosing.cashInTotal > 0 && (
+                  <div className="text-[11px] text-emerald-700 font-medium flex items-center justify-between mt-0.5">
+                    <span>+ Cash Added In:</span>
+                    <span className="font-semibold">+{formatCurrency(registerClosing.cashInTotal)}</span>
+                  </div>
+                )}
                 <div className="text-[11px] text-zinc-500 font-medium flex items-center justify-between mt-0.5">
-                  <span>- Cash Outflows:</span>
+                  <span>- Safe Drops &amp; Payouts:</span>
                   <span className="font-semibold text-zinc-600">-{formatCurrency(registerClosing.pettyTotal)}</span>
                 </div>
               </div>
@@ -1316,6 +1458,69 @@ export default function ReportsPage() {
               <span className="text-[10.5px] text-zinc-400">Verified shift ledger audit</span>
             </div>
           </div>
+
+          {pettyCashSlips.length > 0 && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {pettyCashSlips.map((slip) => (
+                <span
+                  key={slip.id}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-50 border border-zinc-200/80 text-[11px] text-zinc-700"
+                >
+                  <span className="text-zinc-400">{slip.time}</span>
+                  <span className="font-medium">{slip.reason}</span>
+                  <span className="font-bold text-zinc-900">-{formatCurrency(slip.amount)}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {shiftHistory.length > 0 && (
+            <div className="pt-2 border-t border-zinc-100 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-zinc-800">Recent Shift Z-Reports</span>
+                <span className="text-zinc-400">Latest {Math.min(shiftHistory.length, 5)} closures</span>
+              </div>
+              <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200/80 bg-zinc-50/40">
+                {shiftHistory.slice(0, 5).map((sh) => (
+                  <div key={sh.id} className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-zinc-900">
+                        {new Date(sh.created_at).toLocaleDateString([], { month: "short", day: "numeric" })} · {new Date(sh.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      </span>
+                      <span className="text-zinc-400 mx-1.5">·</span>
+                      <span className="text-zinc-600">{sh.closed_by || "Cashier"}</span>
+                    </div>
+                    <div className="flex items-center gap-3 tabular-nums">
+                      <span className="text-zinc-500">
+                        Float <b className="text-zinc-800">{formatCurrency(sh.opening_float)}</b>
+                      </span>
+                      <span className="text-zinc-500">
+                        Kept <b className="text-zinc-800">{formatCurrency(sh.kept_in_drawer ?? sh.counted_cash)}</b>
+                      </span>
+                      <span className="text-zinc-500">
+                        Handed <b className="text-zinc-900">{formatCurrency(sh.handed_over_cash ?? 0)}</b>
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold ${
+                          sh.variance === 0
+                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                            : sh.variance < 0
+                            ? "bg-rose-50 text-rose-700 border border-rose-200"
+                            : "bg-amber-50 text-amber-700 border border-amber-200"
+                        }`}
+                      >
+                        {sh.variance === 0
+                          ? "₹0 Match"
+                          : sh.variance < 0
+                          ? `-₹${Math.abs(Math.round(sh.variance))}`
+                          : `+₹${Math.round(sh.variance)}`}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* =========================================================================
@@ -1859,6 +2064,67 @@ export default function ReportsPage() {
           </p>
         </div>
       </main>
+
+      {isShiftModalOpen && restaurant?.id && (
+        <ShiftCloseModal
+          restaurantId={restaurant.id}
+          restaurantName={restaurant.name}
+          closedByName={
+            typeof window !== "undefined"
+              ? localStorage.getItem("tabletapy_staff_name") || "Owner"
+              : "Owner"
+          }
+          variant="OWNER_RECONCILE"
+          blindClose={shiftBlindClose}
+          defaultFloat={shiftDefaultFloat}
+          openOrdersCount={
+            rawOrders.filter(
+              (o) =>
+                o.status !== "CANCELLED" &&
+                o.status !== "VOID" &&
+                o.status !== "COMPLETED" &&
+                o.payment_status !== "PAID"
+            ).length
+          }
+          openOrdersTotal={Math.round(
+            rawOrders
+              .filter(
+                (o) =>
+                  o.status !== "CANCELLED" &&
+                  o.status !== "VOID" &&
+                  o.status !== "COMPLETED" &&
+                  o.payment_status !== "PAID"
+              )
+              .reduce((s, o) => s + Number(o.total || 0), 0)
+          )}
+          onClose={() => setIsShiftModalOpen(false)}
+          onShiftChanged={(next) => {
+            setActiveShift(next);
+            if (next) {
+              setOpeningFloat(next.openingFloat);
+              setPettyCashSlips(
+                next.movements
+                  .filter((m) => m.kind === "PETTY_OUT" || m.kind === "SAFE_DROP")
+                  .map((m) => ({
+                    id: m.id,
+                    time: new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                    reason: `${m.kind === "SAFE_DROP" ? "[Safe Drop] " : ""}${m.label}`,
+                    amount: m.amount,
+                  }))
+              );
+            }
+          }}
+          onSaved={(rec) => {
+            setActiveShift(null);
+            setPettyCashSlips([]);
+            setOpeningFloat(rec.kept_in_drawer ?? shiftDefaultFloat);
+            loadShiftHistory(supabase, restaurant.id, 10)
+              .then((h) => setShiftHistory(h))
+              .catch(() => {});
+            showToast("Shift Z-Report saved cleanly.");
+          }}
+        />
+      )}
     </div>
   );
 }

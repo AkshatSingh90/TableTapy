@@ -38,6 +38,7 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
   bytes.push(0x1B, 0x40);
 
   const isKot = chit.type === 'KOT';
+  const isZReport = chit.type === 'Z_REPORT';
   const is58mm = (chit.paperWidth || '80MM').toUpperCase() === '58MM';
   const dashLine = is58mm
     ? "--------------------------------\n"
@@ -45,6 +46,46 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
   const eqLine = is58mm
     ? "================================\n"
     : "==========================================\n";
+
+  if (isZReport) {
+    bytes.push(0x1B, 0x61, 0x01); // Center
+    bytes.push(0x1B, 0x45, 0x01);
+    bytes.push(0x1D, 0x21, 0x01);
+    bytes.push(...textBytes(`${(chit.restaurantName || 'RESTAURANT').toUpperCase()}\n`));
+    bytes.push(0x1D, 0x21, 0x00);
+    bytes.push(...textBytes(`${chit.title || 'SHIFT Z-REPORT'}\n`));
+    bytes.push(0x1B, 0x45, 0x00);
+
+    bytes.push(0x1B, 0x61, 0x00); // Left
+    bytes.push(...textBytes(dashLine));
+    if (chit.serverName) bytes.push(...textBytes(`Staff: ${chit.serverName}\n`));
+    if (chit.timestamp) bytes.push(...textBytes(`Printed: ${chit.timestamp}\n`));
+    bytes.push(...textBytes(eqLine));
+
+    const totalCols = is58mm ? 32 : 42;
+    for (const line of chit.reportLines || []) {
+      const left = String(line.label || '').slice(0, totalCols - 12);
+      const right = String(line.value || '');
+      if (!left && !right) {
+        bytes.push(...textBytes(dashLine));
+        continue;
+      }
+      const gap = Math.max(1, totalCols - left.length - right.length);
+      if (line.bold) bytes.push(0x1B, 0x45, 0x01);
+      bytes.push(...textBytes(`${left}${' '.repeat(gap)}${right}\n`));
+      if (line.bold) bytes.push(0x1B, 0x45, 0x00);
+    }
+
+    bytes.push(...textBytes(eqLine));
+    bytes.push(0x1B, 0x61, 0x01);
+    if (chit.footerMessage) bytes.push(...textBytes(`${chit.footerMessage}\n`));
+    bytes.push(...textBytes("Powered by TableTapy\n\n\n\n"));
+    bytes.push(0x1D, 0x56, 0x41, 0x00); // Cut
+    if (chit.kickDrawer) {
+      bytes.push(0x1B, 0x70, 0x00, 0x19, 0xFA);
+    }
+    return Buffer.from(bytes);
+  }
 
   if (isKot) {
     // ─────────────────────────────────────────────────────────────
@@ -64,16 +105,19 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
     bytes.push(0x1B, 0x61, 0x00);
     bytes.push(...textBytes(dashLine));
 
-    // Table Name (Double Size + Bold)
+    // Table or Takeaway Token (Double Size + Bold)
     if (chit.tableName) {
+      const cleanTableLabel = chit.orderType === 'TAKEAWAY'
+        ? (chit.orderNumber !== undefined ? `TAKEAWAY #${chit.orderNumber}` : chit.tableName.toUpperCase())
+        : `TABLE: ${chit.tableName}`;
       bytes.push(0x1B, 0x45, 0x01);
       bytes.push(0x1D, 0x21, 0x11);
-      bytes.push(...textBytes(`TABLE: ${chit.tableName}\n`));
+      bytes.push(...textBytes(`${cleanTableLabel}\n`));
       bytes.push(0x1D, 0x21, 0x00);
       bytes.push(0x1B, 0x45, 0x00);
     }
 
-    if (chit.orderNumber) {
+    if (chit.orderNumber && chit.orderType !== 'TAKEAWAY') {
       bytes.push(...textBytes(`ROUND / TOKEN: #${chit.orderNumber}\n`));
     }
 
@@ -163,22 +207,42 @@ export function buildEscposBinaryBuffer(chit: ThermalPrintChitData): Buffer {
 
     bytes.push(...textBytes(dashLine));
 
-    const title = chit.title || (chit.type === 'TOKEN' ? 'TOKEN RECEIPT' : 'TAX INVOICE');
+    const isTakeawayOrToken = chit.type === 'TOKEN' || chit.orderType === 'TAKEAWAY';
+    const defaultTitle = isTakeawayOrToken
+      ? (chit.type === 'BILL' ? (chit.gstin ? 'TAX INVOICE' : 'TAKEAWAY BILL') : 'TAKEAWAY TOKEN')
+      : 'TAX INVOICE';
+    const title = chit.title || defaultTitle;
     bytes.push(0x1B, 0x45, 0x01);
     bytes.push(...textBytes(`*** ${title} ***\n`));
     bytes.push(0x1B, 0x45, 0x00);
 
+    if (isTakeawayOrToken && (chit.orderNumber !== undefined || chit.tableName)) {
+      const rawToken = chit.orderNumber !== undefined
+        ? String(chit.orderNumber)
+        : String(chit.tableName || '').replace(/takeaway|token|#/gi, '').trim();
+      const tokenDisplay = rawToken ? `#${rawToken.replace(/^#+/, '')}` : '';
+      if (tokenDisplay) {
+        bytes.push(0x1B, 0x45, 0x01);
+        bytes.push(0x1D, 0x21, 0x11);
+        bytes.push(...textBytes(`TOKEN ${tokenDisplay}\n`));
+        bytes.push(0x1D, 0x21, 0x00);
+        bytes.push(0x1B, 0x45, 0x00);
+      }
+    }
+
     // Left Align
     bytes.push(0x1B, 0x61, 0x00);
 
-    if (chit.tableName) {
+    if (isTakeawayOrToken) {
+      bytes.push(...textBytes(`Order Type: TAKEAWAY\n`));
+    } else if (chit.tableName) {
       bytes.push(0x1B, 0x45, 0x01);
       bytes.push(...textBytes(`TABLE: ${chit.tableName}\n`));
       bytes.push(0x1B, 0x45, 0x00);
     }
 
-    if (chit.orderNumber) {
-      bytes.push(...textBytes(`TOKEN / INVOICE: #${chit.orderNumber}\n`));
+    if (!isTakeawayOrToken && chit.orderNumber) {
+      bytes.push(...textBytes(`INVOICE: #${chit.orderNumber}\n`));
     }
 
     if (chit.serverName) {

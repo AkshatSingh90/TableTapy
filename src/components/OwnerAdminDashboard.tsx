@@ -22,6 +22,13 @@ import { OrderAuditLogRow, readLocalAuditLogs } from "@/utils/auditLogger";
 import { extractOrderDiscount } from "@/utils/ownerIntelligence";
 import { ShiftCloseModal, ShiftClosureRecord } from "@/components/ShiftCloseModal";
 import {
+  ActiveShiftSession,
+  ExtendedShiftClosureRecord,
+  loadShiftHistory,
+  summarizeDrawerMovements,
+  syncActiveShiftFromCloud,
+} from "@/utils/shiftLedger";
+import {
   createDateRangePreset,
   DateRangePicker,
   DateRangeSelection,
@@ -126,6 +133,8 @@ export function OwnerAdminDashboard() {
   const [inventoryRows, setInventoryRows] = useState<InventoryRow[]>([]);
   const [auditLogs, setAuditLogs] = useState<OrderAuditLogRow[]>([]);
   const [latestShiftClosure, setLatestShiftClosure] = useState<ShiftClosureRecord | null>(null);
+  const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
+  const [shiftHistory, setShiftHistory] = useState<ExtendedShiftClosureRecord[]>([]);
   const [historicalCustomers, setHistoricalCustomers] = useState<
     Array<{ customer_phone?: string; customer_name?: string; total: number; created_at: string }>
   >([]);
@@ -139,6 +148,7 @@ export function OwnerAdminDashboard() {
   // Counter POS Terminal UID & 4-Digit Random PIN
   const [posTerminalUid, setPosTerminalUid] = useState("");
   const [posTerminalPin, setPosTerminalPin] = useState("");
+  const [showPosUid, setShowPosUid] = useState(true);
   const [showPosPin, setShowPosPin] = useState(false);
   const [copiedPosField, setCopiedPosField] = useState<"UID" | "PIN" | null>(null);
   const [editingPosPin, setEditingPosPin] = useState(false);
@@ -248,27 +258,18 @@ export function OwnerAdminDashboard() {
         setAuditLogs(localLogs.filter((l) => new Date(l.created_at).getTime() >= start.getTime()));
       }
 
-      // Latest Shift Closure (Z-Report)
-      let foundShift: ShiftClosureRecord | null = null;
+      // Latest Shift Closures (Z-Report History) + Live Open Shift
       try {
-        const { data: cloudShifts } = await supabase
-          .from("shift_closures")
-          .select("*")
-          .eq("restaurant_id", restId)
-          .order("created_at", { ascending: false })
-          .limit(1);
-        if (cloudShifts && cloudShifts[0]) foundShift = cloudShifts[0] as ShiftClosureRecord;
-      } catch {}
-      if (!foundShift && typeof window !== "undefined") {
-        try {
-          const localShiftsRaw = localStorage.getItem(`tabletapy_shift_closures_${restId}`);
-          if (localShiftsRaw) {
-            const parsed = JSON.parse(localShiftsRaw);
-            if (Array.isArray(parsed) && parsed[0]) foundShift = parsed[0];
-          }
-        } catch {}
+        const [history, { activeShift: liveShift }] = await Promise.all([
+          loadShiftHistory(supabase, restId, 7),
+          syncActiveShiftFromCloud(supabase, restId),
+        ]);
+        setShiftHistory(history);
+        setActiveShift(liveShift);
+        setLatestShiftClosure(history[0] || null);
+      } catch {
+        setLatestShiftClosure(null);
       }
-      setLatestShiftClosure(foundShift);
 
       const allFetched = (rangeOrdRes.data || []) as OrderRow[];
       setPeriodOrders(
@@ -867,11 +868,21 @@ export function OwnerAdminDashboard() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <div className="px-3.5 py-2 rounded-xl bg-[#FCFBFA] border border-zinc-200 flex items-center gap-2.5">
+            <div className="px-3.5 py-2 rounded-xl bg-[#FCFBFA] border border-zinc-200 flex items-center gap-2">
               <div>
                 <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Terminal ID</p>
-                <p className="text-[14px] font-black font-mono tracking-wider text-zinc-950">{posTerminalUid}</p>
+                <p className="text-[14px] font-black font-mono tracking-wider text-zinc-950">
+                  {showPosUid ? posTerminalUid : "••••-••••"}
+                </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowPosUid((v) => !v)}
+                className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 cursor-pointer"
+                title={showPosUid ? "Hide Terminal ID" : "Show Terminal ID"}
+              >
+                {showPosUid ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1371,59 +1382,141 @@ export function OwnerAdminDashboard() {
 
           {activeTab === "AUDIT" && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* Cash Drawer Z-Report */}
+              {/* Cash Drawer Z-Report & Shift Lifecycle */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-[14px] font-bold text-zinc-950">Cash Drawer Z-Report</h3>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h3 className="text-[14px] font-bold text-zinc-950 truncate">Cash Drawer &amp; Shift Ledger</h3>
+                    {activeShift && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-[10.5px] font-semibold text-emerald-700 shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        Live Shift · {formatInr(activeShift.openingFloat)} Float
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => setIsShiftCloseOpen(true)}
-                    className="text-xs font-semibold text-[#E46254] hover:underline cursor-pointer"
+                    className="text-xs font-semibold text-[#E46254] hover:underline cursor-pointer shrink-0"
                   >
-                    + Close Shift Now
+                    {activeShift ? "+ Drawer / Close Shift" : "+ Start / Reconcile Shift"}
                   </button>
                 </div>
 
-                {latestShiftClosure ? (
-                  <div
-                    className={`p-4 rounded-2xl border space-y-2 text-[12.5px] ${
-                      latestShiftClosure.variance === 0
-                        ? "bg-emerald-50/60 border-emerald-200"
-                        : latestShiftClosure.variance < 0
-                        ? "bg-rose-50/70 border-rose-200"
-                        : "bg-amber-50/70 border-amber-200"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between font-bold text-zinc-950">
-                      <span>
-                        {latestShiftClosure.variance === 0
-                          ? "Drawer Matched (₹0 Variance)"
-                          : latestShiftClosure.variance < 0
-                          ? `Shortage: -₹${Math.abs(Math.round(latestShiftClosure.variance))}`
-                          : `Excess: +₹${Math.round(latestShiftClosure.variance)}`}
-                      </span>
-                      <span className="text-[11px] font-medium text-zinc-500">
-                        {new Date(latestShiftClosure.created_at).toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
-                      <div>
-                        <span className="text-zinc-500 block">Expected</span>
-                        <span className="font-bold">{formatInr(latestShiftClosure.expected_cash)}</span>
+                {activeShift && (() => {
+                  const mv = summarizeDrawerMovements(activeShift.movements);
+                  return (
+                    <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                      <div className="text-zinc-600">
+                        Opened <span className="font-semibold text-zinc-900">{new Date(activeShift.openedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span> by <span className="font-semibold text-zinc-900">{activeShift.openedBy}</span>
                       </div>
-                      <div>
-                        <span className="text-zinc-500 block">Counted</span>
-                        <span className="font-bold">{formatInr(latestShiftClosure.counted_cash)}</span>
-                      </div>
-                      <div>
-                        <span className="text-zinc-500 block">Petty Cash</span>
-                        <span className="font-bold">{formatInr(latestShiftClosure.petty_cash_total)}</span>
+                      <div className="flex items-center gap-3 tabular-nums text-zinc-700">
+                        <span>Float <b>{formatInr(activeShift.openingFloat)}</b></span>
+                        {mv.safeDropTotal > 0 && <span className="text-amber-700">Drop <b>-{formatInr(mv.safeDropTotal)}</b></span>}
+                        {mv.pettyOutTotal > 0 && <span className="text-rose-700">Petty <b>-{formatInr(mv.pettyOutTotal)}</b></span>}
+                        {mv.cashInTotal > 0 && <span className="text-emerald-700">In <b>+{formatInr(mv.cashInTotal)}</b></span>}
                       </div>
                     </div>
-                  </div>
-                ) : (
+                  );
+                })()}
+
+                {(shiftHistory[0] || latestShiftClosure) ? (() => {
+                  const latest = (shiftHistory[0] || latestShiftClosure) as ExtendedShiftClosureRecord;
+                  return (
+                    <div className="space-y-2.5">
+                      <div
+                        className={`p-4 rounded-2xl border space-y-2.5 text-[12.5px] ${
+                          latest.variance === 0
+                            ? "bg-emerald-50/60 border-emerald-200"
+                            : latest.variance < 0
+                            ? "bg-rose-50/70 border-rose-200"
+                            : "bg-amber-50/70 border-amber-200"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 font-bold text-zinc-950">
+                          <span className="truncate">
+                            {latest.variance === 0
+                              ? "Last Shift Matched (₹0 Variance)"
+                              : latest.variance < 0
+                              ? `Shortage: -₹${Math.abs(Math.round(latest.variance))}`
+                              : `Excess: +₹${Math.round(latest.variance)}`}
+                          </span>
+                          <span className="text-[11px] font-medium text-zinc-500 shrink-0">
+                            {new Date(latest.created_at).toLocaleString([], {
+                              month: "short",
+                              day: "numeric",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-xs">
+                          <div>
+                            <span className="text-zinc-500 block">Expected</span>
+                            <span className="font-bold tabular-nums">{formatInr(latest.expected_cash)}</span>
+                          </div>
+                          <div>
+                            <span className="text-zinc-500 block">Counted</span>
+                            <span className="font-bold tabular-nums">{formatInr(latest.counted_cash)}</span>
+                          </div>
+                          <div>
+                            <span className="text-zinc-500 block">Kept Float</span>
+                            <span className="font-bold tabular-nums">
+                              {formatInr(latest.kept_in_drawer ?? latest.counted_cash)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-zinc-500 block">Handed Over</span>
+                            <span className="font-bold text-zinc-900 tabular-nums">
+                              {formatInr(latest.handed_over_cash ?? 0)}
+                            </span>
+                          </div>
+                        </div>
+                        {(latest.petty_cash_total > 0 || (latest.safe_drop_total ?? 0) > 0) && (
+                          <div className="pt-1.5 border-t border-black/5 flex flex-wrap gap-3 text-[11px] text-zinc-600">
+                            {latest.petty_cash_total > 0 && <span>Petty Out: <b>{formatInr(latest.petty_cash_total)}</b></span>}
+                            {(latest.safe_drop_total ?? 0) > 0 && <span>Safe Drop: <b>{formatInr(latest.safe_drop_total ?? 0)}</b></span>}
+                            <span>Closed by: <b>{latest.closed_by || "Cashier"}</b></span>
+                          </div>
+                        )}
+                      </div>
+
+                      {shiftHistory.length > 1 && (
+                        <div className="rounded-xl border border-zinc-200/70 divide-y divide-zinc-100 bg-white">
+                          {shiftHistory.slice(1, 4).map((sh) => (
+                            <div key={sh.id} className="px-3 py-2 flex items-center justify-between text-[11.5px] gap-2">
+                              <div className="min-w-0 truncate">
+                                <span className="font-semibold text-zinc-800">
+                                  {new Date(sh.created_at).toLocaleDateString([], { month: "short", day: "numeric" })}
+                                </span>
+                                <span className="text-zinc-400 mx-1.5">·</span>
+                                <span className="text-zinc-500">{sh.closed_by || "Cashier"}</span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                                <span className="text-zinc-600">
+                                  Handed {formatInr(sh.handed_over_cash ?? 0)}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    sh.variance === 0
+                                      ? "bg-emerald-50 text-emerald-700"
+                                      : sh.variance < 0
+                                      ? "bg-rose-50 text-rose-700"
+                                      : "bg-amber-50 text-amber-700"
+                                  }`}
+                                >
+                                  {sh.variance === 0 ? "₹0" : sh.variance > 0 ? `+₹${Math.round(sh.variance)}` : `-₹${Math.abs(Math.round(sh.variance))}`}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })() : (
                   <div className="p-6 rounded-2xl bg-zinc-50 border border-zinc-200/70 text-center text-xs text-zinc-500">
-                    No shift close Z-Report submitted yet. Click &ldquo;+ Close Shift Now&rdquo; to reconcile physical cash.
+                    No shift close Z-Report submitted yet. Click &ldquo;+ Start / Reconcile Shift&rdquo; to open or close the drawer.
                   </div>
                 )}
 
@@ -1731,9 +1824,24 @@ export function OwnerAdminDashboard() {
       {isShiftCloseOpen && restaurantData?.id && (
         <ShiftCloseModal
           restaurantId={restaurantData.id}
+          restaurantName={restaurantData.name}
           closedByName={email || "Owner"}
+          variant="OWNER_RECONCILE"
+          blindClose={restConfig.shiftBlindClose !== false}
+          defaultFloat={restConfig.shiftDefaultFloat ?? 1500}
+          openOrdersCount={activeFloorOrders.filter((o) => o.payment_status !== "PAID").length}
+          openOrdersTotal={Math.round(
+            activeFloorOrders
+              .filter((o) => o.payment_status !== "PAID")
+              .reduce((s, o) => s + Number(o.total || 0), 0)
+          )}
           onClose={() => setIsShiftCloseOpen(false)}
-          onSaved={(rec) => setLatestShiftClosure(rec)}
+          onShiftChanged={(next) => setActiveShift(next)}
+          onSaved={(rec) => {
+            setLatestShiftClosure(rec);
+            setActiveShift(null);
+            loadShiftHistory(supabase, restaurantData.id, 7).then((h) => setShiftHistory(h)).catch(() => {});
+          }}
         />
       )}
     </div>

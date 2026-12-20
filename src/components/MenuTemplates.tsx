@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { 
   UtensilsCrossed,
   MessageSquarePlus,
@@ -1504,7 +1504,9 @@ export function CartSheet({
   runningGrandTotal = 0,
   runningTableSubtotal = 0,
   activeRoundsCount = 0,
-  taxSettings
+  taxSettings,
+  partnerSubmittingBy = null,
+  skipClearOnPlaceSuccess = false
 }: any) {
   const [name, setName] = useState(savedCustomerName || '');
   const [phone, setPhone] = useState(savedCustomerPhone || '');
@@ -1512,6 +1514,7 @@ export function CartSheet({
   const [payMethod, setPayMethod] = useState<'ROOM_CHARGE' | 'UPI' | 'CASH'>('UPI');
   const [inputError, setInputError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const submittingLockRef = useRef<boolean>(false);
   const [showNoteInput, setShowNoteInput] = useState<boolean>(false);
 
   useEffect(() => {
@@ -1588,6 +1591,8 @@ export function CartSheet({
     : { bg: '#fff', card: '#fff', accent: primaryColor, text: '#000', border: '#ddd', line: '#ddd' };
 
   const handleDirectFireToKitchen = async () => {
+    if (submittingLockRef.current || isSubmitting || partnerSubmittingBy) return;
+
     const finalCustomerPhone = (phone || savedCustomerPhone || '').trim();
     const finalCustomerName = (name || savedCustomerName || '').trim();
 
@@ -1605,6 +1610,7 @@ export function CartSheet({
 
     setInputError(null);
     triggerHaptic();
+    submittingLockRef.current = true;
     setIsSubmitting(true);
 
     try {
@@ -1620,11 +1626,14 @@ export function CartSheet({
         });
 
         if (orderSuccess) {
-          onClearCart();
+          if (!skipClearOnPlaceSuccess) {
+            onClearCart();
+          }
           handleClose();
         }
       }
     } finally {
+      submittingLockRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -1870,15 +1879,15 @@ export function CartSheet({
         {cart.length > 0 && (
           <div className={`p-4 shrink-0 ${cardStyle === 'brutalist' ? 'bg-white border-t-[3px] border-black' : 'bg-gray-50 border-t border-gray-100'}`} style={cardStyle === 'brutalist' ? { backgroundColor: activePalette.bg, borderColor: activePalette.border } : {}}>
             <button 
-              disabled={isSubmitting}
+              disabled={isSubmitting || Boolean(partnerSubmittingBy)}
               onClick={handleDirectFireToKitchen}
-              className={`w-full py-4 px-5 font-bold flex items-center justify-between transition-transform active:translate-y-0 cursor-pointer ${cardStyle === 'brutalist' ? 'rounded-full border-[3px] hover:-translate-y-[2px] font-stencil text-2xl tracking-widest' : `shadow-md text-base hover:opacity-90 active:scale-[0.98] ${radBtnClass}`}`}
+              className={`w-full py-4 px-5 font-bold flex items-center justify-between transition-transform active:translate-y-0 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed ${cardStyle === 'brutalist' ? 'rounded-full border-[3px] hover:-translate-y-[2px] font-stencil text-2xl tracking-widest' : `shadow-md text-base hover:opacity-90 active:scale-[0.98] ${radBtnClass}`}`}
               style={cardStyle === 'brutalist' ? { backgroundColor: activePalette.accent, color: activePalette.text, borderColor: activePalette.border, boxShadow: `4px 4px 0 0 ${activePalette.border}` } : { backgroundColor: primaryColor, color: '#fff' }}
             >
-              {isSubmitting ? (
+              {isSubmitting || partnerSubmittingBy ? (
                 <div className="flex items-center justify-center gap-2 w-full">
                   <Loader2 size={18} className="animate-spin" />
-                  <span>Sending to Kitchen...</span>
+                  <span>{partnerSubmittingBy ? `${partnerSubmittingBy} is sending order...` : 'Sending to Kitchen...'}</span>
                 </div>
               ) : (
                 <>

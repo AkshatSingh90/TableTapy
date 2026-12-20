@@ -9,6 +9,7 @@ import { SyncBus } from "@/utils/syncBus";
 
 import { playNewOrderChime, playKitchenHoldUrgentAlert } from "@/utils/audioAlerts";
 import { extractUserNote } from "@/utils/orderSession";
+import { getStoredRestaurantConfig, parseConfigFromRestaurant, saveRestaurantConfig } from "@/utils/tax";
 
 interface OrderItem {
   item: { id?: string; name: string; category?: string; isVeg?: boolean; notes?: string };
@@ -62,6 +63,7 @@ export default function KitchenDisplayPage() {
   const [restaurantName, setRestaurantName] = useState<string>("");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [filterType, setFilterType] = useState<'ALL' | 'FOOD' | 'DRINKS'>('ALL');
+  const [kitchenRoutingMode, setKitchenRoutingMode] = useState<'KOT_ONLY' | 'KDS_ONLY' | 'BOTH'>('BOTH');
   const [isFullscreen, setIsFullscreen] = useState(false);
   // Track selected dishes per ticket (set of dish names selected by chef)
   const [selectedDishesByOrder, setSelectedDishesByOrder] = useState<Record<string, string[]>>({});
@@ -81,6 +83,12 @@ export default function KitchenDisplayPage() {
   const isHeldForApproval = (ord?: { status?: string; note?: string | null } | null) => {
     if (!ord) return false;
     return ord.status === 'NEW' && Boolean((ord.note || '').includes('[QR_PENDING_APPROVAL]'));
+  };
+
+  // Orders fired when Kitchen Workflow is set to KOT_ONLY carry [KDS_SKIP] so they do not clutter KDS.
+  const shouldHideFromKds = (ord?: { status?: string; note?: string | null } | null) => {
+    if (!ord) return false;
+    return isHeldForApproval(ord) || Boolean((ord.note || '').includes('[KDS_SKIP]'));
   };
 
   // Helper to deduplicate cancellation alerts and prevent duplicate cards on KDS
@@ -163,8 +171,15 @@ export default function KitchenDisplayPage() {
       const restId = user?.user_metadata?.restaurant_id;
 
       if (restId) {
-        const { data: r } = await supabase.from('restaurants').select('name').eq('id', restId).single();
+        const storedCfg = getStoredRestaurantConfig(restId);
+        setKitchenRoutingMode(storedCfg.kitchenRoutingMode || 'BOTH');
+        const { data: r } = await supabase.from('restaurants').select('name, bg_image').eq('id', restId).maybeSingle();
         if (r?.name) setRestaurantName(r.name);
+        if (r?.bg_image) {
+          const parsedCfg = parseConfigFromRestaurant(r);
+          setKitchenRoutingMode(parsedCfg.kitchenRoutingMode || 'BOTH');
+          saveRestaurantConfig(parsedCfg, restId);
+        }
       }
 
       if (!restId) {
@@ -175,7 +190,7 @@ export default function KitchenDisplayPage() {
       setRestaurantId(restId);
 
       // Fetch active kitchen orders - both 'NEW' (direct-fire) and 'PREPARING'
-      // Exclude unapproved QR orders ([QR_PENDING_APPROVAL]) until a captain/POS accepts them.
+      // Exclude unapproved QR orders ([QR_PENDING_APPROVAL]) and [KDS_SKIP] (KOT_ONLY mode).
       const { data: activeOrders } = await supabase
         .from('orders')
         .select('*')
@@ -184,7 +199,7 @@ export default function KitchenDisplayPage() {
         .order('created_at', { ascending: true });
 
       if (activeOrders) {
-        const visibleKitchenOrders = (activeOrders as KitchenOrder[]).filter(o => !isHeldForApproval(o));
+        const visibleKitchenOrders = (activeOrders as KitchenOrder[]).filter(o => !shouldHideFromKds(o));
         setOrders(visibleKitchenOrders);
         ordersRef.current = visibleKitchenOrders;
       }
@@ -224,7 +239,7 @@ export default function KitchenDisplayPage() {
           (payload: any) => {
             if (payload.eventType === 'INSERT') {
               const newOrd = payload.new as KitchenOrder;
-              if (isHeldForApproval(newOrd)) {
+              if (shouldHideFromKds(newOrd)) {
                 return;
               }
               // Kitchen KDS shows approved NEW and PREPARING tickets
@@ -241,7 +256,7 @@ export default function KitchenDisplayPage() {
               const updatedOrd = payload.new as KitchenOrder;
               const prevOrd = ordersRef.current.find(o => o.id === updatedOrd.id);
 
-              if (isHeldForApproval(updatedOrd)) {
+              if (shouldHideFromKds(updatedOrd)) {
                 setOrders(prev => {
                   const next = prev.filter(o => o.id !== updatedOrd.id);
                   ordersRef.current = next;
@@ -368,6 +383,12 @@ export default function KitchenDisplayPage() {
             setTimeout(() => setExpediteNotice(null), 8000);
           }
         })
+        .on('broadcast', { event: 'config_updated' }, ({ payload }: any) => {
+          if (payload?.config) {
+            setKitchenRoutingMode(payload.config.kitchenRoutingMode || 'BOTH');
+            saveRestaurantConfig(payload.config, restId);
+          }
+        })
         .subscribe();
 
       // Auto-reconnect / sync when screen wakes up from sleep or tab regains focus
@@ -380,7 +401,7 @@ export default function KitchenDisplayPage() {
           .order('created_at', { ascending: true });
 
         if (freshActive) {
-          const visibleActive = (freshActive as KitchenOrder[]).filter(o => !isHeldForApproval(o));
+          const visibleActive = (freshActive as KitchenOrder[]).filter(o => !shouldHideFromKds(o));
           setOrders(visibleActive);
           ordersRef.current = visibleActive;
         }
@@ -392,14 +413,27 @@ export default function KitchenDisplayPage() {
         }
       };
 
+      const handleConfigChange = (e: any) => {
+        if (e?.detail?.config?.kitchenRoutingMode) {
+          setKitchenRoutingMode(e.detail.config.kitchenRoutingMode);
+        } else {
+          const latestCfg = getStoredRestaurantConfig(restId);
+          setKitchenRoutingMode(latestCfg.kitchenRoutingMode || 'BOTH');
+        }
+      };
+
       document.addEventListener('visibilitychange', handleVisibilityChange);
       window.addEventListener('focus', handleVisibilityChange);
       window.addEventListener('online', syncActiveKitchen);
+      window.addEventListener('storage', handleConfigChange);
+      window.addEventListener('tabletapy_config_updated', handleConfigChange);
 
       cleanupListeners = () => {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         window.removeEventListener('focus', handleVisibilityChange);
         window.removeEventListener('online', syncActiveKitchen);
+        window.removeEventListener('storage', handleConfigChange);
+        window.removeEventListener('tabletapy_config_updated', handleConfigChange);
       };
     };
 
@@ -436,7 +470,12 @@ export default function KitchenDisplayPage() {
       setRecentlyBumped(prev => [order, ...prev.filter(o => o.id !== order.id)].slice(0, 15));
 
       // Trigger Expediter notification on screen
-      setExpediteNotice(`Table ${order.table_no} Plated & Ready for Waiter Pickup`);
+      const isTakeawayTicket = (order.table_no || '').toLowerCase().includes('takeaway') || (order.table_no || '').toLowerCase().includes('token');
+      setExpediteNotice(
+        isTakeawayTicket
+          ? `${order.table_no.replace('Takeaway', 'Token')} Packed & Ready for Counter Pickup`
+          : `Table ${order.table_no} Plated & Ready for Waiter Pickup`
+      );
       setTimeout(() => setExpediteNotice(null), 5000);
 
       // Broadcast to guest table and waiter terminals immediately
@@ -973,16 +1012,32 @@ export default function KitchenDisplayPage() {
 
       {/* ── TICKETS GRID ── */}
       <main className="flex-1 p-6 overflow-y-auto slim-scrollbar bg-white">
+        {kitchenRoutingMode === 'KOT_ONLY' && filteredOrders.length > 0 && (
+          <div className="mb-4 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+            <span>KOT-Only Mode is active in Settings — new orders print to your kitchen printer only. Bump remaining active tickets below.</span>
+          </div>
+        )}
         {loading ? (
           <div className="flex flex-col items-center justify-center h-[50vh] text-zinc-400 text-[13px]">
             Loading orders...
           </div>
         ) : filteredOrders.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-[55vh] text-center border border-dashed border-zinc-200 rounded-2xl p-8 max-w-sm mx-auto">
-            <h3 className="text-[14px] font-semibold text-zinc-700">No active kitchen orders</h3>
-            <p className="text-[12px] text-zinc-400 mt-1">
-              New orders sent to the kitchen will appear here automatically.
-            </p>
+          <div className="flex flex-col items-center justify-center h-[55vh] text-center border border-dashed border-zinc-200 rounded-2xl p-8 max-w-md mx-auto">
+            {kitchenRoutingMode === 'KOT_ONLY' ? (
+              <>
+                <h3 className="text-[14px] font-semibold text-zinc-800">KOT-Only Mode Active — KDS Paused</h3>
+                <p className="text-[12px] text-zinc-500 mt-1.5">
+                  Kitchen routing is set to Paper KOT Only in Settings. New orders print directly to your kitchen printer instead of appearing here.
+                </p>
+              </>
+            ) : (
+              <>
+                <h3 className="text-[14px] font-semibold text-zinc-700">No active kitchen orders</h3>
+                <p className="text-[12px] text-zinc-400 mt-1">
+                  New orders sent to the kitchen will appear here automatically.
+                </p>
+              </>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4 items-start">
@@ -1068,10 +1123,25 @@ export default function KitchenDisplayPage() {
                     activeTableHold ? 'bg-amber-100/40 border-amber-200' : 'bg-zinc-50/50 border-zinc-100'
                   }`}>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="text-[17px] font-bold text-zinc-900 tracking-tight">
                           {order.table_no}
                         </h3>
+                        {((order.table_no || '').toLowerCase().includes('takeaway') || (order.table_no || '').toLowerCase().includes('token')) && (
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200">
+                            Takeaway Parcel
+                          </span>
+                        )}
+                        {(order.note || '').includes('[Paper Bag:') && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 border border-zinc-200">
+                            + Paper Bag
+                          </span>
+                        )}
+                        {(order.note || '').includes('[Carrier/Box:') && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 border border-zinc-200">
+                            + Box
+                          </span>
+                        )}
                         {activeTableHold ? (
                           <span className="flex items-center gap-1 text-[10.5px] font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-white animate-pulse">
                             <AlertOctagon size={11} />

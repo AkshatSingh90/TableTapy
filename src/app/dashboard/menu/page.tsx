@@ -16,6 +16,14 @@ import {
   COMMON_PREP_TAGS,
 } from "@/utils/menuItemVariants";
 import { getOptimizedImageUrl, uploadDishImageToImageKit } from "@/utils/imagekitUpload";
+import {
+  computeMaterialEconomics,
+  formatCleanInr,
+  formatCleanNumber,
+  formatReadableRecipeRate,
+  formatRecipeQty,
+} from "@/utils/inventoryFormat";
+import { showDashboardAlert } from "@/utils/toastAlert";
 
 interface InventoryItem {
   id: string;
@@ -56,6 +64,7 @@ export default function MenuManagerPage() {
   const [isAddingMode, setIsAddingMode] = useState(false);
   const [selectedItem, setSelectedItem] = useState<MenuItem | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [photoError, setPhotoError] = useState('');
@@ -97,8 +106,28 @@ export default function MenuManagerPage() {
     }));
   }, [form.base_price]);
 
+  const computeInventoryUnitCost = (inv: {
+    costPerVendorUnit?: number;
+    vendorToStorage?: number;
+    yieldPercentage?: number;
+    storageUnit?: string;
+    recipeUnit?: string;
+  }): number => computeMaterialEconomics(inv).costPerRecipeUnit;
+
+  const deleteRecipeRowsForDish = async (dishNames: string[], invIds: string[], restId?: string) => {
+    const cleanNames = Array.from(new Set(dishNames.map((n) => n.trim()).filter(Boolean)));
+    if (cleanNames.length === 0) return;
+    if (invIds.length > 0) {
+      await supabase.from('inventory_recipe_usage').delete().in('inventory_item_id', invIds).in('name', cleanNames);
+    }
+    if (restId) {
+      await supabase.from('inventory_recipe_usage').delete().eq('restaurant_id', restId).in('name', cleanNames);
+    }
+  };
+
   const handleOpenCreateModal = () => {
     setEditingItemId(null);
+    setEditingOriginalName(null);
     setForm(defaultForm);
     setPhotoError('');
     setFormError('');
@@ -136,7 +165,7 @@ export default function MenuManagerPage() {
 
   // Quick Add Material State
   const [isQuickAddMaterial, setIsQuickAddMaterial] = useState(false);
-  const [quickMaterial, setQuickMaterial] = useState({ name: '', category: 'Meat & Poultry', vendorUnit: 'carton', storageUnit: 'kg', costPerVendorUnit: '', vendorToStorage: '', prepLoss: '0', stock: '', threshold: '' });
+  const [quickMaterial, setQuickMaterial] = useState({ name: '', category: 'Meat & Poultry', vendorUnit: 'kg', storageUnit: 'kg', costPerVendorUnit: '', vendorToStorage: '1', prepLoss: '0', stock: '', threshold: '' });
   const [isQuickSaving, setIsQuickSaving] = useState(false);
 
   const loadData = async () => {
@@ -186,8 +215,9 @@ export default function MenuManagerPage() {
       }
     }
 
+    let mappedInventory: InventoryItem[] = [];
     if (invRows) {
-      setInventory(invRows.map((row: any) => ({
+      mappedInventory = invRows.map((row: any) => ({
         id: row.id,
         name: row.name.replace(/^\[REST:[^\]]+\]\s*/, ''),
         stock: Number(row.stock),
@@ -196,7 +226,8 @@ export default function MenuManagerPage() {
         vendorToStorage: Number(row.vendor_to_storage),
         storageUnit: row.storage_unit,
         yieldPercentage: Number(row.yield_percentage || 100)
-      })));
+      }));
+      setInventory(mappedInventory);
     }
     
     // 2. Load Menu Items (combines restaurant custom dishes + shared catalog, isolates from other restaurants)
@@ -212,14 +243,33 @@ export default function MenuManagerPage() {
     }
 
     if (menuRows) {
-       const { data: usages } = await supabase.from('inventory_recipe_usage').select('*');
+       const scopedInvIds = mappedInventory.map(i => i.id);
+       const usagesQuery = scopedInvIds.length > 0
+         ? supabase.from('inventory_recipe_usage').select('*').in('inventory_item_id', scopedInvIds)
+         : supabase.from('inventory_recipe_usage').select('*').eq('restaurant_id', restId);
+       const { data: usages } = await usagesQuery;
        
        const mappedItems: MenuItem[] = menuRows.map((row: any) => {
          const { cleanDescription, config } = extractVariantsFromDescription(row.description, Number(row.base_price || 0));
-         const itemUsages = usages?.filter(u => u.name === row.name) || [];
+         const normalizedDishName = (row.name || '').trim().toLowerCase();
+         const itemUsages = (usages || []).filter(
+           u =>
+             (u.name || '').trim().toLowerCase() === normalizedDishName &&
+             mappedInventory.some(inv => inv.id === u.inventory_item_id)
+         );
          const enrichedUsages = itemUsages.map(u => {
-           const invMatch = invRows?.find(inv => inv.id === u.inventory_item_id);
-           return { ...u, inventory_name: invMatch?.name?.replace(/^\[REST:[^\]]+\]\s*/, '') || 'Unknown Ingredient' };
+           const invMatch = mappedInventory.find(inv => inv.id === u.inventory_item_id);
+           const qtyPerOrder = Number(u.amount_per_order || u.amount || 0);
+           const unitCost = invMatch ? computeInventoryUnitCost(invMatch) : 0;
+           const computedCost = unitCost > 0 ? qtyPerOrder * unitCost : Number(u.ingredient_cost_per_order || 0);
+           return {
+             ...u,
+             amount: qtyPerOrder,
+             amount_per_order: qtyPerOrder,
+             ingredient_cost_per_order: computedCost,
+             recipe_unit: invMatch?.recipeUnit || '',
+             inventory_name: invMatch?.name || 'Unknown Ingredient'
+           };
          });
 
          // Load saved badges from restaurant storage or row
@@ -322,6 +372,7 @@ export default function MenuManagerPage() {
              image_url: m.image_url,
              badge: m.badge,
              variantsConfig: m.variantsConfig,
+             recipeUsages: m.recipeUsages || [],
              updated_at: new Date().toISOString(),
            })),
            true
@@ -359,13 +410,25 @@ export default function MenuManagerPage() {
     }
     loadData();
 
-    // Silently re-hydrate when background sync finishes
+    // Silently re-hydrate when background sync finishes (preserving linked recipeUsages)
     const handleSyncComplete = () => {
       const activeId = localStorage.getItem('tabletapy_restaurant_id') || '';
       if (activeId) {
         LocalSqliteStore.getMenuItems(activeId).then((cached) => {
           if (cached && cached.length > 0) {
-            setMenuItems(cached as any);
+            setMenuItems((prev) => {
+              const prevMap = new Map(prev.map((p) => [p.id, p]));
+              return cached.map((c: any) => {
+                const existing = prevMap.get(c.id);
+                return {
+                  ...c,
+                  recipeUsages:
+                    Array.isArray(c.recipeUsages) && c.recipeUsages.length > 0
+                      ? c.recipeUsages
+                      : existing?.recipeUsages || [],
+                };
+              }) as any;
+            });
           }
         }).catch(() => {});
       }
@@ -529,16 +592,8 @@ export default function MenuManagerPage() {
     }
     const inv = inventory.find(i => i.id === invId);
     if (!inv || recipeIngredients.some(r => r.inventory_item_id === invId)) return;
-    
-    // Safely calculate cost per recipe unit factoring in usable yield / prep loss
-    const conversionFactor = inv.vendorToStorage && inv.vendorToStorage > 0 ? inv.vendorToStorage : 1;
-    const rawCostPerStorage = inv.costPerVendorUnit / conversionFactor;
-    const yieldPct = inv.yieldPercentage > 0 ? inv.yieldPercentage : 100;
-    const usableCostPerStorage = rawCostPerStorage / (yieldPct / 100);
-    let costPerRecipeUnit = usableCostPerStorage;
-    if (inv.storageUnit === 'kg' && inv.recipeUnit === 'g') costPerRecipeUnit /= 1000;
-    if (inv.storageUnit === 'L' && inv.recipeUnit === 'ml') costPerRecipeUnit /= 1000;
 
+    const costPerRecipeUnit = computeInventoryUnitCost(inv);
 
     setRecipeIngredients([...recipeIngredients, { 
       inventory_item_id: invId, 
@@ -558,6 +613,7 @@ export default function MenuManagerPage() {
     const price = parseFloat(quickMaterial.costPerVendorUnit) || 0;
     const stockNum = parseFloat(quickMaterial.stock) || 0;
     const threshNum = parseFloat(quickMaterial.threshold);
+    const recipeUnit = quickMaterial.storageUnit === 'kg' ? 'g' : quickMaterial.storageUnit === 'L' ? 'ml' : quickMaterial.storageUnit;
 
     const trimmedName = quickMaterial.name.trim();
     const { data, error } = await supabase.from('inventory_items').insert([{
@@ -571,7 +627,7 @@ export default function MenuManagerPage() {
       price_last_month: price,
       yield_percentage: yieldPct,
       is_semi_finished: false,
-      recipe_unit: quickMaterial.storageUnit === 'kg' ? 'g' : quickMaterial.storageUnit === 'L' ? 'ml' : quickMaterial.storageUnit,
+      recipe_unit: recipeUnit,
       stock: stockNum,
       threshold: !isNaN(threshNum) ? threshNum : null,
       daily_burn_rate: 0,
@@ -582,7 +638,7 @@ export default function MenuManagerPage() {
 
     if (error) {
       console.error(error);
-      alert("Error saving material");
+      showDashboardAlert(`Error saving material: ${error.message || "Check connection or permissions"}`, "error");
       setIsQuickSaving(false);
       return;
     }
@@ -597,6 +653,22 @@ export default function MenuManagerPage() {
             localStorage.setItem(`tabletapy_inventory_${restaurantId}`, JSON.stringify(list));
           }
         } catch {}
+        LocalSqliteStore.saveSingleInventoryItem({
+          id: data.id,
+          restaurant_id: restaurantId,
+          name: trimmedName,
+          category: quickMaterial.category,
+          stock: stockNum,
+          threshold: !isNaN(threshNum) ? threshNum : undefined,
+          vendor_unit: quickMaterial.vendorUnit,
+          storage_unit: quickMaterial.storageUnit,
+          cost_per_vendor_unit: price,
+          yield_percentage: yieldPct,
+          vendor_to_storage: conversion,
+          is_semi_finished: false,
+          recipe_unit: recipeUnit,
+          synced: 1
+        }).catch(() => {});
       }
       if (stockNum > 0) {
         await supabase.from('inventory_ledgers').insert([{
@@ -607,10 +679,22 @@ export default function MenuManagerPage() {
           note: 'Opening Stock Initialisation'
         }]);
       }
-      setRecipeIngredients(prev => [...prev, { inventory_item_id: data.id, amount: '0', name: data.name, cost: 0 }]);
+      const newInvEntry: InventoryItem = {
+        id: data.id,
+        name: trimmedName,
+        stock: stockNum,
+        recipeUnit,
+        costPerVendorUnit: price,
+        vendorToStorage: conversion,
+        storageUnit: quickMaterial.storageUnit,
+        yieldPercentage: yieldPct
+      };
+      const unitCost = computeInventoryUnitCost(newInvEntry);
+      setInventory(prev => [...prev, newInvEntry].sort((a, b) => a.name.localeCompare(b.name)));
+      setRecipeIngredients(prev => [...prev, { inventory_item_id: data.id, amount: '1', name: trimmedName, cost: unitCost }]);
     }
     
-    setQuickMaterial({ name: '', category: 'Meat & Poultry', vendorUnit: 'carton', storageUnit: 'kg', costPerVendorUnit: '', vendorToStorage: '', prepLoss: '0', stock: '', threshold: '' });
+    setQuickMaterial({ name: '', category: 'Meat & Poultry', vendorUnit: 'kg', storageUnit: 'kg', costPerVendorUnit: '', vendorToStorage: '1', prepLoss: '0', stock: '', threshold: '' });
     setIsQuickAddMaterial(false);
     setIsQuickSaving(false);
   };
@@ -659,6 +743,23 @@ export default function MenuManagerPage() {
     const cleanImageUrl = form.image_url.trim();
     const taggedDesc = buildTaggedDescription(form.description, variantsConfig, effectiveRestId, cleanImageUrl || null);
 
+    const savedIngredients = [...recipeIngredients];
+    const validIngredients = savedIngredients.filter((r) => (parseFloat(r.amount) || 0) > 0);
+    const computedRecipeUsages = validIngredients.map((r) => {
+      const invMatch = inventory.find((i) => i.id === r.inventory_item_id);
+      const qty = parseFloat(r.amount) || 0;
+      const unitCost = invMatch ? computeInventoryUnitCost(invMatch) : Number(r.cost || 0);
+      return {
+        inventory_item_id: r.inventory_item_id,
+        inventory_name: invMatch?.name || r.name || 'Ingredient',
+        recipe_unit: invMatch?.recipeUnit || '',
+        amount: qty,
+        amount_per_order: qty,
+        ingredient_cost_per_order: qty * unitCost,
+        dish_price: priceNum,
+      };
+    });
+
     const localDish: LocalMenuItem = {
       id: dishId,
       restaurant_id: effectiveRestId,
@@ -672,6 +773,7 @@ export default function MenuManagerPage() {
       is_available: true,
       badge: form.badge || null,
       variantsConfig,
+      recipeUsages: computedRecipeUsages,
       updated_at: new Date().toISOString()
     };
 
@@ -696,7 +798,13 @@ export default function MenuManagerPage() {
     }
 
     const wasEditingId = editingItemId;
-    const savedIngredients = [...recipeIngredients];
+    const prevDishName = editingOriginalName;
+    const invIdsSnapshot = inventory.map((i) => i.id);
+    const offlineRecipePayloads = computedRecipeUsages.map((u) => ({
+      inventory_item_id: u.inventory_item_id,
+      amount: u.amount_per_order,
+      ingredient_cost_per_order: u.ingredient_cost_per_order,
+    }));
 
     setSelectedCategoryFilter('ALL');
     setDietaryFilter('ALL');
@@ -707,6 +815,7 @@ export default function MenuManagerPage() {
     setCustomCategoryInput('');
     setVariantsConfig(getDefaultVariantsConfig(0));
     setEditingItemId(null);
+    setEditingOriginalName(null);
     setRecipeIngredients([]);
     setIsAddingMode(false);
     setIsSubmitting(false);
@@ -719,7 +828,7 @@ export default function MenuManagerPage() {
           restaurant_id: effectiveRestId,
           entity: 'MENU_ITEM',
           action: wasEditingId ? 'UPDATE' : 'INSERT',
-          payload: { ...localDish, description: taggedDesc },
+          payload: { ...localDish, description: taggedDesc, previousName: prevDishName, recipePayloads: offlineRecipePayloads },
           created_at: new Date().toISOString()
         });
         OfflineSyncEngine.triggerSync();
@@ -738,14 +847,13 @@ export default function MenuManagerPage() {
           }).eq('id', wasEditingId);
           if (error) {
             console.error('[Menu] Cloud update error:', error);
-            setCloudNotice(`Saved locally, cloud sync queued (${error.message})`);
-            setTimeout(() => setCloudNotice(''), 5000);
+            showDashboardAlert(`Saved locally, cloud sync queued (${error.message})`, "warning");
             await LocalSqliteStore.queueMutation({
               id: 'mut_' + Date.now(),
               restaurant_id: effectiveRestId,
               entity: 'MENU_ITEM',
               action: 'UPDATE',
-              payload: { ...localDish, description: taggedDesc },
+              payload: { ...localDish, description: taggedDesc, previousName: prevDishName, recipePayloads: offlineRecipePayloads },
               created_at: new Date().toISOString()
             });
           }
@@ -763,42 +871,67 @@ export default function MenuManagerPage() {
           }]).select();
           if (error) {
             console.error('[Menu] Cloud insert error:', error);
-            setCloudNotice(`Saved locally, cloud sync queued (${error.message})`);
-            setTimeout(() => setCloudNotice(''), 5000);
+            showDashboardAlert(`Saved locally, cloud sync queued (${error.message})`, "warning");
             await LocalSqliteStore.queueMutation({
               id: 'mut_' + Date.now(),
               restaurant_id: effectiveRestId,
               entity: 'MENU_ITEM',
               action: 'INSERT',
-              payload: { ...localDish, description: taggedDesc },
+              payload: { ...localDish, description: taggedDesc, previousName: prevDishName, recipePayloads: offlineRecipePayloads },
               created_at: new Date().toISOString()
             });
           }
         }
 
-        // Save Recipe Usages if any
-        if (savedIngredients.length > 0) {
-          try {
-            await supabase.from('inventory_recipe_usage').delete().eq('name', trimmedName);
-            await supabase.from('inventory_recipe_usage').insert(
-              savedIngredients.map(r => ({
-                name: trimmedName,
-                inventory_item_id: r.inventory_item_id,
-                amount: parseFloat(r.amount) || 0
-              }))
-            );
-          } catch {}
+        // Always sync Recipe Usages cleanly (including clearing removed materials & dish renames)
+        try {
+          const namesToClear = [trimmedName];
+          if (prevDishName && prevDishName.trim().toLowerCase() !== trimmedName.toLowerCase()) {
+            namesToClear.push(prevDishName.trim());
+          }
+          await deleteRecipeRowsForDish(namesToClear, invIdsSnapshot, effectiveRestId);
+
+          if (computedRecipeUsages.length > 0) {
+            const fullRows = computedRecipeUsages.map((u) => ({
+              restaurant_id: effectiveRestId,
+              name: trimmedName,
+              inventory_item_id: u.inventory_item_id,
+              amount: u.amount_per_order,
+              amount_per_order: u.amount_per_order,
+              ingredient_cost_per_order: u.ingredient_cost_per_order,
+              dish_price: priceNum,
+            }));
+            const { error: recErr } = await supabase.from('inventory_recipe_usage').insert(fullRows);
+            if (recErr) {
+              // Fallback if optional dish_price / restaurant_id columns aren't migrated yet
+              const { error: fallbackRecErr } = await supabase.from('inventory_recipe_usage').insert(
+                computedRecipeUsages.map((u) => ({
+                  name: trimmedName,
+                  inventory_item_id: u.inventory_item_id,
+                  amount: u.amount_per_order,
+                  amount_per_order: u.amount_per_order,
+                  ingredient_cost_per_order: u.ingredient_cost_per_order,
+                }))
+              );
+              if (fallbackRecErr) {
+                console.error('[Menu] Recipe usage save error:', fallbackRecErr);
+                showDashboardAlert(`Dish saved, but recipe link failed in cloud: ${fallbackRecErr.message}`, "error");
+              }
+            }
+          }
+        } catch (recEx: any) {
+          console.warn('[Menu] Recipe usage sync warning:', recEx);
+          showDashboardAlert(`Dish saved, recipe sync warning: ${recEx?.message || 'check RLS / SQL'}`, "warning");
         }
       } catch (cloudErr: any) {
         console.warn('[Menu] Cloud sync deferred:', cloudErr);
-        setCloudNotice(`Saved locally, cloud sync queued (${cloudErr?.message || 'offline'})`);
-        setTimeout(() => setCloudNotice(''), 5000);
+        showDashboardAlert(`Saved locally, cloud sync queued (${cloudErr?.message || 'offline'})`, "warning");
         await LocalSqliteStore.queueMutation({
           id: 'mut_' + Date.now(),
           restaurant_id: effectiveRestId,
           entity: 'MENU_ITEM',
           action: wasEditingId ? 'UPDATE' : 'INSERT',
-          payload: { ...localDish, description: taggedDesc },
+          payload: { ...localDish, description: taggedDesc, previousName: prevDishName, recipePayloads: offlineRecipePayloads },
           created_at: new Date().toISOString()
         }).catch(() => {});
       } finally {
@@ -883,6 +1016,7 @@ export default function MenuManagerPage() {
   const handleOpenEditItem = (item: MenuItem, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     setEditingItemId(item.id);
+    setEditingOriginalName(item.name);
     setPhotoError('');
     setFormError('');
     setIsCustomCategory(false);
@@ -899,12 +1033,21 @@ export default function MenuManagerPage() {
     });
     setVariantsConfig(item.variantsConfig || getDefaultVariantsConfig(item.base_price));
     setRecipeIngredients(
-      item.recipeUsages?.map((u) => ({
-        inventory_item_id: u.inventory_item_id,
-        amount: u.amount_per_order.toString(),
-        name: u.inventory_name,
-        cost: u.ingredient_cost_per_order / (u.amount_per_order || 1),
-      })) || []
+      item.recipeUsages?.map((u) => {
+        const qtyNum = Number(u.amount_per_order || u.amount || 0);
+        const invMatch = inventory.find((i) => i.id === u.inventory_item_id);
+        const unitCost = invMatch
+          ? computeInventoryUnitCost(invMatch)
+          : qtyNum > 0
+            ? Number(u.ingredient_cost_per_order || 0) / qtyNum
+            : 0;
+        return {
+          inventory_item_id: u.inventory_item_id,
+          amount: qtyNum > 0 ? qtyNum.toString() : '1',
+          name: invMatch?.name || u.inventory_name,
+          cost: unitCost,
+        };
+      }) || []
     );
     setIsAddingMode(true);
     setSelectedItem(null);
@@ -1426,29 +1569,47 @@ export default function MenuManagerPage() {
 
                    {/* Recipe Builder */}
                    <div className="flex flex-col gap-4">
-                      <div className="flex items-center justify-between border-b border-gray-100 pb-2">
-                         <h3 className="text-[11px] font-bold text-gray-400 uppercase tracking-widest">Recipe & Cost Economics</h3>
-                         {recipeIngredients.length > 0 && (
-                           <span className="text-[12px] font-semibold text-gray-900 bg-gray-100 px-2 py-1 rounded-md">Total Cost: {formatCurrency(recipeIngredients.reduce((s, r) => s + (Number(r.amount) * (r.cost||0)), 0), true)}</span>
-                         )}
-                      </div>
+                      {(() => {
+                        const totalRecipeCost = recipeIngredients.reduce((s, r) => s + (Number(r.amount) * (r.cost || 0)), 0);
+                        const sellPrice = Number(form.base_price) || 0;
+                        const foodCostPct = sellPrice > 0 && totalRecipeCost > 0 ? (totalRecipeCost / sellPrice) * 100 : 0;
+                        return (
+                          <div className="flex items-center justify-between border-b border-gray-100 pb-2 gap-2 flex-wrap">
+                             <h3 className="text-[11px] font-bold text-gray-400 uppercase tracking-widest">Recipe &amp; Cost Economics</h3>
+                             {recipeIngredients.length > 0 && (
+                               <div className="flex items-center gap-2">
+                                 <span className="text-[12px] font-semibold text-gray-900 bg-gray-100 px-2.5 py-1 rounded-md tabular-nums">
+                                   Plate Cost: {formatCleanInr(totalRecipeCost, true)}
+                                 </span>
+                                 {foodCostPct > 0 && (
+                                   <span
+                                     className={`text-[11px] font-bold px-2.5 py-1 rounded-md tabular-nums ${
+                                       foodCostPct <= 35
+                                         ? 'bg-emerald-50 text-emerald-700'
+                                         : foodCostPct <= 50
+                                           ? 'bg-amber-50 text-amber-800'
+                                           : 'bg-rose-50 text-rose-700'
+                                     }`}
+                                   >
+                                     {formatCleanNumber(foodCostPct, 1)}% Food Cost
+                                   </span>
+                                 )}
+                               </div>
+                             )}
+                          </div>
+                        );
+                      })()}
 
                       <div className="bg-gray-50/50 rounded-2xl border border-gray-200/60 p-5">
                           <div className="relative mb-4 group font-satoshi">
                             <select defaultValue="" onChange={(e) => { handleAddIngredientToRecipe(e.target.value); e.target.value = ''; }} className="w-full px-4 py-3 border-2 border-gray-100 hover:border-[#E46254]/30 bg-white rounded-2xl text-[14px] font-medium text-gray-700 focus:border-[#E46254] focus:ring-4 focus:ring-[#E46254]/10 outline-none transition-all cursor-pointer appearance-none shadow-sm">
                                 <option value="" disabled hidden>Search or add material...</option>
                                 <option value="NEW_MATERIAL" className="font-bold text-[#E46254] py-2">✨ Create New Material...</option>
-                                {inventory.map(inv => {
-                                  const conversionFactor = inv.vendorToStorage && inv.vendorToStorage > 0 ? inv.vendorToStorage : 1;
-                                  let costPerRecipeUnit = inv.costPerVendorUnit / conversionFactor;
-                                  if (inv.storageUnit === 'kg' && inv.recipeUnit === 'g') costPerRecipeUnit /= 1000;
-                                  if (inv.storageUnit === 'L' && inv.recipeUnit === 'ml') costPerRecipeUnit /= 1000;
-                                  return (
-                                    <option key={inv.id} value={inv.id} className="py-2 text-gray-700">
-                                      {inv.name} • {formatCurrency(costPerRecipeUnit, true)} / {inv.recipeUnit}
-                                    </option>
-                                  );
-                                })}
+                                {inventory.map(inv => (
+                                  <option key={inv.id} value={inv.id} className="py-2 text-gray-700">
+                                    {inv.name} • {formatReadableRecipeRate(inv)}
+                                  </option>
+                                ))}
                             </select>
                             <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-gray-400 group-hover:text-[#E46254] transition-colors">
                               <Plus size={18} />
@@ -1462,11 +1623,12 @@ export default function MenuManagerPage() {
                                  <span className="text-[13px] font-semibold text-gray-900 flex-1 truncate">{ing.name}</span>
                                  <div className="flex items-center gap-2">
                                    <input type="number" step="0.01" value={ing.amount} onChange={(e) => {
-                                      const newArr = [...recipeIngredients]; newArr[idx].amount = e.target.value; setRecipeIngredients(newArr);
+                                      const val = e.target.value;
+                                      setRecipeIngredients(prev => prev.map((row, i) => i === idx ? { ...row, amount: val } : row));
                                    }} className="w-16 px-2 py-1.5 border border-gray-200 rounded-lg text-center text-[13px] font-medium outline-none focus:border-[#E46254]" />
                                    <span className="text-[12px] font-medium text-gray-500 w-8">{inventory.find(i => i.id === ing.inventory_item_id)?.recipeUnit}</span>
                                  </div>
-                                 <span className="text-[13px] font-semibold text-gray-900 w-16 text-right tabular-nums">{formatCurrency(Number(ing.amount) * (ing.cost || 0), true)}</span>
+                                 <span className="text-[13px] font-semibold text-gray-900 w-20 text-right tabular-nums">{formatCleanInr(Number(ing.amount) * (ing.cost || 0), true)}</span>
                                  <button type="button" onClick={() => setRecipeIngredients(recipeIngredients.filter((_, i) => i !== idx))} className="text-gray-400 hover:text-red-500 p-1 ml-1 transition-colors"><X size={14}/></button>
                                </div>
                              ))}
@@ -1885,25 +2047,64 @@ export default function MenuManagerPage() {
                   )}
                   
                   <div>
-                     <h3 className="text-[11px] font-bold text-gray-400 uppercase tracking-widest mb-3">Recipe & Economics</h3>
-                     {selectedItem.recipeUsages && selectedItem.recipeUsages.length > 0 ? (
-                       <div className="bg-gray-50 rounded-2xl border border-gray-100 p-4">
-                         <div className="flex justify-between items-center mb-3 pb-3 border-b border-gray-200">
-                            <span className="text-[13px] font-semibold text-gray-600">Total Ingredient Cost</span>
-                            <span className="text-[15px] font-bold text-gray-900 tabular-nums">
-                               {formatCurrency(selectedItem.recipeUsages.reduce((sum, r) => sum + r.ingredient_cost_per_order, 0), true)}
-                            </span>
-                         </div>
-                         <div className="space-y-2.5">
-                            {selectedItem.recipeUsages.map((usage, idx) => (
-                              <div key={idx} className="flex justify-between items-center text-[13px]">
-                                 <span className="text-gray-600 font-medium">{usage.amount_per_order}x <span className="text-gray-900">{usage.inventory_name || 'Ingredient'}</span></span>
-                                 <span className="text-gray-900 font-semibold tabular-nums">{formatCurrency(usage.ingredient_cost_per_order, true)}</span>
+                     <h3 className="text-[11px] font-bold text-gray-400 uppercase tracking-widest mb-3">Recipe &amp; Economics</h3>
+                     {selectedItem.recipeUsages && selectedItem.recipeUsages.length > 0 ? (() => {
+                       const totalDishCost = selectedItem.recipeUsages.reduce((sum, r) => {
+                         const qtyU = Number(r.amount_per_order || r.amount || 0);
+                         const invM = inventory.find((i) => i.id === r.inventory_item_id);
+                         const lCost = Number(r.ingredient_cost_per_order || 0) > 0
+                           ? Number(r.ingredient_cost_per_order)
+                           : invM ? qtyU * computeInventoryUnitCost(invM) : 0;
+                         return sum + lCost;
+                       }, 0);
+                       const dishCostPct = selectedItem.base_price > 0 ? (totalDishCost / selectedItem.base_price) * 100 : 0;
+                       return (
+                         <div className="bg-gray-50 rounded-2xl border border-gray-100 p-4">
+                           <div className="flex justify-between items-center mb-3 pb-3 border-b border-gray-200 gap-2">
+                              <span className="text-[13px] font-semibold text-gray-600">Plate Ingredient Cost</span>
+                              <div className="flex items-center gap-2">
+                                {dishCostPct > 0 && (
+                                  <span
+                                    className={`text-[11px] font-bold px-2 py-0.5 rounded-md tabular-nums ${
+                                      dishCostPct <= 35
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : dishCostPct <= 50
+                                          ? 'bg-amber-50 text-amber-800'
+                                          : 'bg-rose-50 text-rose-700'
+                                    }`}
+                                  >
+                                    {formatCleanNumber(dishCostPct, 1)}% Food Cost
+                                  </span>
+                                )}
+                                <span className="text-[15px] font-bold text-gray-900 tabular-nums">
+                                   {formatCleanInr(totalDishCost, true)}
+                                </span>
                               </div>
-                            ))}
+                           </div>
+                           <div className="space-y-2.5">
+                              {selectedItem.recipeUsages.map((usage, idx) => {
+                                const qtyUsed = Number(usage.amount_per_order || usage.amount || 0);
+                                const invMatch = inventory.find((i) => i.id === usage.inventory_item_id);
+                                const unitLabel = usage.recipe_unit || invMatch?.recipeUnit || '';
+                                const lineCost =
+                                  Number(usage.ingredient_cost_per_order || 0) > 0
+                                    ? Number(usage.ingredient_cost_per_order)
+                                    : invMatch
+                                      ? qtyUsed * computeInventoryUnitCost(invMatch)
+                                      : 0;
+                                return (
+                                  <div key={idx} className="flex justify-between items-center text-[13px]">
+                                     <span className="text-gray-600 font-medium">
+                                       {unitLabel ? formatRecipeQty(qtyUsed, unitLabel) : `${formatCleanNumber(qtyUsed, 2)}x`} <span className="text-gray-900">{usage.inventory_name || invMatch?.name || 'Ingredient'}</span>
+                                     </span>
+                                     <span className="text-gray-900 font-semibold tabular-nums">{formatCleanInr(lineCost, true)}</span>
+                                  </div>
+                                );
+                              })}
+                           </div>
                          </div>
-                       </div>
-                     ) : (
+                       );
+                     })() : (
                        <div className="bg-amber-50 rounded-2xl border border-amber-100 p-4">
                          <p className="text-[13px] font-medium text-amber-700">No recipe linked. Edit this dish to add raw materials and track margins.</p>
                        </div>
@@ -1967,7 +2168,7 @@ export default function MenuManagerPage() {
                           } else {
                             try {
                               const { error } = await supabase.from('menu_items_v2').delete().eq('id', toDeleteId);
-                              await supabase.from('inventory_recipe_usage').delete().eq('name', toDeleteName);
+                              await deleteRecipeRowsForDish([toDeleteName], inventory.map(i => i.id), restaurantId);
                               if (restaurantId) {
                                 SyncBus.emit("MENU_UPDATED", restaurantId, { id: toDeleteId, action: 'DELETE' });
                               }
@@ -2032,77 +2233,173 @@ export default function MenuManagerPage() {
                 </div>
               </div>
 
-              {/* Costing */}
-              <div className="grid grid-cols-2 gap-4 border-t border-gray-100 pt-4">
-                <div>
-                  <label className="block text-[12px] font-semibold text-gray-700 mb-1">Purchase Unit <span className="text-[#E46254]">*</span></label>
-                  <input type="text" placeholder="e.g. carton" value={quickMaterial.vendorUnit || ''} onChange={e => {
-                    const isSame = e.target.value.toLowerCase() === (quickMaterial.storageUnit || '').toLowerCase();
-                    setQuickMaterial({...quickMaterial, vendorUnit: e.target.value, vendorToStorage: isSame ? '1' : quickMaterial.vendorToStorage});
-                  }} className="w-full px-3 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none transition-all" />
-                </div>
-                <div>
-                  <label className="block text-[12px] font-semibold text-gray-700 mb-1">Base Stock Unit <span className="text-[#E46254]">*</span></label>
-                  <select value={quickMaterial.storageUnit || 'kg'} onChange={e => {
-                    const isSame = e.target.value.toLowerCase() === (quickMaterial.vendorUnit || '').toLowerCase();
-                    setQuickMaterial({...quickMaterial, storageUnit: e.target.value, vendorToStorage: isSame ? '1' : quickMaterial.vendorToStorage});
-                  }} className="w-full px-3 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none bg-white cursor-pointer transition-all">
-                    <option value="kg">Kilograms (kg)</option><option value="g">Grams (g)</option><option value="L">Liters (L)</option><option value="ml">Milliliters (ml)</option><option value="pcs">Pieces (pcs)</option>
-                  </select>
-                </div>
-                
-                <div>
-                  <label className="block text-[12px] font-semibold text-gray-700 mb-1">Purchase Price <span className="text-[#E46254]">*</span></label>
-                  <div className="relative">
-                    <span className="absolute left-2.5 top-2 text-gray-500 font-medium text-[12px]">₹</span>
-                    <input type="number" step="any" min="0" value={quickMaterial.costPerVendorUnit || ''} onChange={e => setQuickMaterial({...quickMaterial, costPerVendorUnit: e.target.value})} className="w-full pl-6 pr-3 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none transition-all" />
-                  </div>
-                </div>
-                
-                <div>
-                  <label className="block text-[12px] font-semibold text-gray-700 mb-1">Prep Loss % <span className="text-[#E46254]">*</span></label>
-                  <div className="relative">
-                    <input type="number" step="any" min="0" max="99" value={quickMaterial.prepLoss || '0'} onChange={e => setQuickMaterial({...quickMaterial, prepLoss: e.target.value})} className="w-full pl-3 pr-6 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] focus:ring-1 focus:ring-[#E46254]/20 outline-none transition-all" />
-                    <span className="absolute right-2.5 top-2 text-gray-400 font-bold text-[12px]">%</span>
-                  </div>
-                </div>
-                
-                <div className="col-span-2 bg-red-50/50 p-3 rounded-lg border border-red-100 mt-1">
-                   <div className="flex items-center justify-between">
-                     <span className="font-semibold text-gray-700 text-[12px]">Conversion:</span>
-                     <div className="flex items-center gap-2">
-                       <span className="font-semibold text-gray-700 text-[12px]">1 {quickMaterial.vendorUnit || '[Unit]'} =</span>
-                       <input type="number" step="any" min="0.001" value={quickMaterial.vendorToStorage || ''} onChange={e => setQuickMaterial({...quickMaterial, vendorToStorage: e.target.value})} className="w-16 text-center text-[13px] border-b-2 border-gray-300 px-1 py-0.5 focus:border-[#E46254] font-bold focus:outline-none bg-transparent" />
-                       <span className="font-semibold text-[#E46254] text-[12px]">{quickMaterial.storageUnit}</span>
-                     </div>
-                   </div>
-                </div>
-              </div>
-              
+              {/* Costing & Trim Yield */}
               {(() => {
-                  const lossPct = parseFloat(quickMaterial.prepLoss) || 0;
-                  const yieldPct = Math.max(0.1, 100 - lossPct);
-                  const conversion = parseFloat(quickMaterial.vendorToStorage) || 0;
-                  const price = parseFloat(quickMaterial.costPerVendorUnit) || 0;
-                  const rawCost = conversion > 0 ? price / conversion : 0;
-                  const usableCost = yieldPct > 0 ? rawCost / (yieldPct / 100) : 0;
-                  
-                  if (price > 0 && conversion > 0) {
-                      return (
-                          <div className="bg-gray-50 border border-gray-100 rounded-lg p-3 flex items-center justify-between">
-                             <div>
-                                <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-0.5">Raw Cost</p>
-                                <p className="text-[12px] font-semibold text-gray-600">₹{rawCost.toFixed(2)} / {quickMaterial.storageUnit}</p>
-                             </div>
-                             <div className="h-6 w-px bg-gray-200"></div>
-                             <div className="text-right">
-                                <p className="text-[10px] font-bold text-[#E46254] uppercase tracking-widest mb-0.5">True Usable Cost</p>
-                                <p className="text-[14px] font-bold text-gray-900">₹{usableCost.toFixed(2)} <span className="text-[11px] text-gray-500 font-medium normal-case">/ {quickMaterial.storageUnit}</span></p>
-                             </div>
+                const isDirectQuick =
+                  Number(quickMaterial.vendorToStorage || 1) === 1 &&
+                  (quickMaterial.vendorUnit || '').trim().toLowerCase() === (quickMaterial.storageUnit || 'kg').trim().toLowerCase();
+                const lossPct = Math.max(0, Math.min(99, parseFloat(quickMaterial.prepLoss) || 0));
+                const yieldPct = Math.max(1, 100 - lossPct);
+                const conversion = parseFloat(quickMaterial.vendorToStorage) || 0;
+                const price = parseFloat(quickMaterial.costPerVendorUnit) || 0;
+                const rawCost = conversion > 0 ? price / conversion : 0;
+                const usableCost = yieldPct > 0 ? rawCost / (yieldPct / 100) : 0;
+
+                return (
+                  <div className="border-t border-gray-100 pt-4 space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-gray-500 uppercase tracking-wider">Buying &amp; Yield</span>
+                      <div className="inline-flex bg-gray-100 p-0.5 rounded-lg border border-gray-200/70">
+                        <button
+                          type="button"
+                          onClick={() => setQuickMaterial({ ...quickMaterial, vendorUnit: quickMaterial.storageUnit, vendorToStorage: '1' })}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                            isDirectQuick ? 'bg-white text-gray-900 shadow-2xs' : 'text-gray-500'
+                          }`}
+                        >
+                          Direct ({quickMaterial.storageUnit})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQuickMaterial({
+                              ...quickMaterial,
+                              vendorUnit: (quickMaterial.vendorUnit || '').toLowerCase() === (quickMaterial.storageUnit || '').toLowerCase() ? 'carton' : quickMaterial.vendorUnit,
+                              vendorToStorage: !quickMaterial.vendorToStorage || Number(quickMaterial.vendorToStorage) === 1 ? '10' : quickMaterial.vendorToStorage,
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                            !isDirectQuick ? 'bg-white text-[#E46254] shadow-2xs' : 'text-gray-500'
+                          }`}
+                        >
+                          Bulk Pack
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      {!isDirectQuick && (
+                        <div>
+                          <label className="block text-[12px] font-semibold text-gray-700 mb-1">Pack Unit <span className="text-[#E46254]">*</span></label>
+                          <input
+                            type="text"
+                            placeholder="e.g. carton, bag"
+                            value={quickMaterial.vendorUnit || ''}
+                            onChange={e => setQuickMaterial({ ...quickMaterial, vendorUnit: e.target.value })}
+                            className="w-full px-3 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] outline-none"
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-[12px] font-semibold text-gray-700 mb-1">Stock Unit <span className="text-[#E46254]">*</span></label>
+                        <select
+                          value={quickMaterial.storageUnit || 'kg'}
+                          onChange={e => {
+                            const nextU = e.target.value;
+                            setQuickMaterial({
+                              ...quickMaterial,
+                              storageUnit: nextU,
+                              vendorUnit: isDirectQuick ? nextU : quickMaterial.vendorUnit,
+                              vendorToStorage: isDirectQuick ? '1' : quickMaterial.vendorToStorage,
+                            });
+                          }}
+                          className="w-full px-3 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] outline-none bg-white cursor-pointer"
+                        >
+                          <option value="kg">Kilograms (kg)</option>
+                          <option value="g">Grams (g)</option>
+                          <option value="L">Liters (L)</option>
+                          <option value="ml">Milliliters (ml)</option>
+                          <option value="pcs">Pieces (pcs)</option>
+                        </select>
+                      </div>
+
+                      <div className={isDirectQuick ? '' : 'col-span-2'}>
+                        <label className="block text-[12px] font-semibold text-gray-700 mb-1">
+                          Price per {isDirectQuick ? quickMaterial.storageUnit : (quickMaterial.vendorUnit || 'pack')} <span className="text-[#E46254]">*</span>
+                        </label>
+                        <div className="relative">
+                          <span className="absolute left-2.5 top-2 text-gray-500 font-medium text-[12px]">₹</span>
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={quickMaterial.costPerVendorUnit || ''}
+                            onChange={e => setQuickMaterial({ ...quickMaterial, costPerVendorUnit: e.target.value })}
+                            className="w-full pl-6 pr-3 py-2 border border-gray-200 rounded-lg text-[13px] font-medium focus:border-[#E46254] outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {!isDirectQuick && (
+                        <div className="col-span-2 bg-[#FAF8F7] p-3 rounded-lg border border-gray-200/80 flex items-center justify-between gap-2">
+                          <span className="font-semibold text-gray-700 text-[12px]">Pack Size:</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-gray-700 text-[12px]">1 {quickMaterial.vendorUnit || 'pack'} =</span>
+                            <input
+                              type="number"
+                              step="any"
+                              min="0.001"
+                              value={quickMaterial.vendorToStorage || ''}
+                              onChange={e => setQuickMaterial({ ...quickMaterial, vendorToStorage: e.target.value })}
+                              className="w-16 text-center text-[13px] border-b-2 border-gray-300 px-1 py-0.5 focus:border-[#E46254] font-bold outline-none bg-transparent"
+                            />
+                            <span className="font-semibold text-[#E46254] text-[12px]">{quickMaterial.storageUnit}</span>
                           </div>
-                      );
-                  }
-                  return null;
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Prep Loss % + Visual Yield Bar */}
+                    <div className="space-y-2 pt-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[12px] font-semibold text-gray-700">Prep / Trim Loss %</label>
+                        <div className="relative w-24">
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            max="99"
+                            value={quickMaterial.prepLoss || '0'}
+                            onChange={e => setQuickMaterial({ ...quickMaterial, prepLoss: e.target.value })}
+                            className="w-full pl-2.5 pr-6 py-1.5 border border-gray-200 rounded-lg text-[13px] font-bold text-right focus:border-[#E46254] outline-none"
+                          />
+                          <span className="absolute right-2 top-1.5 text-gray-400 font-bold text-[12px]">%</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {['0', '5', '10', '15', '25'].map(p => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setQuickMaterial({ ...quickMaterial, prepLoss: p })}
+                            className={`px-2 py-0.5 rounded-md text-[10.5px] font-semibold border cursor-pointer ${
+                              String(lossPct) === p ? 'bg-gray-900 text-white border-gray-900' : 'bg-gray-50 text-gray-600 border-gray-200'
+                            }`}
+                          >
+                            {p}% {p === '0' ? '(None)' : p === '10' ? '(Meat)' : p === '15' ? '(Veg)' : ''}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-red-100 overflow-hidden flex">
+                        <div className="h-full bg-emerald-500 transition-all" style={{ width: `${yieldPct}%` }} />
+                      </div>
+                      {price > 0 && conversion > 0 && (
+                        <div className="bg-[#FAF8F7] border border-gray-200/80 rounded-lg p-3 flex items-center justify-between">
+                          <div>
+                            <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-0.5">Buy Rate</p>
+                            <p className="text-[12px] font-semibold text-gray-600">{formatCleanInr(rawCost, true)} / {quickMaterial.storageUnit}</p>
+                          </div>
+                          <div className="h-6 w-px bg-gray-200" />
+                          <div className="text-right">
+                            <p className="text-[10px] font-bold text-[#E46254] uppercase tracking-widest mb-0.5">Plate Cost ({formatCleanNumber(yieldPct, 1)}% Yield)</p>
+                            <p className="text-[14px] font-bold text-gray-900">{formatCleanInr(usableCost, true)} <span className="text-[11px] text-gray-500 font-medium">/ {quickMaterial.storageUnit}</span></p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
               })()}
 
               {/* Optional */}

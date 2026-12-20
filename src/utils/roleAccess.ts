@@ -1,11 +1,46 @@
+import { patchRestaurantBgConfig } from "@/utils/adminConfig";
+
 export type TerminalRole = "OWNER" | "MANAGER" | "CASHIER";
 
 export interface RoleAccessConfig {
-  ownerLockPin: string; // 4-digit PIN used to unlock Owner Admin from Cashier/Manager mode
+  ownerLockPin: string; // 4-digit PIN set by Admin to lock sensitive pages from POS staff
+  updatedAt?: string;
 }
 
 const ROLE_KEY_PREFIX = "tabletapy_terminal_role_";
 const PIN_KEY_PREFIX = "tabletapy_owner_lock_pin_";
+const UNLOCKED_SESSION_PREFIX = "tabletapy_admin_unlocked_";
+export const ADMIN_PIN_UPDATED_EVENT = "tabletapy_admin_pin_updated";
+
+const ADMIN_PIN_PROTECTED_EXACT = new Set<string>(["/dashboard"]);
+
+const ADMIN_PIN_PROTECTED_PREFIXES = [
+  "/dashboard/reports",
+  "/dashboard/invoices",
+  "/dashboard/menu",
+  "/designer_app",
+  "/dashboard/inventory",
+  "/dashboard/customers",
+  "/dashboard/promotions",
+  "/dashboard/locations",
+  "/dashboard/staffs",
+  "/dashboard/settings",
+  "/dashboard/studio",
+  "/dashboard/feedback",
+  "/dashboard/reservations",
+];
+
+/**
+ * Operational staff screens (POS, KDS, Orders, Captain) never ask for the Admin PIN.
+ * Everything else (Dashboard, Reports, Invoices, Menu Designer, Settings, Inventory, etc.) requires Admin PIN.
+ */
+export function isAdminPinProtectedPath(pathname: string): boolean {
+  if (!pathname) return false;
+  if (ADMIN_PIN_PROTECTED_EXACT.has(pathname)) return true;
+  return ADMIN_PIN_PROTECTED_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+  );
+}
 
 export function extractOwnerLockPin(restaurantRecord?: any): string {
   if (restaurantRecord?.bg_image) {
@@ -25,6 +60,89 @@ export function extractOwnerLockPin(restaurantRecord?: any): string {
     if (saved && /^\d{4}$/.test(saved)) return saved;
   }
   return "";
+}
+
+export function readAdminPinLocal(restId?: string | null): string {
+  if (typeof window === "undefined" || !restId) return "";
+  try {
+    const saved = localStorage.getItem(`${PIN_KEY_PREFIX}${restId}`) || "";
+    return /^\d{4}$/.test(saved) ? saved : "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveAdminPinLocal(restId: string, pin: string): void {
+  if (typeof window === "undefined" || !restId) return;
+  try {
+    const clean = pin.trim();
+    if (/^\d{4}$/.test(clean)) {
+      localStorage.setItem(`${PIN_KEY_PREFIX}${restId}`, clean);
+    } else {
+      localStorage.removeItem(`${PIN_KEY_PREFIX}${restId}`);
+    }
+    window.dispatchEvent(new CustomEvent(ADMIN_PIN_UPDATED_EVENT, { detail: { restaurantId: restId, pin: clean } }));
+  } catch {}
+}
+
+export async function fetchAdminPinFromCloud(supabase: any, restId: string): Promise<string> {
+  if (!restId) return "";
+  const local = readAdminPinLocal(restId);
+  try {
+    const { data } = await supabase
+      .from("restaurants")
+      .select("id, bg_image")
+      .eq("id", restId)
+      .maybeSingle();
+    const cloudPin = extractOwnerLockPin(data || { id: restId });
+    if (cloudPin) {
+      saveAdminPinLocal(restId, cloudPin);
+      return cloudPin;
+    }
+  } catch {}
+  return local;
+}
+
+export async function saveAdminPinCloudAndLocal(
+  supabase: any,
+  restId: string,
+  pin: string
+): Promise<{ error: any | null }> {
+  const clean = pin.trim();
+  if (!/^\d{4}$/.test(clean)) {
+    return { error: new Error("Admin PIN must be exactly 4 digits.") };
+  }
+  saveAdminPinLocal(restId, clean);
+  unlockAdminPinSession(restId);
+  const { error } = await patchRestaurantBgConfig(supabase, restId, {
+    roleAccess: { ownerLockPin: clean, updatedAt: new Date().toISOString() },
+  });
+  return { error: error || null };
+}
+
+export function isAdminPinUnlocked(restId?: string | null): boolean {
+  if (typeof window === "undefined" || !restId) return false;
+  try {
+    return sessionStorage.getItem(`${UNLOCKED_SESSION_PREFIX}${restId}`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function unlockAdminPinSession(restId?: string | null): void {
+  if (typeof window === "undefined" || !restId) return;
+  try {
+    sessionStorage.setItem(`${UNLOCKED_SESSION_PREFIX}${restId}`, "1");
+    window.dispatchEvent(new CustomEvent(ADMIN_PIN_UPDATED_EVENT, { detail: { restaurantId: restId, unlocked: true } }));
+  } catch {}
+}
+
+export function lockAdminPinSession(restId?: string | null): void {
+  if (typeof window === "undefined" || !restId) return;
+  try {
+    sessionStorage.removeItem(`${UNLOCKED_SESSION_PREFIX}${restId}`);
+    window.dispatchEvent(new CustomEvent(ADMIN_PIN_UPDATED_EVENT, { detail: { restaurantId: restId, unlocked: false } }));
+  } catch {}
 }
 
 export function getStoredTerminalRole(restaurantId?: string | null): TerminalRole {
