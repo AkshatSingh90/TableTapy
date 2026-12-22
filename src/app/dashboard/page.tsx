@@ -308,13 +308,13 @@ export default function DashboardOverview() {
         ) : (
           <section className="bg-[#1A1110] border border-[#E46254]/20 p-8 rounded-xl flex flex-col justify-between min-h-[400px]">
             <div>
-              <h2 className="text-xl font-semibold mb-2 text-[#F5B86F]">Design Your Theme</h2>
+              <h2 className="text-xl font-semibold mb-2 text-[#F5B86F]">Menu Availability</h2>
               <p className="text-zinc-400 text-sm leading-relaxed max-w-sm">
-                Open the Visual Designer to customize your menu's colors, fonts, and branding to perfectly match your restaurant's vibe.
+                Quickly mark dishes Live or Out of Stock across POS, Captain App, and QR Ordering during service.
               </p>
             </div>
-            <Link href="/designer_app" className="mt-6 px-5 py-2.5 bg-[#E46254] text-white text-sm font-medium rounded-lg hover:bg-[#D35546] transition-colors w-max flex items-center gap-2">
-              Open Theme Designer <ArrowRight size={16} />
+            <Link href="/dashboard/menu" className="mt-6 px-5 py-2.5 bg-[#E46254] text-white text-sm font-medium rounded-lg hover:bg-[#D35546] transition-colors w-max flex items-center gap-2">
+              Manage Availability <ArrowRight size={16} />
             </Link>
           </section>
         )}

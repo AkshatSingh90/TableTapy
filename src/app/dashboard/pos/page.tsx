@@ -33,6 +33,13 @@ import { logOrderAuditEvent } from "@/utils/auditLogger";
 import { showDashboardAlert } from "@/utils/toastAlert";
 import { ShiftCloseModal } from "@/components/ShiftCloseModal";
 import {
+  PromotionsConfig,
+  DEFAULT_PROMOTIONS_CONFIG,
+  parsePromotionsFromBgImage,
+  evaluateCouponDiscount,
+  formatPromoTag,
+} from "@/utils/promotionsEngine";
+import {
   ActiveShiftSession,
   ensureSmartDayShift,
   readActiveShiftLocal,
@@ -275,6 +282,8 @@ export default function PosPage() {
   const [showDiscountControls, setShowDiscountControls] = useState(false);
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [customDiscountRupees, setCustomDiscountRupees] = useState<string>("");
+  const [dineInAppliedPromo, setDineInAppliedPromo] = useState<string>("");
+  const [promotionsConfig, setPromotionsConfig] = useState<PromotionsConfig>(DEFAULT_PROMOTIONS_CONFIG);
   const [isComplimentaryNC, setIsComplimentaryNC] = useState(false);
   const [waiveServiceCharge, setWaiveServiceCharge] = useState(false);
   const [dineInPaymentMethod, setDineInPaymentMethod] = useState<"UPI" | "CASH" | "CARD" | "SPLIT">("UPI");
@@ -417,6 +426,7 @@ export default function PosPage() {
   const [takeawayShowDiscount, setTakeawayShowDiscount] = useState(false);
   const [takeawayDiscountPercent, setTakeawayDiscountPercent] = useState<number>(0);
   const [takeawayDiscountRupees, setTakeawayDiscountRupees] = useState<string>("");
+  const [takeawayAppliedPromo, setTakeawayAppliedPromo] = useState<string>("");
   const [takeawayBatchNote, setTakeawayBatchNote] = useState("");
   const [takeawayTab, setTakeawayTab] = useState<"CURRENT_ORDER" | "READY_ORDERS">("CURRENT_ORDER");
   const takeawaySearchInputRef = useRef<HTMLInputElement>(null);
@@ -598,6 +608,7 @@ export default function PosPage() {
           const cloudCfg = parseConfigFromRestaurant(restRec);
           applyPosConfig(cloudCfg, true);
           saveRestaurantConfig(cloudCfg, restId);
+          setPromotionsConfig(parsePromotionsFromBgImage(restRec.bg_image));
 
           try {
             const parsed = typeof restRec.bg_image === "string" ? JSON.parse(restRec.bg_image) : restRec.bg_image;
@@ -1684,6 +1695,7 @@ export default function PosPage() {
     setShowDiscountControls(false);
     setDiscountPercent(0);
     setCustomDiscountRupees("");
+    setDineInAppliedPromo("");
     setSelectedDrawerCat("ALL");
     setDishSearchQuery("");
   }, [activeTableModal]);
@@ -1696,6 +1708,20 @@ export default function PosPage() {
     });
     return ["ALL", ...Array.from(set)];
   }, [menuItems]);
+
+  const drawerCategoryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    let total = 0;
+    menuItems.forEach((m) => {
+      if (terminalMode !== "TAKEAWAY" && dineInVegOnly && !m.is_veg) return;
+      total += 1;
+      if (m.category) {
+        counts.set(m.category, (counts.get(m.category) || 0) + 1);
+      }
+    });
+    counts.set("ALL", total);
+    return counts;
+  }, [menuItems, terminalMode, dineInVegOnly]);
 
   const menuShortCodes = useMemo(() => {
     const map = new Map<string, { code: string; indexNum: number; acronym: string }>();
@@ -2712,6 +2738,7 @@ export default function PosPage() {
     const extraNoteTags: string[] = [];
     if (isNc) extraNoteTags.push("[COMPLIMENTARY_NC]");
     if (waiveServiceCharge) extraNoteTags.push("[SVC_WAIVED]");
+    if (dineInAppliedPromo && discSnap > 0) extraNoteTags.push(formatPromoTag(dineInAppliedPromo, discSnap));
     if (!isNc && payMethodSnap === "SPLIT") extraNoteTags.push(`[Split: Cash ₹${splitCashNum} + UPI ₹${splitUpiNum}]`);
     if (tenderSnap && changeSnap !== undefined) extraNoteTags.push(`[Tender: ₹${tenderSnap}, Change: ₹${changeSnap}]`);
     const extraTagsStr = extraNoteTags.join(" ");
@@ -4007,6 +4034,7 @@ export default function PosPage() {
     setTakeawayBatchNote("");
     setTakeawayDiscountPercent(0);
     setTakeawayDiscountRupees("");
+    setTakeawayAppliedPromo("");
     setTakeawayShowDiscount(false);
     setTakeawayPackagingTier("NONE");
     setCashTenderAmount("");
@@ -4071,6 +4099,9 @@ export default function PosPage() {
         noteParts.push(`[Carrier/Box: ₹${takeawayPackagingAmount.toFixed(0)}]`);
       }
       if (takeawayDiscountAmount > 0) noteParts.push(`[Discount: ₹${takeawayDiscountAmount.toFixed(0)}]`);
+      if (takeawayAppliedPromo && takeawayDiscountAmount > 0) {
+        noteParts.push(formatPromoTag(takeawayAppliedPromo, takeawayDiscountAmount));
+      }
       if (!isPayLater && payMethodSnap === "SPLIT") {
         noteParts.push(`[Split: Cash ₹${splitCashNum} + UPI ₹${splitUpiNum}]`);
       }
@@ -4201,6 +4232,7 @@ export default function PosPage() {
       setShowGuestDetails(false);
       setTakeawayDiscountPercent(0);
       setTakeawayDiscountRupees("");
+      setTakeawayAppliedPromo("");
       setTakeawayShowDiscount(false);
       setTokenOverride(null);
       setShowCashTenderModal(false);
@@ -4848,6 +4880,97 @@ export default function PosPage() {
     );
   };
 
+  /** Shared unified-canvas category rail (desktop/tablet) + soft floating pill strip (mobile) for POS catalogs. */
+  const renderCatalogCategorySidebar = () => {
+    const renderCategoryRow = (cat: string) => {
+      const active = selectedDrawerCat === cat;
+      const label = cat === "ALL" ? "All Items" : cat;
+      const count = drawerCategoryCounts.get(cat) ?? 0;
+      return (
+        <button
+          key={cat}
+          type="button"
+          onClick={() => setSelectedDrawerCat(cat)}
+          title={`${label} (${count})`}
+          className={`group w-full min-h-[40px] text-left px-3 py-2 rounded-xl text-[13px] tracking-[-0.01em] leading-snug transition-all cursor-pointer select-none flex items-center justify-between gap-2 active:scale-[0.985] shrink-0 ${
+            active
+              ? "bg-white text-zinc-950 font-semibold shadow-[0_1px_4px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.04)]"
+              : "text-zinc-600 hover:text-zinc-950 hover:bg-white/70 font-medium"
+          }`}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            {active && (
+              <span className="w-[3px] h-4 rounded-full bg-[#E46254] shrink-0" />
+            )}
+            <span className="line-clamp-2 break-words">{label}</span>
+          </span>
+          <span
+            className={`font-mono text-[10.5px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 tabular-nums transition-colors ${
+              active
+                ? "text-[#E46254] bg-[#E46254]/10"
+                : "text-zinc-400 group-hover:text-zinc-600"
+            }`}
+          >
+            {count}
+          </span>
+        </button>
+      );
+    };
+
+    const specificCats = drawerCategories.filter((c) => c !== "ALL");
+
+    return (
+      <aside className="hidden md:flex md:w-[174px] lg:w-[186px] xl:w-[198px] shrink-0 flex-col border-r border-zinc-200/60 bg-[#FAF8F7] overflow-y-auto py-3 px-2.5 gap-1 slim-scrollbar">
+        {renderCategoryRow("ALL")}
+        {specificCats.length > 0 && (
+          <>
+            <div className="my-1.5 mx-1.5 border-t border-zinc-200/70 shrink-0" />
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.11em] text-zinc-400 select-none shrink-0">
+              Categories
+            </div>
+            {specificCats.map(renderCategoryRow)}
+          </>
+        )}
+      </aside>
+    );
+  };
+
+  const renderCatalogCategoryMobileStrip = (scrollId: string) => (
+    <div
+      id={scrollId}
+      onWheel={(e) => {
+        if (e.deltaY !== 0) {
+          e.currentTarget.scrollLeft += e.deltaY;
+        }
+      }}
+      className="flex md:hidden items-center gap-1.5 overflow-x-auto px-3.5 py-2 bg-[#FAF8F7] border-b border-zinc-200/65 slim-scrollbar shrink-0"
+      style={{ scrollbarWidth: "none" }}
+    >
+      {drawerCategories.map((cat) => {
+        const active = selectedDrawerCat === cat;
+        const count = drawerCategoryCounts.get(cat) ?? 0;
+        return (
+          <button
+            key={cat}
+            type="button"
+            onClick={() => setSelectedDrawerCat(cat)}
+            className={`px-3 py-1.5 rounded-xl text-[12.5px] transition-all shrink-0 cursor-pointer whitespace-nowrap select-none flex items-center gap-1.5 ${
+              active
+                ? "bg-white text-zinc-950 font-semibold shadow-xs ring-1 ring-zinc-900/[0.06]"
+                : "text-zinc-600 hover:bg-white/70 hover:text-zinc-900 font-medium"
+            }`}
+          >
+            {active && <span className="w-1.5 h-1.5 rounded-full bg-[#E46254]" />}
+            <span>{cat === "ALL" ? "All Items" : cat}</span>
+            <span className={`font-mono text-[10px] ${active ? "text-[#E46254]" : "text-zinc-400"}`}>
+              {count}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className="flex flex-col h-full bg-white text-zinc-900 select-none overflow-hidden font-sans">
       
@@ -5001,14 +5124,14 @@ export default function PosPage() {
           </div>
         </header>
 
-        {/* Main Workspace: Catalog (62%) + Active Counter Ticket (38%) */}
+        {/* Main Workspace: Catalog (64%) + Active Counter Ticket (36%) */}
         <div className="flex-1 flex flex-col lg:flex-row overflow-hidden bg-white">
           
-          {/* ── LEFT PANEL (62%): High-Speed Menu Catalog ── */}
-          <div className="w-full lg:w-[62%] flex flex-col border-r border-zinc-200/80 bg-[#FAF8F7] overflow-hidden">
+          {/* ── LEFT PANEL (64%): High-Speed Menu Catalog ── */}
+          <div className="w-full lg:w-[64%] flex flex-col border-r border-zinc-200/80 bg-[#FAF8F7] overflow-hidden">
             
-            {/* Top Search Bar & Category Tabs */}
-            <div className="p-4 bg-white border-b border-zinc-200/80 space-y-3 shrink-0">
+            {/* Top Search Bar */}
+            <div className="px-4 py-3 bg-white border-b border-zinc-200/80 shrink-0">
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" size={14} />
                 <input
@@ -5042,49 +5165,21 @@ export default function PosPage() {
                   )}
                 </div>
               </div>
-
-              {/* Category Tab Bar with Full Mouse Wheel Scroll */}
-              <div
-                id="takeaway-category-scroll"
-                onWheel={(e) => {
-                  if (e.deltaY !== 0) {
-                    e.currentTarget.scrollLeft += e.deltaY;
-                  }
-                }}
-                className="flex items-center gap-2 overflow-x-auto pb-2 slim-scrollbar scroll-smooth"
-                style={{ scrollbarWidth: "none" }}
-              >
-                {drawerCategories.map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    ref={(el) => {
-                      if (selectedDrawerCat === cat && el) {
-                        el.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-                      }
-                    }}
-                    onClick={() => setSelectedDrawerCat(cat)}
-                    className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition-all shrink-0 cursor-pointer whitespace-nowrap select-none ${
-                      selectedDrawerCat === cat
-                        ? "bg-[#E46254] text-white shadow-xs shadow-[#E46254]/25 scale-[1.02]"
-                        : "bg-white hover:bg-[#E46254]/10 text-zinc-700 hover:text-[#E46254] border border-zinc-200/80 hover:border-[#E46254]/30 shadow-2xs"
-                    }`}
-                  >
-                    {cat === "ALL" ? "All Items" : cat}
-                  </button>
-                ))}
-              </div>
             </div>
 
-            {/* High-Speed Food Catalog Grid */}
-            <div className="flex-1 overflow-y-auto p-4 slim-scrollbar">
-              {filteredCatalog.length === 0 ? (
-                <div className="h-48 flex flex-col items-center justify-center text-zinc-400 text-center">
-                  <UtensilsCrossed size={20} className="mb-2 opacity-50" />
-                  <p className="text-xs font-medium">No dishes found matching search</p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
+            {/* Category Rail (Left) + High-Speed 3-Column Food Catalog Grid (Right) */}
+            <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
+              {renderCatalogCategoryMobileStrip("takeaway-category-scroll")}
+              {renderCatalogCategorySidebar()}
+
+              <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 slim-scrollbar">
+                {filteredCatalog.length === 0 ? (
+                  <div className="h-48 flex flex-col items-center justify-center text-zinc-400 text-center">
+                    <UtensilsCrossed size={20} className="mb-2 opacity-50" />
+                    <p className="text-xs font-medium">No dishes found matching search</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   {filteredCatalog.map((dish) => {
                     const hasPortions = Boolean(
                       dish.variantsConfig?.hasPortions &&
@@ -5101,14 +5196,19 @@ export default function PosPage() {
                     return (
                       <div
                         key={dish.id}
-                        className={`rounded-2xl p-3 border transition-all flex flex-col justify-between group shadow-2xs ${
+                        onClick={() => {
+                          if (!hasPortions) handleIncrementDish(dish);
+                        }}
+                        className={`rounded-2xl p-3.5 border transition-all flex flex-col justify-between group shadow-2xs ${
+                          !hasPortions ? "cursor-pointer active:scale-[0.985]" : ""
+                        } ${
                           totalSelectedQty > 0
                             ? "bg-white border-[#E46254]/50 shadow-sm shadow-[#E46254]/10 ring-1 ring-[#E46254]/25"
                             : "bg-white border-zinc-200/70 hover:border-[#E46254]/30 hover:shadow-md"
                         }`}
                       >
-                        {/* Card Header: Veg dot + Clean Name with Ellipsis & Short Code */}
-                        <div className="flex items-start gap-1.5 mb-2">
+                        {/* Card Header: Veg dot + Clean Title & Optional Short Code */}
+                        <div className="flex items-start gap-2 mb-2.5">
                           <span
                             className={`mt-1 w-2.5 h-2.5 rounded-sm border-[1.5px] shrink-0 ${
                               dish.is_veg
@@ -5119,20 +5219,24 @@ export default function PosPage() {
                           <div className="flex-1 min-w-0">
                             <span
                               title={dish.name}
-                              className="font-bold text-[11.5px] text-zinc-900 group-hover:text-[#E46254] transition-colors leading-snug line-clamp-2 break-words"
+                              className="font-semibold text-[13px] text-zinc-900 group-hover:text-[#E46254] transition-colors leading-snug line-clamp-2 break-words block"
                             >
                               {dish.name}
                             </span>
-                            <div className="flex items-center gap-1.5 mt-0.5">
-                              <span className="text-[10px] text-zinc-400 font-medium truncate">
-                                {dish.category}
-                              </span>
-                              {shortMeta && (
-                                <span className="text-[9.5px] font-mono font-bold text-zinc-400 bg-zinc-100 px-1 rounded shrink-0">
-                                  #{shortMeta.indexNum}·{shortMeta.code}
-                                </span>
-                              )}
-                            </div>
+                            {(selectedDrawerCat === "ALL" || shortMeta) && (
+                              <div className="flex items-center gap-1.5 mt-1">
+                                {selectedDrawerCat === "ALL" && (
+                                  <span className="text-[10.5px] text-zinc-400 font-medium truncate">
+                                    {dish.category}
+                                  </span>
+                                )}
+                                {shortMeta && (
+                                  <span className="text-[10px] font-mono font-semibold text-zinc-400 bg-zinc-100 px-1.5 py-0.2 rounded shrink-0">
+                                    #{shortMeta.indexNum}·{shortMeta.code}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -5146,10 +5250,10 @@ export default function PosPage() {
                                     key={portion.name || pIdx}
                                     type="button"
                                     onClick={() => handleQuickAddPortion(dish, portion)}
-                                    className="py-1 px-1.5 rounded-xl bg-white hover:bg-[#E46254] hover:text-white text-zinc-800 text-[10px] font-bold border border-zinc-200/80 transition-colors flex items-center justify-between cursor-pointer shadow-2xs"
+                                    className="py-1.5 px-2 rounded-xl bg-white hover:bg-[#E46254] hover:text-white text-zinc-800 text-[10.5px] font-bold border border-zinc-200/80 transition-colors flex items-center justify-between cursor-pointer shadow-2xs"
                                   >
                                     <span className="truncate">{portion.name}</span>
-                                    <span className="font-mono text-[10px] ml-1">₹{portion.price}</span>
+                                    <span className="font-mono text-[10.5px] ml-1">₹{portion.price}</span>
                                   </button>
                                 ))}
                               </div>
@@ -5167,7 +5271,7 @@ export default function PosPage() {
                           ) : (
                             /* Standard Dish with Single Price */
                             <div className="flex items-center justify-between gap-1">
-                              <span className="font-mono font-black text-sm text-zinc-900 tracking-tight">
+                              <span className="font-mono font-bold text-[14.5px] text-zinc-900 tracking-tight tabular-nums">
                                 ₹{dish.base_price}
                               </span>
 
@@ -5175,7 +5279,10 @@ export default function PosPage() {
                                 {hasAddons && (
                                   <button
                                     type="button"
-                                    onClick={() => handleOpenCustomizer(dish)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleOpenCustomizer(dish);
+                                    }}
                                     className="px-1.5 py-0.5 rounded-lg bg-zinc-100/80 hover:bg-zinc-200 text-zinc-600 text-[10px] font-bold cursor-pointer transition-colors"
                                     title="Customise addons"
                                   >
@@ -5215,7 +5322,10 @@ export default function PosPage() {
                                 ) : (
                                   <button
                                     type="button"
-                                    onClick={() => handleIncrementDish(dish)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleIncrementDish(dish);
+                                    }}
                                     className="h-7 px-2.5 rounded-xl bg-[#E46254]/10 hover:bg-[#E46254] text-[#E46254] hover:text-white border border-[#E46254]/25 hover:border-[#E46254] flex items-center justify-center gap-1 font-bold text-xs transition-all cursor-pointer shadow-2xs active:scale-95"
                                     title="Add to Ticket"
                                   >
@@ -5232,11 +5342,12 @@ export default function PosPage() {
                   })}
                 </div>
               )}
+              </div>
             </div>
           </div>
 
-          {/* ── RIGHT PANEL (38%): Takeaway Counter Ticket & Billing ── */}
-          <div className="w-full lg:w-[38%] flex flex-col bg-white overflow-hidden shadow-sm">
+          {/* ── RIGHT PANEL (36%): Takeaway Counter Ticket & Billing ── */}
+          <div className="w-full lg:w-[36%] flex flex-col bg-white overflow-hidden shadow-sm">
             
             {/* Right Panel Header: Clean Token / Queue Header + Hold + Clear */}
             <div className="p-2.5 bg-white border-b border-zinc-200/80 space-y-2 shrink-0">
@@ -5674,49 +5785,95 @@ export default function PosPage() {
                     </div>
                   </div>
 
-                  {/* Popdown Discount Slider */}
+                  {/* Popdown Discount & Promo Code Drawer */}
                   {takeawayShowDiscount && (
-                    <div className="p-2.5 bg-zinc-50/70 rounded-xl border border-zinc-100 flex items-center justify-between gap-2 animate-in fade-in duration-150">
-                      <div className="flex items-center gap-1">
-                        {[5, 10, 15, 20].map((pct) => (
-                          <button
-                            key={pct}
-                            type="button"
-                            onClick={() => {
-                              setTakeawayDiscountPercent(takeawayDiscountPercent === pct ? 0 : pct);
-                              setTakeawayDiscountRupees("");
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
-                              takeawayDiscountPercent === pct && !takeawayDiscountRupees
-                                ? "bg-[#E46254] text-white border-[#E46254]"
-                                : "bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-100"
-                            }`}
-                          >
-                            {pct}%
-                          </button>
-                        ))}
+                    <div className="p-2.5 bg-zinc-50/70 rounded-xl border border-zinc-100 space-y-2 animate-in fade-in duration-150">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1">
+                          {[5, 10, 15, 20].map((pct) => (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => {
+                                setTakeawayAppliedPromo("");
+                                setTakeawayDiscountPercent(takeawayDiscountPercent === pct ? 0 : pct);
+                                setTakeawayDiscountRupees("");
+                              }}
+                              className={`px-2 py-0.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                                !takeawayAppliedPromo && takeawayDiscountPercent === pct && !takeawayDiscountRupees
+                                  ? "bg-[#E46254] text-white border-[#E46254]"
+                                  : "bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-100"
+                              }`}
+                            >
+                              {pct}%
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="number"
+                          placeholder="₹ Flat"
+                          value={takeawayDiscountRupees}
+                          onChange={(e) => {
+                            setTakeawayAppliedPromo("");
+                            setTakeawayDiscountRupees(e.target.value);
+                            setTakeawayDiscountPercent(0);
+                          }}
+                          className="w-20 px-2 py-0.5 bg-white border border-zinc-200 rounded-lg text-xs font-mono font-bold outline-none focus:border-[#E46254]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTakeawayShowDiscount(false);
+                            setTakeawayDiscountPercent(0);
+                            setTakeawayDiscountRupees("");
+                            setTakeawayAppliedPromo("");
+                          }}
+                          className="text-[10px] text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                        >
+                          Reset
+                        </button>
                       </div>
-                      <input
-                        type="number"
-                        placeholder="₹ Flat"
-                        value={takeawayDiscountRupees}
-                        onChange={(e) => {
-                          setTakeawayDiscountRupees(e.target.value);
-                          setTakeawayDiscountPercent(0);
-                        }}
-                        className="w-20 px-2 py-0.5 bg-white border border-zinc-200 rounded-lg text-xs font-mono font-bold outline-none focus:border-[#E46254]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTakeawayShowDiscount(false);
-                          setTakeawayDiscountPercent(0);
-                          setTakeawayDiscountRupees("");
-                        }}
-                        className="text-[10px] text-zinc-400 hover:text-zinc-700 cursor-pointer"
-                      >
-                        Reset
-                      </button>
+
+                      {promotionsConfig.couponsEnabled && promotionsConfig.coupons.some((c) => c.active) && (
+                        <div className="pt-1.5 border-t border-zinc-200/60 flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Codes:</span>
+                          {promotionsConfig.coupons
+                            .filter((c) => c.active)
+                            .map((cp) => {
+                              const evalRes = evaluateCouponDiscount(cp, takeawaySubtotal);
+                              const isApplied = takeawayAppliedPromo === cp.code;
+                              return (
+                                <button
+                                  key={cp.id}
+                                  type="button"
+                                  disabled={!evalRes.valid}
+                                  onClick={() => {
+                                    if (isApplied) {
+                                      setTakeawayAppliedPromo("");
+                                      setTakeawayDiscountRupees("");
+                                    } else {
+                                      setTakeawayAppliedPromo(cp.code);
+                                      setTakeawayDiscountPercent(0);
+                                      setTakeawayDiscountRupees(String(evalRes.discountAmount));
+                                    }
+                                  }}
+                                  title={
+                                    evalRes.valid
+                                      ? `${cp.code}: -₹${evalRes.discountAmount}`
+                                      : evalRes.reason
+                                  }
+                                  className={`px-2 py-0.5 rounded-lg text-[10.5px] font-mono font-bold border transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                    isApplied
+                                      ? "bg-zinc-900 text-white border-zinc-900"
+                                      : "bg-white text-zinc-700 border-zinc-200 hover:border-[#E46254]/50"
+                                  }`}
+                                >
+                                  {cp.code} · {cp.discountType === "PERCENT" ? `${cp.discountValue}%` : `₹${cp.discountValue}`}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -6448,16 +6605,16 @@ export default function PosPage() {
             </div>
           </div>
 
-          {/* 2. Command Station Body: ITEMS/MENU ON LEFT (63%), TICKET ON RIGHT (37%) */}
+          {/* 2. Command Station Body: ITEMS/MENU ON LEFT (64%), TICKET ON RIGHT (36%) */}
           <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
             
-            {/* ── LEFT PANEL (63%): High-Speed Menu Catalog ── */}
-            <div className="w-full lg:w-[63%] flex flex-col border-r border-zinc-100 bg-zinc-50/40 overflow-hidden">
+            {/* ── LEFT PANEL (64%): High-Speed Menu Catalog ── */}
+            <div className="w-full lg:w-[64%] flex flex-col border-r border-zinc-200/80 bg-[#FAF8F7] overflow-hidden">
               
-              {/* Top Search Bar & Category Tabs */}
-              <div className="bg-white/95 backdrop-blur-2xl border-b border-zinc-100 shrink-0">
+              {/* Top Search Bar + Veg Toggle */}
+              <div className="bg-white border-b border-zinc-200/80 shrink-0">
                 {/* Search Row + Veg Filter Toggle */}
-                <div className="px-4 pt-3.5 pb-2 flex items-center gap-2">
+                <div className="px-4 py-3 flex items-center gap-2">
                   <div className="relative flex-1">
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" size={13} />
                     <input
@@ -6506,51 +6663,21 @@ export default function PosPage() {
                     <span>Veg Only</span>
                   </button>
                 </div>
-
-                {/* Category Bar with Full Mouse Wheel Scroll + Left/Right Chevron Controls */}
-                <div className="relative px-4 pb-3">
-                  <div
-                    id="dinein-category-scroll"
-                    onWheel={(e) => {
-                      if (e.deltaY !== 0) {
-                        e.currentTarget.scrollLeft += e.deltaY;
-                      }
-                    }}
-                    className="flex items-center gap-2 overflow-x-auto slim-scrollbar scroll-smooth"
-                    style={{ scrollbarWidth: "none" }}
-                  >
-                    {drawerCategories.map((cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        ref={(el) => {
-                          if (selectedDrawerCat === cat && el) {
-                            el.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-                          }
-                        }}
-                        onClick={() => setSelectedDrawerCat(cat)}
-                        className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition-all shrink-0 cursor-pointer whitespace-nowrap select-none ${
-                          selectedDrawerCat === cat
-                            ? "bg-[#E46254] text-white shadow-xs shadow-[#E46254]/25 scale-[1.02]"
-                            : "bg-white hover:bg-[#E46254]/10 text-zinc-700 hover:text-[#E46254] border border-zinc-200/80 hover:border-[#E46254]/30 shadow-2xs"
-                        }`}
-                      >
-                        {cat === "ALL" ? "All Items" : cat}
-                      </button>
-                    ))}
-                  </div>
-                </div>
               </div>
 
-              {/* High-Speed Food Catalog Grid */}
-              <div className="flex-1 overflow-y-auto p-4 slim-scrollbar">
-                {filteredCatalog.length === 0 ? (
-                  <div className="h-48 flex flex-col items-center justify-center text-zinc-400 text-center">
-                    <UtensilsCrossed size={20} className="mb-2 opacity-50" />
-                    <p className="text-xs font-medium">No dishes found matching search</p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
+              {/* Category Rail (Left) + High-Speed 3-Column Food Catalog Grid (Right) */}
+              <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
+                {renderCatalogCategoryMobileStrip("dinein-category-scroll")}
+                {renderCatalogCategorySidebar()}
+
+                <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 slim-scrollbar">
+                  {filteredCatalog.length === 0 ? (
+                    <div className="h-48 flex flex-col items-center justify-center text-zinc-400 text-center">
+                      <UtensilsCrossed size={20} className="mb-2 opacity-50" />
+                      <p className="text-xs font-medium">No dishes found matching search</p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                     {filteredCatalog.map((dish) => {
                       const hasPortions = Boolean(
                         dish.variantsConfig?.hasPortions &&
@@ -6568,14 +6695,19 @@ export default function PosPage() {
                       return (
                         <div
                           key={dish.id}
-                          className={`rounded-2xl p-3 border transition-all flex flex-col justify-between group shadow-2xs ${
+                          onClick={() => {
+                            if (!hasPortions) handleIncrementDish(dish);
+                          }}
+                          className={`rounded-2xl p-3.5 border transition-all flex flex-col justify-between group shadow-2xs ${
+                            !hasPortions ? "cursor-pointer active:scale-[0.985]" : ""
+                          } ${
                             totalSelectedQty > 0
                               ? "bg-white border-[#E46254]/50 shadow-sm shadow-[#E46254]/10 ring-1 ring-[#E46254]/25"
                               : "bg-white border-zinc-200/70 hover:border-[#E46254]/30 hover:shadow-md"
                           }`}
                         >
-                          {/* Card Header: Veg dot + Clean Name with Ellipsis & Short Code */}
-                          <div className="flex items-start gap-1.5 mb-2">
+                          {/* Card Header: Veg dot + Clean Title & Optional Short Code */}
+                          <div className="flex items-start gap-2 mb-2.5">
                             <span
                               className={`mt-1 w-2.5 h-2.5 rounded-sm border-[1.5px] shrink-0 ${
                                 dish.is_veg
@@ -6586,20 +6718,24 @@ export default function PosPage() {
                             <div className="flex-1 min-w-0">
                               <span
                                 title={dish.name}
-                                className="font-bold text-[11.5px] text-zinc-900 group-hover:text-[#E46254] transition-colors leading-snug line-clamp-2 break-words"
+                                className="font-semibold text-[13px] text-zinc-900 group-hover:text-[#E46254] transition-colors leading-snug line-clamp-2 break-words block"
                               >
                                 {dish.name}
                               </span>
-                              <div className="flex items-center gap-1.5 mt-0.5">
-                                <span className="text-[10px] text-zinc-400 font-medium truncate">
-                                  {dish.category}
-                                </span>
-                                {shortMeta && (
-                                  <span className="text-[9.5px] font-mono font-bold text-zinc-400 bg-zinc-100 px-1 rounded shrink-0">
-                                    #{shortMeta.indexNum}·{shortMeta.code}
-                                  </span>
-                                )}
-                              </div>
+                              {(selectedDrawerCat === "ALL" || shortMeta) && (
+                                <div className="flex items-center gap-1.5 mt-1">
+                                  {selectedDrawerCat === "ALL" && (
+                                    <span className="text-[10.5px] text-zinc-400 font-medium truncate">
+                                      {dish.category}
+                                    </span>
+                                  )}
+                                  {shortMeta && (
+                                    <span className="text-[10px] font-mono font-semibold text-zinc-400 bg-zinc-100 px-1.5 py-0.2 rounded shrink-0">
+                                      #{shortMeta.indexNum}·{shortMeta.code}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           </div>
 
@@ -6613,10 +6749,10 @@ export default function PosPage() {
                                       key={portion.name || pIdx}
                                       type="button"
                                       onClick={() => handleQuickAddPortion(dish, portion)}
-                                      className="py-1 px-1.5 rounded-xl bg-white hover:bg-[#E46254] hover:text-white text-zinc-800 text-[10px] font-bold border border-zinc-200/80 transition-colors flex items-center justify-between cursor-pointer shadow-2xs"
+                                      className="py-1.5 px-2 rounded-xl bg-white hover:bg-[#E46254] hover:text-white text-zinc-800 text-[10.5px] font-bold border border-zinc-200/80 transition-colors flex items-center justify-between cursor-pointer shadow-2xs"
                                     >
                                       <span className="truncate">{portion.name}</span>
-                                      <span className="font-mono text-[10px] ml-1">₹{portion.price}</span>
+                                      <span className="font-mono text-[10.5px] ml-1">₹{portion.price}</span>
                                     </button>
                                   ))}
                                 </div>
@@ -6634,7 +6770,7 @@ export default function PosPage() {
                             ) : (
                               /* Standard Dish with Single Price */
                               <div className="flex items-center justify-between gap-1">
-                                <span className="font-mono font-black text-sm text-zinc-900 tracking-tight">
+                                <span className="font-mono font-bold text-[14.5px] text-zinc-900 tracking-tight tabular-nums">
                                   ₹{dish.base_price}
                                 </span>
 
@@ -6642,7 +6778,10 @@ export default function PosPage() {
                                   {hasAddons && (
                                     <button
                                       type="button"
-                                      onClick={() => handleOpenCustomizer(dish)}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleOpenCustomizer(dish);
+                                      }}
                                       className="px-1.5 py-0.5 rounded-lg bg-zinc-100/80 hover:bg-zinc-200 text-zinc-600 text-[10px] font-bold cursor-pointer transition-colors"
                                       title="Customise addons"
                                     >
@@ -6682,7 +6821,10 @@ export default function PosPage() {
                                   ) : (
                                     <button
                                       type="button"
-                                      onClick={() => handleIncrementDish(dish)}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleIncrementDish(dish);
+                                      }}
                                       className="h-7 px-2.5 rounded-xl bg-[#E46254]/10 hover:bg-[#E46254] text-[#E46254] hover:text-white border border-[#E46254]/25 hover:border-[#E46254] flex items-center justify-center gap-1 font-bold text-xs transition-all cursor-pointer shadow-2xs active:scale-95"
                                       title="Add to Ticket"
                                     >
@@ -6699,11 +6841,12 @@ export default function PosPage() {
                     })}
                   </div>
                 )}
+                </div>
               </div>
             </div>
 
-            {/* ── RIGHT PANEL (37%): Table Ticket, Unfired Batch, Rounds & Payment / Settle Button ── */}
-            <div className="w-full lg:w-[37%] flex flex-col bg-white border-l border-zinc-100 overflow-hidden">
+            {/* ── RIGHT PANEL (36%): Table Ticket, Unfired Batch, Rounds & Payment / Settle Button ── */}
+            <div className="w-full lg:w-[36%] flex flex-col bg-white border-l border-zinc-100 overflow-hidden">
               <div className="flex-1 overflow-y-auto p-4 space-y-3.5 slim-scrollbar">
                 
                 {/* Header status bar */}
@@ -7124,6 +7267,7 @@ export default function PosPage() {
                                 setIsComplimentaryNC(false);
                                 setDiscountPercent(0);
                                 setCustomDiscountRupees("");
+                                setDineInAppliedPromo("");
                                 setShowDiscountControls(false);
                               }}
                               className="text-[10px] text-zinc-400 hover:text-rose-600 ml-0.5 cursor-pointer"
@@ -7185,11 +7329,12 @@ export default function PosPage() {
                               type="button"
                               onClick={() => {
                                 setIsComplimentaryNC(false);
+                                setDineInAppliedPromo("");
                                 setDiscountPercent(pct);
                                 setCustomDiscountRupees("");
                               }}
                               className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
-                                !isComplimentaryNC && discountPercent === pct && !customDiscountRupees
+                                !isComplimentaryNC && !dineInAppliedPromo && discountPercent === pct && !customDiscountRupees
                                   ? "bg-[#E46254] text-white border-[#E46254]"
                                   : "bg-white text-zinc-700 border-zinc-200 hover:border-[#E46254]/40"
                               }`}
@@ -7203,6 +7348,7 @@ export default function PosPage() {
                             value={customDiscountRupees}
                             onChange={(e) => {
                               setIsComplimentaryNC(false);
+                              setDineInAppliedPromo("");
                               setCustomDiscountRupees(e.target.value);
                               setDiscountPercent(0);
                             }}
@@ -7212,6 +7358,7 @@ export default function PosPage() {
                             type="button"
                             onClick={() => {
                               setIsComplimentaryNC((v) => !v);
+                              setDineInAppliedPromo("");
                               setDiscountPercent(0);
                               setCustomDiscountRupees("");
                             }}
@@ -7225,6 +7372,48 @@ export default function PosPage() {
                             100% NC
                           </button>
                         </div>
+
+                        {promotionsConfig.couponsEnabled && promotionsConfig.coupons.some((c) => c.active) && (
+                          <div className="pt-1.5 border-t border-zinc-200/60 flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Promo Codes:</span>
+                            {promotionsConfig.coupons
+                              .filter((c) => c.active)
+                              .map((cp) => {
+                                const evalRes = evaluateCouponDiscount(cp, subtotal);
+                                const isApplied = dineInAppliedPromo === cp.code;
+                                return (
+                                  <button
+                                    key={cp.id}
+                                    type="button"
+                                    disabled={!evalRes.valid}
+                                    onClick={() => {
+                                      setIsComplimentaryNC(false);
+                                      if (isApplied) {
+                                        setDineInAppliedPromo("");
+                                        setCustomDiscountRupees("");
+                                      } else {
+                                        setDineInAppliedPromo(cp.code);
+                                        setDiscountPercent(0);
+                                        setCustomDiscountRupees(String(evalRes.discountAmount));
+                                      }
+                                    }}
+                                    title={
+                                      evalRes.valid
+                                        ? `${cp.code}: -₹${evalRes.discountAmount}`
+                                        : evalRes.reason
+                                    }
+                                    className={`px-2 py-0.5 rounded-lg text-[10.5px] font-mono font-bold border transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                      isApplied
+                                        ? "bg-zinc-900 text-white border-zinc-900"
+                                        : "bg-white text-zinc-700 border-zinc-200 hover:border-[#E46254]/50"
+                                    }`}
+                                  >
+                                    {cp.code} · {cp.discountType === "PERCENT" ? `${cp.discountValue}%` : `₹${cp.discountValue}`}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        )}
                       </div>
                     )}
 

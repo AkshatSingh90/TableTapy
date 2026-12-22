@@ -25,6 +25,15 @@ export default function SignupPage() {
     setConfirmationMessage("");
     setIsLoading(true);
 
+    // Clear any prior logged-in session & cached restaurant ID before creating a new account
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("tabletapy_restaurant_id");
+      localStorage.removeItem("tabletapy_last_active_restaurant_id");
+      localStorage.removeItem("tabletapy_admin_rest_id");
+      localStorage.removeItem("tabletapy_pos_terminal_uid");
+    }
+    await supabase.auth.signOut().catch(() => {});
+
     const { data, error: authError } = await supabase.auth.signUp({
       email: email.trim(),
       password,

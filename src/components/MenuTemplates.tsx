@@ -26,7 +26,8 @@ import {
   CheckCircle2,
   ExternalLink,
   Loader2,
-  Users
+  Users,
+  Gift
 } from "lucide-react";
 
 import { 
@@ -39,6 +40,11 @@ import {
 import { TaxSettings, DEFAULT_TAX_SETTINGS, calculateBillTaxes } from "@/utils/tax";
 import { isDarkColor, getAdaptiveThemeTokens } from "@/utils/colorExtractor";
 import { extractBackgroundImageUrl, getOptimizedImageUrl } from "@/utils/imagekitUpload";
+import {
+  sanitizePromotionsConfig,
+  evaluateCouponDiscount,
+  formatPromoTag,
+} from "@/utils/promotionsEngine";
 
 export function DishBadgePill({ 
   badge, 
@@ -776,23 +782,11 @@ export function MenuTemplate({
 
       {/* ── MENU ITEMS (Grouped with Section Headers in ALL view, clean single list when filtered) ── */}
       {(() => {
-        const isEligibleCategory = (cat: string) => {
-          const c = (cat || '').toUpperCase();
-          return c.includes('DRINK') || c.includes('BEVERAGE') || c.includes('SNACK') || c.includes('APPETIZER') || c.includes('STARTER') || c.includes('CHAI') || c.includes('COFFEE');
-        };
-        const isHappyHourActive = happyHourInfo?.isActive;
-
         const renderDishCard = (item: MenuItem, showCategoryLabel: boolean) => {
           const qty = getItemQuantity(item.id);
           const isGrid = layoutMode === 'grid';
-          const isItemHappyHour = isHappyHourActive && isEligibleCategory(item.category);
-          const effectivePrice = isItemHappyHour
-            ? Math.round(item.basePrice * (1 - (happyHourInfo?.discountPct || 20) / 100))
-            : item.basePrice;
-
-          const itemWithPromo = isItemHappyHour
-            ? { ...item, basePrice: effectivePrice, originalPrice: item.basePrice }
-            : item;
+          const effectivePrice = item.basePrice;
+          const itemWithPromo = item;
 
           const subMetaText = showCategoryLabel
             ? item.category
@@ -829,9 +823,6 @@ export function MenuTemplate({
                       <span className={`font-black text-sm sm:text-base tracking-tight font-mono ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
                         ₹{effectivePrice.toFixed(0)}
                       </span>
-                      {isItemHappyHour && (
-                        <span className="text-[10px] text-zinc-400 line-through font-mono">₹{item.basePrice.toFixed(0)}</span>
-                      )}
                     </div>
 
                     {qty === 0 ? (
@@ -900,9 +891,6 @@ export function MenuTemplate({
                     <span className={`font-black text-sm sm:text-base tracking-tight font-mono ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
                       ₹{effectivePrice.toFixed(0)}
                     </span>
-                    {isItemHappyHour && (
-                      <span className="text-[10px] text-zinc-400 line-through font-mono">₹{item.basePrice.toFixed(0)}</span>
-                    )}
                   </div>
 
                   {qty === 0 ? (
@@ -1496,6 +1484,7 @@ export function CartSheet({
   savedCustomerName = '',
   savedCustomerPhone = '',
   promotionsConfig,
+  menuItems = [],
   restaurantId,
   restaurantName,
   tableNo,
@@ -1516,6 +1505,10 @@ export function CartSheet({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const submittingLockRef = useRef<boolean>(false);
   const [showNoteInput, setShowNoteInput] = useState<boolean>(false);
+  const [showPromoBox, setShowPromoBox] = useState<boolean>(false);
+  const [promoCodeInput, setPromoCodeInput] = useState<string>('');
+  const [appliedPromoCode, setAppliedPromoCode] = useState<string>('');
+  const [promoError, setPromoError] = useState<string | null>(null);
 
   useEffect(() => {
     if (savedCustomerName) setName(savedCustomerName);
@@ -1554,14 +1547,68 @@ export function CartSheet({
       if (!savedCustomerPhone) setPhone('');
       setNote('');
       setInputError(null);
+      setPromoError(null);
     }, 300);
   };
 
+  const promoCfg = sanitizePromotionsConfig(promotionsConfig);
+
   // Cart Value Booster: Evaluated across the total dining table spend!
   const totalTableSpend = (runningTableSubtotal || 0) + subtotal;
-  const boosterMinSpend = promotionsConfig?.cartBoosterMinSpend || 1000;
-  const boosterEligible = promotionsConfig?.cartBoosterEnabled && (totalTableSpend >= boosterMinSpend);
-  const boosterDiscount = boosterEligible ? (promotionsConfig?.cartBoosterDiscount || 100) : 0;
+  const boosterMinSpend = promoCfg.cartBoosterMinSpend || 1000;
+  const boosterEligible = promoCfg.cartBoosterEnabled && totalTableSpend >= boosterMinSpend;
+  const isFreeItemBooster = promoCfg.cartBoosterType === 'FREE_ITEM' && Boolean(promoCfg.cartBoosterFreeItemName);
+  const boosterDiscount = boosterEligible && !isFreeItemBooster ? (promoCfg.cartBoosterDiscount || 100) : 0;
+
+  const freeRewardCartId = `free_reward_${promoCfg.cartBoosterFreeItemId || 'item'}`;
+  const isFreeRewardInCart = (cart || []).some(
+    (c: any) => c?.isFreeReward || c?.item?.isFreeReward || c?.item?.id === freeRewardCartId
+  );
+
+  // Eligible 1-tap upsells not already in cart
+  const availableUpsells = promoCfg.upsellsEnabled
+    ? (promoCfg.upsells || []).filter((u) => {
+        if (!u.active) return false;
+        if (totalTableSpend < (u.minCartSpend || 0)) return false;
+        const alreadyInCart = (cart || []).some(
+          (c: any) =>
+            c?.item?.id === u.menuItemId ||
+            String(c?.item?.name || '').toLowerCase() === u.menuItemName.toLowerCase()
+        );
+        return !alreadyInCart;
+      })
+    : [];
+
+  // Optional Promo Code evaluation on this round's subtotal
+  const matchedPromoObj =
+    promoCfg.couponsEnabled && appliedPromoCode
+      ? promoCfg.coupons.find((c) => c.code.toUpperCase() === appliedPromoCode.toUpperCase())
+      : undefined;
+  const promoEval = matchedPromoObj
+    ? evaluateCouponDiscount(matchedPromoObj, subtotal)
+    : { valid: false, discountAmount: 0 };
+  const activePromoDiscount = promoEval.valid ? promoEval.discountAmount : 0;
+
+  const handleApplyPromoCode = () => {
+    const clean = promoCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (!clean) {
+      setPromoError('Enter a promo code.');
+      return;
+    }
+    const found = promoCfg.coupons.find((c) => c.code.toUpperCase() === clean);
+    if (!found) {
+      setPromoError(`Code "${clean}" not found.`);
+      return;
+    }
+    const res = evaluateCouponDiscount(found, subtotal);
+    if (!res.valid) {
+      setPromoError(res.reason || 'Code not eligible for this order.');
+      return;
+    }
+    setAppliedPromoCode(found.code);
+    setPromoError(null);
+    triggerHaptic();
+  };
 
   // Calculate bill taxes dynamically using the taxSettings configuration
   const effectiveTaxSettings: TaxSettings = taxSettings || {
@@ -1574,6 +1621,7 @@ export function CartSheet({
 
   const cartBillCalc = calculateBillTaxes({
     subtotal,
+    discountAmount: activePromoDiscount,
     isDineIn: true,
     settings: effectiveTaxSettings,
   });
@@ -1622,10 +1670,22 @@ export function CartSheet({
           payMethod: businessType === 'HOTEL' ? payMethod : 'PAY_AT_END',
           coinsRedeemed: 0,
           coinsEarned: 0,
-          boosterDiscount
+          boosterDiscount,
+          boosterTag:
+            boosterEligible && !isFreeItemBooster
+              ? `[BOOSTER:FLAT:-₹${promoCfg.cartBoosterDiscount || 100}]`
+              : '',
+          promoDiscount: activePromoDiscount,
+          promoTag:
+            activePromoDiscount > 0 && appliedPromoCode
+              ? formatPromoTag(appliedPromoCode, activePromoDiscount)
+              : '',
         });
 
         if (orderSuccess) {
+          setAppliedPromoCode('');
+          setPromoCodeInput('');
+          setShowPromoBox(false);
           if (!skipClearOnPlaceSuccess) {
             onClearCart();
           }
@@ -1745,6 +1805,62 @@ export function CartSheet({
                 ))}
               </div>
 
+              {/* 1-TAP CART UPSELLS (OWNER-CONFIGURED PAIRINGS) */}
+              {availableUpsells.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                    Complete your meal
+                  </p>
+                  <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-1">
+                    {availableUpsells.map((up) => (
+                      <div
+                        key={up.id}
+                        className="shrink-0 w-[205px] p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 flex flex-col justify-between gap-2"
+                      >
+                        <div>
+                          <p className="text-xs font-bold text-zinc-900 line-clamp-1">{up.menuItemName}</p>
+                          {up.tagline && (
+                            <p className="text-[10.5px] text-zinc-500 line-clamp-1 mt-0.5">{up.tagline}</p>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="text-xs font-mono font-bold text-zinc-950">₹{up.offerPrice}</span>
+                            {up.originalPrice > up.offerPrice && (
+                              <span className="text-[10px] font-mono line-through text-zinc-400">₹{up.originalPrice}</span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic();
+                              if (onUpdateQuantity) {
+                                const catalogMatch = (menuItems || []).find((m: any) => m.id === up.menuItemId);
+                                onUpdateQuantity(
+                                  {
+                                    ...(catalogMatch || {}),
+                                    id: up.menuItemId || up.id,
+                                    name: up.menuItemName,
+                                    basePrice: up.offerPrice,
+                                    category: catalogMatch?.category || 'Upsell',
+                                    _isUpsell: true,
+                                  },
+                                  1
+                                );
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold text-white cursor-pointer active:scale-95 transition-transform"
+                            style={{ backgroundColor: primaryColor || '#E46254' }}
+                          >
+                            + Add
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* DINE FIRST, PAY LATER BADGE */}
               <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-3 text-zinc-900">
                 <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
@@ -1758,35 +1874,78 @@ export function CartSheet({
                 </div>
               </div>
 
-              {/* CART PRIVILEGE (HIGHLIGHTED LUXURY VIP CARD) */}
-              {promotionsConfig?.cartBoosterEnabled && (
+              {/* CART PRIVILEGE (FLAT OFF OR FREE DISH UNLOCK) */}
+              {promoCfg.cartBoosterEnabled && (
                 <div className="p-4 rounded-2xl bg-gradient-to-br from-zinc-950 via-zinc-900 to-zinc-950 text-white shadow-md border border-white/10 relative overflow-hidden">
                   <div className="absolute top-0 right-0 w-32 h-32 bg-amber-400/10 rounded-full blur-2xl pointer-events-none" />
                   
                   {boosterEligible ? (
-                    <div className="flex items-center justify-between text-xs relative z-10">
-                      <div className="flex items-center gap-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs relative z-10">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <div className="w-7 h-7 rounded-full bg-amber-400/20 text-amber-300 flex items-center justify-center shrink-0">
-                          <Check size={14} strokeWidth={3} />
+                          {isFreeItemBooster ? <Gift size={14} /> : <Check size={14} strokeWidth={3} />}
                         </div>
-                        <div>
-                          <span className="block font-black text-sm text-amber-300 tracking-tight">VIP Privilege Unlocked!</span>
-                          <span className="text-[11px] text-zinc-300 font-medium">Flat ₹{promotionsConfig.cartBoosterDiscount || 100} privilege applied to final table bill</span>
+                        <div className="min-w-0">
+                          <span className="block font-black text-sm text-amber-300 tracking-tight truncate">
+                            {isFreeItemBooster
+                              ? `Free ${promoCfg.cartBoosterFreeItemName} Unlocked!`
+                              : 'VIP Privilege Unlocked!'}
+                          </span>
+                          <span className="text-[11px] text-zinc-300 font-medium block truncate">
+                            {isFreeItemBooster
+                              ? `Complimentary gift worth ₹${promoCfg.cartBoosterFreeItemValue || 0}`
+                              : `Flat ₹${promoCfg.cartBoosterDiscount || 100} privilege applied to final table bill`}
+                          </span>
                         </div>
                       </div>
-                      <span className="text-xs font-black uppercase tracking-wider text-amber-300 bg-amber-400/15 border border-amber-400/30 px-2.5 py-1 rounded-full font-mono shrink-0">
-                        -₹{promotionsConfig.cartBoosterDiscount || 100}
-                      </span>
+                      {isFreeItemBooster ? (
+                        isFreeRewardInCart ? (
+                          <span className="text-[11px] font-bold text-emerald-300 bg-emerald-500/20 border border-emerald-400/30 px-2.5 py-1 rounded-full shrink-0">
+                            Claimed ✓
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic();
+                              if (onUpdateQuantity) {
+                                onUpdateQuantity(
+                                  {
+                                    id: freeRewardCartId,
+                                    name: `${promoCfg.cartBoosterFreeItemName} (Free Reward)`,
+                                    basePrice: 0,
+                                    category: 'Reward',
+                                    isFreeReward: true,
+                                  },
+                                  1
+                                );
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-full bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black text-[11px] cursor-pointer shrink-0 transition-colors"
+                          >
+                            + Claim ₹0
+                          </button>
+                        )
+                      ) : (
+                        <span className="text-xs font-black uppercase tracking-wider text-amber-300 bg-amber-400/15 border border-amber-400/30 px-2.5 py-1 rounded-full font-mono shrink-0">
+                          -₹{promoCfg.cartBoosterDiscount || 100}
+                        </span>
+                      )}
                     </div>
                   ) : (
                     <div className="relative z-10 space-y-2.5">
-                      <div className="flex justify-between items-center text-xs">
-                        <span className="font-bold tracking-tight text-amber-300 flex items-center gap-1.5">
+                      <div className="flex justify-between items-center text-xs gap-2">
+                        <span className="font-bold tracking-tight text-amber-300 flex items-center gap-1.5 shrink-0">
                           <Sparkles size={13} className="text-amber-400" />
                           <span>Cart Privilege</span>
                         </span>
-                        <span className="font-mono text-zinc-300 text-[11px]">
-                          Add <span className="font-bold text-amber-300 font-mono">₹{Math.max(0, boosterMinSpend - totalTableSpend).toFixed(0)}</span> more for <span className="font-bold text-white font-mono">Flat ₹{promotionsConfig.cartBoosterDiscount || 100} OFF</span>
+                        <span className="font-mono text-zinc-300 text-[11px] text-right">
+                          Add <span className="font-bold text-amber-300 font-mono">₹{Math.max(0, boosterMinSpend - totalTableSpend).toFixed(0)}</span> more for{' '}
+                          <span className="font-bold text-white font-mono">
+                            {isFreeItemBooster
+                              ? `FREE ${promoCfg.cartBoosterFreeItemName}`
+                              : `Flat ₹${promoCfg.cartBoosterDiscount || 100} OFF`}
+                          </span>
                         </span>
                       </div>
                       <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
@@ -1795,6 +1954,74 @@ export function CartSheet({
                           style={{ width: `${Math.min(100, (totalTableSpend / boosterMinSpend) * 100)}%` }}
                         />
                       </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* QUIET OPTIONAL PROMO CODE INPUT */}
+              {promoCfg.couponsEnabled && promoCfg.coupons.some((c) => c.active) && (
+                <div className="space-y-2">
+                  {activePromoDiscount > 0 && appliedPromoCode ? (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200/80 flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-2">
+                        <Tag size={13} className="text-emerald-700" />
+                        <span className="font-mono font-bold text-emerald-900">{appliedPromoCode}</span>
+                        <span className="text-emerald-700 font-semibold">-₹{activePromoDiscount} applied</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAppliedPromoCode('');
+                          setPromoCodeInput('');
+                          setPromoError(null);
+                        }}
+                        className="text-[11px] font-semibold text-zinc-500 hover:text-zinc-900 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ) : !showPromoBox ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowPromoBox(true)}
+                      className="text-xs font-semibold text-zinc-500 hover:text-zinc-900 flex items-center gap-1.5 cursor-pointer py-0.5"
+                    >
+                      <Tag size={13} className="text-zinc-400" />
+                      <span>Have a promo code? Apply</span>
+                    </button>
+                  ) : (
+                    <div className="p-2.5 rounded-xl bg-zinc-50 border border-zinc-200/80 space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={promoCodeInput}
+                          onChange={(e) => {
+                            setPromoCodeInput(e.target.value.toUpperCase());
+                            setPromoError(null);
+                          }}
+                          placeholder="Enter code (e.g. WELCOME10)"
+                          className="flex-1 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs font-mono font-bold uppercase outline-none focus:border-zinc-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyPromoCode}
+                          className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Apply
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPromoBox(false);
+                            setPromoError(null);
+                          }}
+                          className="p-1 text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                      {promoError && <p className="text-[11px] font-semibold text-rose-600">{promoError}</p>}
                     </div>
                   )}
                 </div>

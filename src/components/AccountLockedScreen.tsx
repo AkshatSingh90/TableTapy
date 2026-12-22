@@ -9,6 +9,7 @@ interface AccountLockedScreenProps {
   restaurantName?: string;
   gate: AccountGateInfo;
   onSignOut?: () => void;
+  isFounder?: boolean;
   contextLabel?: string;
 }
 
@@ -16,6 +17,7 @@ export function AccountLockedScreen({
   restaurantName,
   gate,
   onSignOut,
+  isFounder = false,
   contextLabel = "Admin & POS Access",
 }: AccountLockedScreenProps) {
   const isExpired = gate.status === "EXPIRED";
@@ -80,6 +82,15 @@ export function AccountLockedScreen({
         </div>
 
         <div className="mt-6 space-y-2.5">
+          {isFounder && (
+            <Link
+              href="/founder"
+              className="w-full py-3 px-4 rounded-xl bg-zinc-900 hover:bg-black text-white text-[13.5px] font-semibold flex items-center justify-center gap-2 transition-colors shadow-sm"
+            >
+              <ShieldAlert size={16} />
+              <span>Open Founder Console</span>
+            </Link>
+          )}
           <a
             href={waHref}
             target="_blank"

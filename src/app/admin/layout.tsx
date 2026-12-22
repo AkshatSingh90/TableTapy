@@ -18,6 +18,7 @@ import {
   QrCode,
   Settings,
   ShieldCheck,
+  Sparkles,
   Users,
   UtensilsCrossed,
   X,
@@ -110,9 +111,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   const handleSignOut = async () => {
     if (typeof window !== "undefined") {
+      localStorage.removeItem("tabletapy_restaurant_id");
+      localStorage.removeItem("tabletapy_last_active_restaurant_id");
       localStorage.removeItem("tabletapy_admin_rest_id");
+      localStorage.removeItem("tabletapy_pos_terminal_uid");
     }
-    await supabase.auth.signOut();
+    await supabase.auth.signOut().catch(() => {});
     router.push("/login");
     router.refresh();
   };
@@ -123,6 +127,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         restaurantName={restaurant?.name}
         gate={accountGate}
         onSignOut={handleSignOut}
+        isFounder={isFounderEmail(userEmail)}
         contextLabel="Owner Admin Portal"
       />
     );
@@ -140,6 +145,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       title: "OPERATIONS",
       items: [
         { name: "Menu & Pricing", href: "/admin/menu", icon: UtensilsCrossed },
+        { name: "Menu Designer", href: "/designer_app", icon: Sparkles },
         { name: "Tables & QRs", href: "/admin/tables", icon: QrCode },
         { name: "Staff & PINs", href: "/admin/staff", icon: Users },
       ],

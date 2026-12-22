@@ -190,11 +190,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [pathname]);
 
-  // Reset menu search on route change
+  // Reset menu search on route change or child clear event
   useEffect(() => {
     if (pathname !== "/dashboard/menu") {
       setMenuSearch("");
     }
+    const handleReset = () => setMenuSearch("");
+    window.addEventListener("menu_search_reset", handleReset);
+    return () => window.removeEventListener("menu_search_reset", handleReset);
   }, [pathname]);
 
   // Close drawer on route change
@@ -463,7 +466,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             items: [
               { name: "Guest Catalog", href: "/dashboard/menu", icon: Menu },
               { name: "Rooms & QR", href: "/dashboard/locations", icon: QrCode },
-              { name: "Menu Designer", href: "/designer_app", icon: Sparkles },
             ],
           },
           {
@@ -488,7 +490,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               { name: "Staffs", href: "/dashboard/staffs", icon: Users },
               { name: "Table Orders", href: "/dashboard/locations", icon: QrCode },
               { name: "Menu Availability", href: "/dashboard/menu", icon: Menu },
-              { name: "Menu Designer", href: "/designer_app", icon: Sparkles },
             ],
           },
           {
@@ -716,7 +717,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             <button
               type="button"
               onClick={handleOpenAddDish}
-              className="px-3 sm:px-3.5 py-1.5 bg-gradient-to-r from-[#E46254] via-[#ea580c] to-[#C2410C] hover:brightness-110 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-[#E46254]/30 transition-all active:scale-95 cursor-pointer shrink-0"
+              className="px-3 sm:px-3.5 py-1.5 bg-[#E46254] hover:bg-[#d55345] text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-all active:scale-95 cursor-pointer shrink-0"
             >
               <Plus size={14} strokeWidth={2.5} />
               <span className="hidden sm:inline">Add Dish</span>
@@ -887,7 +888,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       {/* Main Content Area */}
       <main
         className={`flex-1 min-h-0 relative w-full ${
-          pathname === "/dashboard/pos" ? "overflow-hidden bg-[#FAFAFA] " : "overflow-y-auto bg-[#FAFAFA] "
+          pathname === "/dashboard/pos" || pathname === "/dashboard/menu"
+            ? "overflow-hidden bg-[#FAFAFA] "
+            : "overflow-y-auto bg-[#FAFAFA] "
         }`}
       >
         {children}

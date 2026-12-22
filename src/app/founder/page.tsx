@@ -206,8 +206,14 @@ export default function FounderConsolePage() {
   };
 
   const handleSignOut = async () => {
-    await supabase.auth.signOut();
-    router.push("/login");
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("tabletapy_restaurant_id");
+      localStorage.removeItem("tabletapy_last_active_restaurant_id");
+      localStorage.removeItem("tabletapy_admin_rest_id");
+      localStorage.removeItem("tabletapy_pos_terminal_uid");
+    }
+    await supabase.auth.signOut().catch(() => {});
+    router.push("/login?next=/founder");
   };
 
   if (authChecking) {

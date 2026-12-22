@@ -30,6 +30,11 @@ import {
 import { createClient } from "@/utils/supabase/client";
 import { extractSessionId } from "@/utils/orderSession";
 import { TaxSettings, DEFAULT_TAX_SETTINGS, calculateBillTaxes } from "@/utils/tax";
+import {
+  sanitizePromotionsConfig,
+  evaluateCoinsEarned,
+  extractPromoTagFromNote,
+} from "@/utils/promotionsEngine";
 
 interface OrderItem {
   item: {
@@ -180,6 +185,39 @@ export function DigitalBillModal({
   // TableTapy Loyalty Coins State
   const [userCoinsBalance, setUserCoinsBalance] = useState<number>(0);
   const [redeemCoins, setRedeemCoins] = useState<boolean>(false);
+  const [isRecentComebackGuest, setIsRecentComebackGuest] = useState<boolean>(false);
+
+  const promoCfg = sanitizePromotionsConfig(promotionsConfig);
+
+  // Check comeback repeat visit eligibility when comebackBonusEnabled is active
+  useEffect(() => {
+    if (!promoCfg.comebackBonusEnabled || !restaurantId || !cleanPhone || cleanPhone.length !== 10) {
+      setIsRecentComebackGuest(false);
+      return;
+    }
+    let mounted = true;
+    const cutoffIso = new Date(
+      Date.now() - (promoCfg.comebackDaysWindow || 7) * 24 * 60 * 60 * 1000
+    ).toISOString();
+    (async () => {
+      try {
+        const { data } = await supabase
+          .from('orders')
+          .select('id')
+          .eq('restaurant_id', restaurantId)
+          .eq('customer_phone', cleanPhone)
+          .eq('payment_status', 'PAID')
+          .gte('created_at', cutoffIso)
+          .limit(1);
+        if (mounted) setIsRecentComebackGuest(Boolean(data && data.length > 0));
+      } catch {
+        if (mounted) setIsRecentComebackGuest(false);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [promoCfg.comebackBonusEnabled, promoCfg.comebackDaysWindow, restaurantId, cleanPhone, supabase]);
 
   // Synchronize customer coins balance strictly when 10 digits and loyalty campaign is active
   useEffect(() => {
@@ -247,19 +285,40 @@ export function DigitalBillModal({
     return sum + (itemsTotal > 0 ? itemsTotal : Number(o.total) || 0);
   }, 0);
 
-  // Cart Booster / Cart Privilege: APPLIED ON TOTAL TABLE BILL!
-  const boosterEligible = promotionsConfig?.cartBoosterEnabled && (rawSubtotal >= (promotionsConfig?.cartBoosterMinSpend || 1000));
-  const boosterDiscount = boosterEligible ? (promotionsConfig?.cartBoosterDiscount || 100) : 0;
+  // Cart Booster / Cart Privilege: APPLIED ON TOTAL TABLE BILL (Flat Off only; Free Dish is already a ₹0 item)
+  const isFreeItemBooster = promoCfg.cartBoosterType === 'FREE_ITEM' && Boolean(promoCfg.cartBoosterFreeItemName);
+  const boosterEligible =
+    promoCfg.cartBoosterEnabled && !isFreeItemBooster && rawSubtotal >= (promoCfg.cartBoosterMinSpend || 1000);
+  const boosterDiscount = boosterEligible ? (promoCfg.cartBoosterDiscount || 100) : 0;
 
-  // TableTapy Coins Calculation: Redeemable on ANY order, capped at owner's chosen max cap X
-  const loyaltyActive = promotionsConfig?.loyaltyEnabled === true;
-  const maxCap = promotionsConfig?.maxCoinsPerOrder ?? 100;
-  const netSpendBeforeCoins = Math.max(0, rawSubtotal - boosterDiscount);
-  const maxCoinsRedeemable = Math.min(userCoinsBalance, maxCap, Math.floor(netSpendBeforeCoins));
-  const coinsDiscount = (redeemCoins && maxCoinsRedeemable > 0) ? (maxCoinsRedeemable * (promotionsConfig?.coinValueInRupees || 1.0)) : 0;
+  // Sum any promo code discounts attached on rounds in this dining session
+  const roundPromoInfo = orders.reduce(
+    (acc, o) => {
+      const parsed = extractPromoTagFromNote(o.note);
+      if (parsed) {
+        acc.amount += parsed.discountAmount;
+        if (!acc.code) acc.code = parsed.code;
+      }
+      return acc;
+    },
+    { amount: 0, code: '' }
+  );
+  const roundPromoDiscount = Math.min(rawSubtotal, roundPromoInfo.amount);
+
+  // TableTapy Coins Calculation: Respects owner's minOrderToRedeem + maxCoinsPerOrder + coinValueInRupees
+  const loyaltyActive = promoCfg.loyaltyEnabled === true;
+  const maxCap = promoCfg.maxCoinsPerOrder ?? 100;
+  const meetsMinRedeemOrder = rawSubtotal >= (promoCfg.minOrderToRedeem || 0);
+  const coinValue = promoCfg.coinValueInRupees || 1.0;
+  const netSpendBeforeCoins = Math.max(0, rawSubtotal - boosterDiscount - roundPromoDiscount);
+  const maxCoinsRedeemable = meetsMinRedeemOrder
+    ? Math.min(userCoinsBalance, maxCap, Math.floor(netSpendBeforeCoins / coinValue))
+    : 0;
+  const coinsDiscount =
+    redeemCoins && maxCoinsRedeemable > 0 ? Number((maxCoinsRedeemable * coinValue).toFixed(2)) : 0;
 
   // Total discounts applied on food subtotal
-  const totalDiscount = boosterDiscount + coinsDiscount;
+  const totalDiscount = boosterDiscount + roundPromoDiscount + coinsDiscount;
 
   // Dynamic GST & Service Charge Calculation via central tax engine
   const effectiveTaxSettings: TaxSettings = taxSettings || {
@@ -285,13 +344,9 @@ export function DigitalBillModal({
   const isComposition = billTaxCalc.isComposition;
   const isInclusive = billTaxCalc.isInclusive;
 
-  // TableTapy Coins Earned on this dining session
-  const coinsEarned = (() => {
-    if (!loyaltyActive || !promotionsConfig?.milestones || promotionsConfig.milestones.length === 0) return 0;
-    const sorted = [...promotionsConfig.milestones].sort((a: any, b: any) => b.minSpend - a.minSpend);
-    const matched = sorted.find((m: any) => rawSubtotal >= m.minSpend);
-    return matched ? (matched.coinsEarned || 0) : 0;
-  })();
+  // TableTapy Coins Earned on this dining session (includes weekday multiplier & comeback bonus)
+  const coinsEval = evaluateCoinsEarned(rawSubtotal, promoCfg, { isRecentComebackGuest });
+  const coinsEarned = coinsEval.totalCoins;
 
   // Remaining coins after redemption + newly earned coins
   const totalCoinsLeft = Math.max(0, userCoinsBalance - ((redeemCoins && maxCoinsRedeemable > 0) ? maxCoinsRedeemable : 0)) + (loyaltyActive ? coinsEarned : 0);
@@ -955,8 +1010,15 @@ export function DigitalBillModal({
 
                   {activeBoosterDiscount > 0 && (
                     <div className="flex justify-between items-center text-emerald-700 font-semibold">
-                      <span>Privilege Discount (₹{promotionsConfig?.cartBoosterMinSpend || 1000}+)</span>
+                      <span>Privilege Discount (₹{promoCfg.cartBoosterMinSpend || 1000}+)</span>
                       <span className="tabular-nums font-mono">-₹{activeBoosterDiscount.toFixed(2)}</span>
+                    </div>
+                  )}
+
+                  {roundPromoDiscount > 0 && (
+                    <div className="flex justify-between items-center text-emerald-700 font-semibold">
+                      <span>Promo Code{roundPromoInfo.code ? ` (${roundPromoInfo.code})` : ''}</span>
+                      <span className="tabular-nums font-mono">-₹{roundPromoDiscount.toFixed(2)}</span>
                     </div>
                   )}
 

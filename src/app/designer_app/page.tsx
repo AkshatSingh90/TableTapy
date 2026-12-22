@@ -342,8 +342,8 @@ export default function StudioDesignerPage() {
       {/* HEADER */}
       <header className="h-14 border-b border-black/20 bg-[#252525] flex items-center justify-between px-5 shrink-0 z-50">
         <div className="flex items-center gap-4">
-          <Link href="/dashboard" className="flex items-center gap-2 text-zinc-400 hover:text-white transition-colors text-sm font-medium">
-            <ChevronLeft size={16} /> Dashboard
+          <Link href="/admin" className="flex items-center gap-2 text-zinc-400 hover:text-white transition-colors text-sm font-medium">
+            <ChevronLeft size={16} /> Admin
           </Link>
           <div className="h-4 w-px bg-white/10" />
           <span className="text-sm font-bold text-white flex items-center gap-2">
@@ -366,7 +366,7 @@ export default function StudioDesignerPage() {
           
           {/* 1. BRAND IDENTITY */}
           <div className="p-6 border-b border-zinc-800/80 relative">
-            <Link href="/dashboard/menu" className="absolute top-4 right-4 text-[10px] uppercase font-bold text-blue-400 hover:text-blue-300 bg-blue-500/10 px-3 py-1.5 rounded-full transition-colors flex items-center gap-1">
+            <Link href="/admin/menu" className="absolute top-4 right-4 text-[10px] uppercase font-bold text-blue-400 hover:text-blue-300 bg-blue-500/10 px-3 py-1.5 rounded-full transition-colors flex items-center gap-1">
                Manage Menu Items
             </Link>
 

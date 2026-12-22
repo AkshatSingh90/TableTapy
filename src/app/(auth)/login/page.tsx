@@ -143,10 +143,17 @@ export default function LoginPage() {
     }
 
     const signedInRestId = data?.user?.user_metadata?.restaurant_id || "";
-    if (signedInRestId && typeof window !== "undefined") {
-      localStorage.setItem("tabletapy_restaurant_id", signedInRestId);
-      localStorage.setItem("tabletapy_last_active_restaurant_id", signedInRestId);
-      localStorage.setItem("tabletapy_admin_rest_id", signedInRestId);
+    if (typeof window !== "undefined") {
+      if (signedInRestId) {
+        localStorage.setItem("tabletapy_restaurant_id", signedInRestId);
+        localStorage.setItem("tabletapy_last_active_restaurant_id", signedInRestId);
+        localStorage.setItem("tabletapy_admin_rest_id", signedInRestId);
+      } else {
+        localStorage.removeItem("tabletapy_restaurant_id");
+        localStorage.removeItem("tabletapy_last_active_restaurant_id");
+        localStorage.removeItem("tabletapy_admin_rest_id");
+        localStorage.removeItem("tabletapy_pos_terminal_uid");
+      }
     }
 
     const urlParams = new URLSearchParams(window.location.search);

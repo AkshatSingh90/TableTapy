@@ -54,6 +54,12 @@ import {
 
 } from "@/utils/tax";
 import { SyncBus } from "@/utils/syncBus";
+import {
+  PromotionsConfig,
+  DEFAULT_PROMOTIONS_CONFIG,
+  sanitizePromotionsConfig,
+  parsePromotionsFromBgImage,
+} from "@/utils/promotionsEngine";
 import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 import {
   CollaborativeCartEntry,
@@ -93,192 +99,6 @@ function removeSessionCookie(name: string) {
     document.cookie = `${encodeURIComponent(name)}=; path=/; max-age=0; SameSite=Lax`;
   } catch {}
 }
-
-
-
-interface LoyaltyMilestone {
-
-  id: string;
-
-  minSpend: number;
-
-  coinsEarned: number;
-
-}
-
-
-
-interface PromotionsConfig {
-
-  loyaltyEnabled: boolean;
-
-  coinValueInRupees: number;
-
-  milestones: LoyaltyMilestone[];
-
-  minOrderToRedeem: number;
-
-  maxCoinsPerOrder: number;
-
-  happyHourEnabled: boolean;
-
-  happyHourDiscountPct: number;
-
-  happyHourStartTime: string;
-
-  happyHourEndTime: string;
-
-  happyHourDays: string[];
-
-  cartBoosterEnabled: boolean;
-
-  cartBoosterMinSpend: number;
-
-  cartBoosterDiscount: number;
-
-}
-
-
-
-const DEFAULT_PROMOTIONS_CONFIG: PromotionsConfig = {
-
-  loyaltyEnabled: true,
-
-  coinValueInRupees: 1.0,
-
-  milestones: [
-
-    { id: "m-1", minSpend: 200, coinsEarned: 2 },
-
-    { id: "m-2", minSpend: 400, coinsEarned: 6 },
-
-    { id: "m-3", minSpend: 800, coinsEarned: 12 },
-
-    { id: "m-4", minSpend: 1500, coinsEarned: 25 },
-
-  ],
-
-  minOrderToRedeem: 800,
-
-  maxCoinsPerOrder: 100,
-
-  happyHourEnabled: true,
-
-  happyHourDiscountPct: 20,
-
-  happyHourStartTime: "15:30",
-
-  happyHourEndTime: "18:30",
-
-  happyHourDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
-
-  cartBoosterEnabled: true,
-
-  cartBoosterMinSpend: 1000,
-
-  cartBoosterDiscount: 100,
-
-};
-
-
-
-function formatTime12h(timeStr: string): string {
-
-  if (!timeStr) return "";
-
-  const parts = timeStr.split(":");
-
-  const h = parseInt(parts[0] || "0", 10);
-
-  const m = parseInt(parts[1] || "0", 10);
-
-  const period = h >= 12 ? "PM" : "AM";
-
-  const hours12 = h % 12 || 12;
-
-  const minutes = m < 10 ? `0${m}` : `${m}`;
-
-  return `${hours12}:${minutes} ${period}`;
-
-}
-
-
-
-function getHappyHourStatus(config: PromotionsConfig) {
-
-  if (!config || !config.happyHourEnabled) {
-
-    return {
-
-      isEnabled: false,
-
-      isActive: false,
-
-      discountPct: 0,
-
-      startTimeDisplay: "",
-
-      endTimeDisplay: "",
-
-      isTodayScheduled: false,
-
-      days: [] as string[]
-
-    };
-
-  }
-
-
-
-  const now = new Date();
-
-  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-  const currentDay = dayNames[now.getDay()];
-
-  const isTodayScheduled = !config.happyHourDays || config.happyHourDays.length === 0 || config.happyHourDays.includes(currentDay);
-
-
-
-  const [startH, startM] = (config.happyHourStartTime || "15:30").split(":").map(Number);
-
-  const [endH, endM] = (config.happyHourEndTime || "18:30").split(":").map(Number);
-
-
-
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
-
-  const startMinutes = (startH || 0) * 60 + (startM || 0);
-
-  const endMinutes = (endH || 0) * 60 + (endM || 0);
-
-
-
-  const isActive = isTodayScheduled && currentMinutes >= startMinutes && currentMinutes <= endMinutes;
-
-
-
-  return {
-
-    isEnabled: true,
-
-    isActive,
-
-    discountPct: config.happyHourDiscountPct || 20,
-
-    startTimeDisplay: formatTime12h(config.happyHourStartTime || "15:30"),
-
-    endTimeDisplay: formatTime12h(config.happyHourEndTime || "18:30"),
-
-    isTodayScheduled,
-
-    days: config.happyHourDays || []
-
-  };
-
-}
-
-
 
 function buildSettlementSnapshot(
 
@@ -501,14 +321,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
   const [dishBadges, setDishBadges] = useState<Record<string, string>>({});
 
   const [customerCoinsBalance, setCustomerCoinsBalance] = useState<number>(0);
-
-
-
-  const happyHourInfo = useMemo(() => {
-
-    return getHappyHourStatus(promotionsConfig);
-
-  }, [promotionsConfig]);
 
   
 
@@ -2896,17 +2708,21 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-          // Load Saved Promotions Config
+          // Load Saved Promotions Config (cloud bg_image first so customer phones receive owner rules)
 
-          let loadedConfig = DEFAULT_PROMOTIONS_CONFIG;
+          let loadedConfig = parsePromotionsFromBgImage(rest.bg_image);
 
           try {
 
-            const savedPromo = localStorage.getItem(`tabletapy_promotions_config_${rest.id}`);
+            if (!rest.bg_image || !String(rest.bg_image).includes("promotionsConfig")) {
 
-            if (savedPromo) {
+              const savedPromo = localStorage.getItem(`tabletapy_promotions_config_${rest.id}`);
 
-              loadedConfig = { ...DEFAULT_PROMOTIONS_CONFIG, ...JSON.parse(savedPromo) };
+              if (savedPromo) {
+
+                loadedConfig = sanitizePromotionsConfig(JSON.parse(savedPromo));
+
+              }
 
             }
 
@@ -3094,7 +2910,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         try {
 
-          setPromotionsConfig({ ...DEFAULT_PROMOTIONS_CONFIG, ...JSON.parse(e.newValue) });
+          setPromotionsConfig(sanitizePromotionsConfig(JSON.parse(e.newValue)));
 
         } catch {}
 
@@ -4007,10 +3823,13 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         : noteWithSession;
 
       const cartSubtotal = currentCart.reduce((acc, c) => acc + Number(c.price || 0), 0);
+      const promoDiscount = Math.max(0, Number(checkoutData?.promoDiscount || 0));
 
       const cartBillCalc = calculateBillTaxes({
 
         subtotal: cartSubtotal,
+
+        discountAmount: promoDiscount,
 
         isDineIn: true,
 
@@ -4030,21 +3849,43 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         restaurantConfig.qrOrderMode === 'OPEN_STAFF_APPROVAL' &&
         (approvalScope === 'EVERY_ORDER' || !hasVerifiedActiveSession);
 
-      const orderStatus = isApprovalMode ? 'NEW' : 'PREPARING';
-
       const finalNote = isApprovalMode
 
         ? `${finalNoteWithPin} [QR_PENDING_APPROVAL]`.trim()
 
         : finalNoteWithPin;
 
+      const upsellNames = Array.from(
+        new Set(
+          currentCart
+            .filter((c: any) => Boolean(c?._isUpsell || c?.item?._isUpsell))
+            .map((c: any) => String(c?.item?.name || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const freeRewardItems = currentCart
+        .filter((c: any) => Boolean(c?.isFreeReward || c?.item?.isFreeReward))
+        .map((c: any) => String(c?.item?.name || '').trim())
+        .filter(Boolean);
+
+      const extraPromoParts = [
+        checkoutData?.promoTag ? String(checkoutData.promoTag) : '',
+        checkoutData?.boosterTag ? String(checkoutData.boosterTag) : '',
+        ...upsellNames.map((n: string) => `[UPSELL:${n}]`),
+        ...freeRewardItems.map((n: string) => `[FREE_REWARD:${n}]`),
+      ].filter(Boolean);
+
+      const noteWithPromos = [finalNote, ...extraPromoParts].filter(Boolean).join(' ').trim();
+
+      const orderStatus = isApprovalMode ? 'NEW' : 'PREPARING';
+
       const locId = locationIdRef.current || locationId;
 
       const finalNoteWithTid = locId
 
-        ? `${finalNote} [tid:${locId}]`.trim()
+        ? `${noteWithPromos} [tid:${locId}]`.trim()
 
-        : finalNote;
+        : noteWithPromos;
 
       // Primary-key idempotency (`id = activeBatchId`): concurrent clicks on 2 devices collide atomically in Postgres (23505)
 
@@ -4447,8 +4288,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
     onSelectItem: setSelectedItem,
 
     promotionsConfig,
-
-    happyHourInfo,
 
     customerCoins: { balance: customerCoinsBalance },
 
@@ -5002,6 +4841,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         savedCustomerPhone={customerPhone || tableOrders[0]?.customer_phone || ''}
 
         promotionsConfig={promotionsConfig}
+
+        menuItems={items}
 
         restaurantId={restData?.id}
 

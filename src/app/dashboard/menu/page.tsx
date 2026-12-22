@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
-import { Search, Plus, ArrowLeft, Loader2, X, Edit2, Pencil, Trash2, ChefHat, Check, Layers, Filter, ImagePlus } from "lucide-react";
+import { Search, Plus, ArrowLeft, Loader2, X, Edit2, Pencil, Trash2, ChefHat, Check, Layers, Filter, ImagePlus, LayoutGrid, List, RotateCcw } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { LocalCache } from "@/utils/localCache";
 import { LocalSqliteStore, getCanonicalRestaurantId, LocalMenuItem, generateUUID } from "@/lib/localSqliteStore";
@@ -61,6 +61,12 @@ export default function MenuManagerPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('ALL');
   const [dietaryFilter, setDietaryFilter] = useState<'ALL' | 'VEG' | 'NON_VEG'>('ALL');
+  const [stockFilter, setStockFilter] = useState<'ALL' | 'AVAILABLE' | 'OUT_OF_STOCK'>('ALL');
+  const [viewMode, setViewMode] = useState<'GRID' | 'LIST'>('GRID');
+  const [bulkUndoState, setBulkUndoState] = useState<{
+    label: string;
+    prevStates: Array<{ id: string; wasAvailable: boolean }>;
+  } | null>(null);
   const [isAddingMode, setIsAddingMode] = useState(false);
   const [selectedItem, setSelectedItem] = useState<MenuItem | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
@@ -73,8 +79,14 @@ export default function MenuManagerPage() {
   const [isCustomCategory, setIsCustomCategory] = useState(false);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
 
-  // Sync Search & Add modal from top header events
+  // Sync Search & Add modal from top header events + restore preferred view mode
   useEffect(() => {
+    try {
+      const savedView = localStorage.getItem('tabletapy_menu_view_mode');
+      if (savedView === 'LIST' || savedView === 'GRID') {
+        setViewMode(savedView);
+      }
+    } catch {}
     const handleSearch = (e: any) => {
       setSearchQuery(e.detail || '');
     };
@@ -88,6 +100,19 @@ export default function MenuManagerPage() {
       window.removeEventListener('menu_open_add_modal', handleOpenAdd);
     };
   }, []);
+
+  useEffect(() => {
+    if (!bulkUndoState) return;
+    const timer = setTimeout(() => setBulkUndoState(null), 6500);
+    return () => clearTimeout(timer);
+  }, [bulkUndoState]);
+
+  const handleSetViewMode = (mode: 'GRID' | 'LIST') => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem('tabletapy_menu_view_mode', mode);
+    } catch {}
+  };
 
   // Form State
   const defaultForm = { name: '', category: 'Main Course', subcategory: '', base_price: '', description: '', image_url: '', is_veg: true, badge: null as ("CHEF_SIGNATURE" | "BESTSELLER" | "SPECIAL" | "MUST_TRY" | null) };
@@ -447,141 +472,135 @@ export default function MenuManagerPage() {
     }).format(amount);
   };
 
-  const toggleAvailability = async (item: MenuItem, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const newStatus = !item.is_available;
-    // 1. 0ms instant local SQLite update
+  const syncItemAvailabilityChanges = async (
+    changes: Array<{ id: string; is_available: boolean }>
+  ) => {
+    if (changes.length === 0) return;
+
+    // 1. Instant local SQLite + React + Cache update
     if (restaurantId) {
-      await LocalSqliteStore.updateMenuItem({ id: item.id, restaurant_id: restaurantId, is_available: newStatus });
+      await Promise.all(
+        changes.map((c) =>
+          LocalSqliteStore.updateMenuItem({
+            id: c.id,
+            restaurant_id: restaurantId,
+            is_available: c.is_available,
+          })
+        )
+      );
     }
-    setMenuItems(prev => {
-      const updated = prev.map(i => i.id === item.id ? { ...i, is_available: newStatus } : i);
+
+    const changeMap = new Map(changes.map((c) => [c.id, c.is_available]));
+    setMenuItems((prev) => {
+      const updated = prev.map((item) =>
+        changeMap.has(item.id)
+          ? { ...item, is_available: changeMap.get(item.id)! }
+          : item
+      );
       if (restaurantId) {
         LocalCache.set(LocalCache.makeKey('menu_catalog', restaurantId), updated);
       }
       return updated;
     });
-    if (selectedItem?.id === item.id) setSelectedItem({ ...selectedItem, is_available: newStatus });
-    
-    // 2. Broadcast instant cross-tab sync
-    if (restaurantId) {
-      SyncBus.emit("MENU_UPDATED", restaurantId, { id: item.id, is_available: newStatus });
+
+    if (selectedItem && changeMap.has(selectedItem.id)) {
+      setSelectedItem({ ...selectedItem, is_available: changeMap.get(selectedItem.id)! });
     }
 
-    // 3. Cloud update with offline fallback
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      if (restaurantId) {
+    // 2. Broadcast cross-tab sync
+    if (restaurantId) {
+      if (changes.length === 1) {
+        SyncBus.emit('MENU_UPDATED', restaurantId, {
+          id: changes[0].id,
+          is_available: changes[0].is_available,
+        });
+      } else {
+        SyncBus.emit('MENU_UPDATED', restaurantId, {
+          ids: changes.map((c) => c.id),
+        });
+      }
+    }
+
+    // 3. Cloud sync with offline queue fallback (grouped by target boolean for batch speed)
+    const queueAllOffline = async () => {
+      if (!restaurantId) return;
+      for (const c of changes) {
         await LocalSqliteStore.queueMutation({
-          id: 'mut_' + Date.now(),
+          id: 'mut_' + Date.now() + '_' + c.id.slice(0, 4),
           restaurant_id: restaurantId,
           entity: 'MENU_ITEM',
           action: 'UPDATE',
-          payload: { id: item.id, is_available: newStatus },
-          created_at: new Date().toISOString()
-        });
+          payload: { id: c.id, is_available: c.is_available },
+          created_at: new Date().toISOString(),
+        }).catch(() => {});
       }
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await queueAllOffline();
       OfflineSyncEngine.triggerSync();
-    } else {
-      try {
-        const { error } = await supabase.from('menu_items_v2').update({ is_available: newStatus }).eq('id', item.id);
-        if (error && restaurantId) {
-          await LocalSqliteStore.queueMutation({
-            id: 'mut_' + Date.now(),
-            restaurant_id: restaurantId,
-            entity: 'MENU_ITEM',
-            action: 'UPDATE',
-            payload: { id: item.id, is_available: newStatus },
-            created_at: new Date().toISOString()
-          });
-        }
-      } catch (netErr) {
-        if (restaurantId) {
-          await LocalSqliteStore.queueMutation({
-            id: 'mut_' + Date.now(),
-            restaurant_id: restaurantId,
-            entity: 'MENU_ITEM',
-            action: 'UPDATE',
-            payload: { id: item.id, is_available: newStatus },
-            created_at: new Date().toISOString()
-          }).catch(() => {});
-        }
-      } finally {
-        OfflineSyncEngine.triggerSync();
+      return;
+    }
+
+    try {
+      const enableIds = changes.filter((c) => c.is_available).map((c) => c.id);
+      const disableIds = changes.filter((c) => !c.is_available).map((c) => c.id);
+      let hasErr = false;
+      if (enableIds.length > 0) {
+        const { error } = await supabase
+          .from('menu_items_v2')
+          .update({ is_available: true })
+          .in('id', enableIds);
+        if (error) hasErr = true;
       }
+      if (disableIds.length > 0) {
+        const { error } = await supabase
+          .from('menu_items_v2')
+          .update({ is_available: false })
+          .in('id', disableIds);
+        if (error) hasErr = true;
+      }
+      if (hasErr) await queueAllOffline();
+    } catch {
+      await queueAllOffline();
+    } finally {
+      OfflineSyncEngine.triggerSync();
     }
   };
 
-  const toggleCategoryAvailability = async (itemsToToggle: MenuItem[]) => {
-    const anyAvailable = itemsToToggle.some(i => i.is_available);
-    const newStatus = !anyAvailable;
-    const ids = itemsToToggle.map(i => i.id);
+  const toggleAvailability = async (item: MenuItem, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    await syncItemAvailabilityChanges([{ id: item.id, is_available: !item.is_available }]);
+  };
 
-    // 1. 0ms local SQLite update
-    if (restaurantId) {
-      for (const id of ids) {
-        await LocalSqliteStore.updateMenuItem({ id, restaurant_id: restaurantId, is_available: newStatus });
-      }
-    }
-    setMenuItems(prev => {
-      const updated = prev.map(i => ids.includes(i.id) ? { ...i, is_available: newStatus } : i);
-      if (restaurantId) {
-        LocalCache.set(LocalCache.makeKey('menu_catalog', restaurantId), updated);
-      }
-      return updated;
+  const toggleCategoryAvailability = async (
+    itemsToToggle: MenuItem[],
+    explicitStatus?: boolean,
+    actionLabel?: string
+  ) => {
+    if (itemsToToggle.length === 0) return;
+    const allAvailable = itemsToToggle.every((i) => i.is_available);
+    const newStatus = explicitStatus !== undefined ? explicitStatus : !allAvailable;
+    const prevStates = itemsToToggle.map((i) => ({ id: i.id, wasAvailable: i.is_available }));
+    const changes = itemsToToggle.map((i) => ({ id: i.id, is_available: newStatus }));
+
+    setBulkUndoState({
+      label:
+        actionLabel ||
+        `${newStatus ? 'Enabled' : 'Disabled'} ${itemsToToggle.length} ${itemsToToggle.length === 1 ? 'dish' : 'dishes'}`,
+      prevStates,
     });
 
-    // 2. Broadcast instant cross-tab sync
-    if (restaurantId) {
-      SyncBus.emit("MENU_UPDATED", restaurantId, { ids, is_available: newStatus });
-    }
+    await syncItemAvailabilityChanges(changes);
+  };
 
-    // 3. Cloud update with offline fallback
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      if (restaurantId) {
-        for (const id of ids) {
-          await LocalSqliteStore.queueMutation({
-            id: 'mut_' + Date.now() + '_' + id.slice(0, 4),
-            restaurant_id: restaurantId,
-            entity: 'MENU_ITEM',
-            action: 'UPDATE',
-            payload: { id, is_available: newStatus },
-            created_at: new Date().toISOString()
-          });
-        }
-      }
-      OfflineSyncEngine.triggerSync();
-    } else {
-      try {
-        const { error } = await supabase.from('menu_items_v2').update({ is_available: newStatus }).in('id', ids);
-        if (error && restaurantId) {
-          for (const id of ids) {
-            await LocalSqliteStore.queueMutation({
-              id: 'mut_' + Date.now() + '_' + id.slice(0, 4),
-              restaurant_id: restaurantId,
-              entity: 'MENU_ITEM',
-              action: 'UPDATE',
-              payload: { id, is_available: newStatus },
-              created_at: new Date().toISOString()
-            });
-          }
-        }
-      } catch (netErr) {
-        if (restaurantId) {
-          for (const id of ids) {
-            await LocalSqliteStore.queueMutation({
-              id: 'mut_' + Date.now() + '_' + id.slice(0, 4),
-              restaurant_id: restaurantId,
-              entity: 'MENU_ITEM',
-              action: 'UPDATE',
-              payload: { id, is_available: newStatus },
-              created_at: new Date().toISOString()
-            }).catch(() => {});
-          }
-        }
-      } finally {
-        OfflineSyncEngine.triggerSync();
-      }
-    }
+  const handleUndoBulkToggle = async () => {
+    if (!bulkUndoState) return;
+    const snapshot = bulkUndoState;
+    setBulkUndoState(null);
+    await syncItemAvailabilityChanges(
+      snapshot.prevStates.map((p) => ({ id: p.id, is_available: p.wasAvailable }))
+    );
   };
 
   const handleAddIngredientToRecipe = (invId: string) => {
@@ -960,19 +979,54 @@ export default function MenuManagerPage() {
     });
   }, [menuItems]);
 
-  // --- HIERARCHY LOGIC ---
+  // --- HIERARCHY & STOCK STATS LOGIC ---
+  const stockStats = useMemo(() => {
+    const base = menuItems.filter((item) => {
+      if (dietaryFilter === "VEG" && !item.is_veg) return false;
+      if (dietaryFilter === "NON_VEG" && item.is_veg) return false;
+      return true;
+    });
+    const available = base.filter((i) => i.is_available).length;
+    const outOfStockItems = base.filter((i) => !i.is_available);
+    return {
+      total: base.length,
+      available,
+      outOfStock: outOfStockItems.length,
+      outOfStockItems,
+    };
+  }, [menuItems, dietaryFilter]);
+
+  const categoryStockMap = useMemo(() => {
+    const map = new Map<string, { total: number; available: number; outOfStock: number }>();
+    menuItems.forEach((item) => {
+      if (dietaryFilter === "VEG" && !item.is_veg) return;
+      if (dietaryFilter === "NON_VEG" && item.is_veg) return;
+      const key = (item.category || "General").trim().toLowerCase();
+      const prev = map.get(key) || { total: 0, available: 0, outOfStock: 0 };
+      prev.total += 1;
+      if (item.is_available) prev.available += 1;
+      else prev.outOfStock += 1;
+      map.set(key, prev);
+    });
+    return map;
+  }, [menuItems, dietaryFilter]);
+
   const filteredItems = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
     return menuItems.filter((item) => {
       if (dietaryFilter === "VEG" && !item.is_veg) return false;
       if (dietaryFilter === "NON_VEG" && item.is_veg) return false;
-      if (selectedCategoryFilter !== "ALL") {
+      if (stockFilter === "AVAILABLE" && !item.is_available) return false;
+      if (stockFilter === "OUT_OF_STOCK" && item.is_available) return false;
+
+      // Searching skips category lock so cashiers/managers never hit dead ends in the wrong tab
+      if (!q && selectedCategoryFilter !== "ALL") {
         const itemCat = (item.category || "").trim().toLowerCase();
         const selCat = selectedCategoryFilter.trim().toLowerCase();
         if (itemCat !== selCat) return false;
       }
 
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
+      if (q) {
         const matchName = (item.name || "").toLowerCase().includes(q);
         const matchCat = (item.category || "").toLowerCase().includes(q);
         const matchSub = (item.subcategory || "").toLowerCase().includes(q);
@@ -981,7 +1035,7 @@ export default function MenuManagerPage() {
       }
       return true;
     });
-  }, [menuItems, searchQuery, selectedCategoryFilter, dietaryFilter]);
+  }, [menuItems, searchQuery, selectedCategoryFilter, dietaryFilter, stockFilter]);
 
   const groupedHierarchy = useMemo(() => {
     return filteredItems.reduce((acc, item) => {
@@ -1068,20 +1122,26 @@ export default function MenuManagerPage() {
     </div>
   );
 
-  const IOSToggle = ({ active, onClick }: { active: boolean, onClick: (e: React.MouseEvent) => void }) => (
+  const IOSToggle = ({ active, onClick }: { active: boolean; onClick: (e: React.MouseEvent) => void }) => (
     <button
       type="button"
       onClick={onClick}
-      className={`relative inline-flex h-[18px] w-[32px] shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${active ? 'bg-[#E46254]' : 'bg-zinc-200'}`}
+      aria-pressed={active}
+      title={active ? 'Available (Click to mark Out of Stock)' : 'Out of Stock (Click to mark Available)'}
+      className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+        active ? 'bg-emerald-500 hover:bg-emerald-600' : 'bg-zinc-300 hover:bg-zinc-400'
+      }`}
     >
       <span
-        className={`pointer-events-none inline-block h-[14px] w-[14px] transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${active ? 'translate-x-[14px]' : 'translate-x-0'}`}
+        className={`pointer-events-none inline-block h-[18px] w-[18px] transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${
+          active ? 'translate-x-[16px]' : 'translate-x-0'
+        }`}
       />
     </button>
   );
 
   return (
-    <div className="w-full min-h-full bg-[#FBFBFC] text-zinc-900 font-sans relative">
+    <div className="w-full h-full flex flex-col bg-[#FAF8F7] text-zinc-900 font-sans relative overflow-hidden">
       
       {/* CENTERED POPUP FOR ADDING NEW OFFERING */}
       {isAddingMode && (
@@ -1646,287 +1706,608 @@ export default function MenuManagerPage() {
         </div>
       )}
 
-      <div className="px-4 sm:px-8 lg:px-10 w-full pb-20">
-        {cloudNotice && (
-          <div className="mt-3 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800 flex items-center justify-between gap-2">
-            <span>{cloudNotice}</span>
-            <button type="button" onClick={() => setCloudNotice('')} className="text-amber-600 hover:text-amber-900 cursor-pointer">
-              <X size={14} />
-            </button>
-          </div>
-        )}
-        
-        {/* CATEGORY & DIETARY FILTERS BAR */}
-        <div className="sticky top-0 z-20 pt-3 pb-3 bg-[#FBFBFC]/95 backdrop-blur-2xl border-b border-transparent flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 mb-4 pointer-events-auto">
-          {/* Category Tabs */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1 relative z-20">
+      <div className="flex-1 flex flex-col min-h-0 w-full overflow-hidden">
+        {/* QUIET LUXURY TOP BAR: Editorial Underline Tabs + Minimal Dietary & View Switch */}
+        <div className="bg-white border-b border-zinc-200/70 px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-3 shrink-0 z-20">
+          {/* Left: Clean Underline Stock Tabs */}
+          <div className="flex items-center gap-5 sm:gap-6">
             <button
               type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                setSelectedCategoryFilter('ALL');
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer relative z-20 ${
-                selectedCategoryFilter === 'ALL'
-                  ? 'bg-gradient-to-r from-[#E46254] to-[#C2410C] text-white shadow-md shadow-[#E46254]/30 font-bold border-transparent'
-                  : 'bg-white text-zinc-600 border border-zinc-200/80 hover:border-zinc-300 hover:text-zinc-900 '
+              onClick={() => setStockFilter('ALL')}
+              className={`py-3 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                stockFilter === 'ALL'
+                  ? 'border-[#E46254] text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-800 font-medium'
               }`}
             >
-              All Items ({menuItems.length})
+              <span>All</span>
+              <span className={`text-[11px] font-mono tabular-nums ${stockFilter === 'ALL' ? 'text-[#E46254]' : 'text-zinc-400'}`}>
+                {stockStats.total}
+              </span>
             </button>
-            {allCategories.map(cat => {
-              const count = menuItems.filter(i => (i.category || '').trim().toLowerCase() === cat.trim().toLowerCase()).length;
-              const isSelected = selectedCategoryFilter.trim().toLowerCase() === cat.trim().toLowerCase();
+            <button
+              type="button"
+              onClick={() => setStockFilter('AVAILABLE')}
+              className={`py-3 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                stockFilter === 'AVAILABLE'
+                  ? 'border-[#E46254] text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-800 font-medium'
+              }`}
+            >
+              <span>Live</span>
+              <span className={`text-[11px] font-mono tabular-nums ${stockFilter === 'AVAILABLE' ? 'text-[#E46254]' : 'text-zinc-400'}`}>
+                {stockStats.available}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStockFilter('OUT_OF_STOCK')}
+              className={`py-3 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                stockFilter === 'OUT_OF_STOCK'
+                  ? 'border-[#E46254] text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-800 font-medium'
+              }`}
+            >
+              <span>Out of Stock</span>
+              <span className={`text-[11px] font-mono tabular-nums ${
+                stockFilter === 'OUT_OF_STOCK'
+                  ? 'text-[#E46254]'
+                  : stockStats.outOfStock > 0
+                    ? 'text-zinc-700 font-semibold'
+                    : 'text-zinc-400'
+              }`}>
+                {stockStats.outOfStock}
+              </span>
+            </button>
+
+            {stockFilter === 'OUT_OF_STOCK' && stockStats.outOfStock > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  toggleCategoryAvailability(
+                    stockStats.outOfStockItems,
+                    true,
+                    `Restored ${stockStats.outOfStock} out-of-stock ${stockStats.outOfStock === 1 ? 'dish' : 'dishes'} to Live`
+                  )
+                }
+                className="ml-1 px-3 py-1 rounded-full bg-zinc-900 hover:bg-zinc-800 text-white text-[11.5px] font-semibold transition-colors cursor-pointer flex items-center gap-1.5"
+              >
+                <Check size={12} strokeWidth={2.5} />
+                <span>Restore All</span>
+              </button>
+            )}
+          </div>
+
+          {/* Right: Quiet Search Tag + Borderless Dietary Links + Minimal View Icons */}
+          <div className="flex items-center gap-3 ml-auto py-2">
+            {searchQuery.trim() && (
+              <span className="hidden lg:inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-500 bg-zinc-100/80 px-2.5 py-1 rounded-full">
+                <span>&ldquo;{searchQuery}&rdquo; across all categories</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    window.dispatchEvent(new CustomEvent('menu_search_reset'));
+                  }}
+                  className="text-zinc-400 hover:text-zinc-800 cursor-pointer"
+                  title="Clear search"
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+
+            <div className="flex items-center gap-1 text-xs">
+              {(['ALL', 'VEG', 'NON_VEG'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setDietaryFilter(mode)}
+                  className={`px-2.5 py-1 rounded-full transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    dietaryFilter === mode
+                      ? 'bg-zinc-100 text-zinc-950 font-semibold'
+                      : 'text-zinc-400 hover:text-zinc-800 font-medium'
+                  }`}
+                >
+                  {mode !== 'ALL' && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        mode === 'VEG' ? 'bg-emerald-500' : 'bg-[#8B2500]'
+                      }`}
+                    />
+                  )}
+                  <span>{mode === 'ALL' ? 'All' : mode === 'VEG' ? 'Veg' : 'Non-Veg'}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="h-4 w-px bg-zinc-200/80" />
+
+            <div className="flex items-center gap-0.5" title="Switch View">
+              <button
+                type="button"
+                onClick={() => handleSetViewMode('GRID')}
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                  viewMode === 'GRID' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400 hover:text-zinc-700'
+                }`}
+                title="Grid View"
+              >
+                <LayoutGrid size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetViewMode('LIST')}
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                  viewMode === 'LIST' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-400 hover:text-zinc-700'
+                }`}
+                title="List View"
+              >
+                <List size={15} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* TWO-COLUMN WORKSPACE: Calm Left Rail + Minimal Catalog Canvas */}
+        <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
+          {/* Mobile Horizontal Category Strip */}
+          <div className="flex md:hidden items-center gap-1.5 overflow-x-auto px-3.5 py-2 bg-[#FAF8F7] border-b border-zinc-200/65 no-scrollbar shrink-0">
+            <button
+              type="button"
+              onClick={() => setSelectedCategoryFilter('ALL')}
+              className={`px-3 py-1.5 rounded-xl text-[12.5px] transition-all shrink-0 cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                selectedCategoryFilter === 'ALL'
+                  ? 'bg-white text-zinc-950 font-semibold shadow-xs ring-1 ring-zinc-900/[0.06]'
+                  : 'text-zinc-600 hover:bg-white/70 font-medium'
+              }`}
+            >
+              {selectedCategoryFilter === 'ALL' && <span className="w-1.5 h-1.5 rounded-full bg-[#E46254]" />}
+              <span>All Items</span>
+            </button>
+            {allCategories.map((cat) => {
+              const active = selectedCategoryFilter.trim().toLowerCase() === cat.trim().toLowerCase();
               return (
                 <button
                   type="button"
                   key={cat}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSelectedCategoryFilter(cat);
-                  }}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer relative z-20 ${
-                    isSelected
-                      ? 'bg-gradient-to-r from-[#E46254] to-[#C2410C] text-white shadow-md shadow-[#E46254]/30 font-bold border-transparent'
-                      : 'bg-white text-zinc-600 border border-zinc-200/80 hover:border-zinc-300 hover:text-zinc-900 '
+                  onClick={() => setSelectedCategoryFilter(cat)}
+                  className={`px-3 py-1.5 rounded-xl text-[12.5px] transition-all shrink-0 cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                    active
+                      ? 'bg-white text-zinc-950 font-semibold shadow-xs ring-1 ring-zinc-900/[0.06]'
+                      : 'text-zinc-600 hover:bg-white/70 font-medium'
                   }`}
                 >
-                  {cat} ({count})
+                  {active && <span className="w-1.5 h-1.5 rounded-full bg-[#E46254]" />}
+                  <span>{cat}</span>
                 </button>
               );
             })}
           </div>
 
-          {/* Secondary Controls: Veg/Non-Veg */}
-          <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
-            {searchQuery && (
-              <span className="hidden md:inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 bg-zinc-100 px-2.5 py-1 rounded-lg">
-                Searching &ldquo;{searchQuery}&rdquo;
+          {/* Desktop Unified-Canvas Left Category Rail */}
+          <aside className="hidden md:flex md:w-[192px] lg:w-[208px] xl:w-[220px] shrink-0 flex-col border-r border-zinc-200/60 bg-[#FAF8F7] overflow-y-auto py-4 px-3 gap-1 aesthetic-bar">
+            <button
+              type="button"
+              onClick={() => setSelectedCategoryFilter('ALL')}
+              className={`group w-full min-h-[40px] text-left px-3 py-2 rounded-xl text-[13px] tracking-[-0.01em] leading-snug transition-all cursor-pointer select-none flex items-center justify-between gap-2 shrink-0 ${
+                selectedCategoryFilter === 'ALL'
+                  ? 'bg-white text-zinc-950 font-semibold shadow-[0_1px_4px_rgba(0,0,0,0.05),0_0_0_1px_rgba(0,0,0,0.04)]'
+                  : 'text-zinc-500 hover:text-zinc-900 hover:bg-white/60 font-medium'
+              }`}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                {selectedCategoryFilter === 'ALL' && (
+                  <span className="w-[3px] h-4 rounded-full bg-[#E46254] shrink-0" />
+                )}
+                <span className="truncate">All Items</span>
               </span>
+              <span
+                className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                  selectedCategoryFilter === 'ALL' ? 'text-[#E46254] font-semibold' : 'text-zinc-400'
+                }`}
+              >
+                {stockStats.total}
+              </span>
+            </button>
+
+            {allCategories.length > 0 && (
+              <>
+                <div className="my-2 mx-1.5 border-t border-zinc-200/60 shrink-0" />
+                <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.11em] text-zinc-400 select-none shrink-0">
+                  Categories
+                </div>
+                {allCategories.map((cat) => {
+                  const catStats = categoryStockMap.get(cat.trim().toLowerCase()) || { total: 0, available: 0, outOfStock: 0 };
+                  const active = selectedCategoryFilter.trim().toLowerCase() === cat.trim().toLowerCase();
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setSelectedCategoryFilter(cat)}
+                      title={`${cat} (${catStats.available}/${catStats.total} live)`}
+                      className={`group w-full min-h-[40px] text-left px-3 py-2 rounded-xl text-[13px] tracking-[-0.01em] leading-snug transition-all cursor-pointer select-none flex items-center justify-between gap-2 shrink-0 ${
+                        active
+                          ? 'bg-white text-zinc-950 font-semibold shadow-[0_1px_4px_rgba(0,0,0,0.05),0_0_0_1px_rgba(0,0,0,0.04)]'
+                          : 'text-zinc-500 hover:text-zinc-900 hover:bg-white/60 font-medium'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        {active && (
+                          <span className="w-[3px] h-4 rounded-full bg-[#E46254] shrink-0" />
+                        )}
+                        <span className="line-clamp-2 break-words">{cat}</span>
+                      </span>
+                      <span
+                        className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                          active ? 'text-[#E46254] font-semibold' : 'text-zinc-400'
+                        }`}
+                      >
+                        {catStats.total}
+                      </span>
+                    </button>
+                  );
+                })}
+              </>
             )}
-            <div className="flex items-center p-0.5 bg-zinc-100/90 rounded-xl border border-zinc-200/60">
-              <button
-                type="button"
-                onClick={() => setDietaryFilter('ALL')}
-                className={`px-2.5 py-1 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
-                  dietaryFilter === 'ALL'
-                    ? 'bg-white text-zinc-900 shadow-2xs'
-                    : 'text-zinc-500 hover:text-zinc-900 '
-                }`}
-              >
-                All
-              </button>
-              <button
-                type="button"
-                onClick={() => setDietaryFilter('VEG')}
-                className={`px-2.5 py-1 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
-                  dietaryFilter === 'VEG'
-                    ? 'bg-white text-emerald-700 shadow-2xs'
-                    : 'text-zinc-500 hover:text-zinc-900 '
-                }`}
-              >
-                <div className="w-3 h-3 border border-emerald-600 flex items-center justify-center rounded-[2px] bg-white">
-                  <div className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
-                </div>
-                <span>Veg</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDietaryFilter('NON_VEG')}
-                className={`px-2.5 py-1 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
-                  dietaryFilter === 'NON_VEG'
-                    ? 'bg-white text-rose-700 shadow-2xs'
-                    : 'text-zinc-500 hover:text-zinc-900 '
-                }`}
-              >
-                <div className="w-3 h-3 border border-[#8B2500] flex items-center justify-center rounded-[2px] bg-white">
-                  <div className="w-1.5 h-1.5 rounded-full bg-[#8B2500]" />
-                </div>
-                <span>Non-Veg</span>
-              </button>
-            </div>
-          </div>
-        </div>
+          </aside>
 
-
-        {/* EMPTY STATE */}
-        {!isLoading && sortedCategories.length === 0 && (
-          <div className="flex flex-col items-center justify-center py-28 text-center animate-in fade-in">
-            <div className="w-16 h-16 rounded-2xl bg-zinc-100 flex items-center justify-center text-zinc-400 mb-4 shadow-inner">
-              <ChefHat size={32} strokeWidth={1.75} />
-            </div>
-            <h3 className="text-base font-semibold text-zinc-900 mb-1">No menu items found</h3>
-            <p className="text-xs text-zinc-500 max-w-sm mb-5">
-              {searchQuery || selectedCategoryFilter !== 'ALL' || dietaryFilter !== 'ALL'
-                ? 'No dishes match the selected category or filters. Try adjusting your search.'
-                : 'Your menu catalog is currently empty. Get started by adding your first dish.'}
-            </p>
-            <div className="flex items-center gap-3">
-              {(searchQuery || selectedCategoryFilter !== 'ALL' || dietaryFilter !== 'ALL') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedCategoryFilter('ALL');
-                    setDietaryFilter('ALL');
-                    setSearchQuery('');
-                  }}
-                  className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 rounded-xl font-medium text-xs transition-colors cursor-pointer"
-                >
-                  Clear All Filters
+          {/* Right Scrollable Catalog Content */}
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-5 pb-24 aesthetic-bar">
+            {cloudNotice && (
+              <div className="mb-4 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800 flex items-center justify-between gap-2">
+                <span>{cloudNotice}</span>
+                <button type="button" onClick={() => setCloudNotice('')} className="text-amber-600 hover:text-amber-900 cursor-pointer">
+                  <X size={14} />
                 </button>
-              )}
-              <button
-                onClick={handleOpenCreateModal}
-                className="bg-[#E46254] hover:bg-[#d04e41] text-white px-4 py-2 rounded-xl font-medium text-xs shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
-              >
-                <Plus size={14} /> Add First Dish
-              </button>
-            </div>
-          </div>
-        )}
+              </div>
+            )}
 
-        {/* MENU CATEGORIES & CARDS */}
-        <div className="flex flex-col gap-6">
-          {sortedCategories.map(category => {
-            const subCategories = groupedHierarchy[category];
-            const allItemsInCategory = Object.values(subCategories).flat();
-            const isCatAvailable = allItemsInCategory.some(i => i.is_available);
-            
-            return (
-              <div key={category} className="flex flex-col gap-3">
-                {/* Clean Category Header - No partition lines */}
-                <div className="flex items-center justify-between py-1">
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-[15px] font-bold text-zinc-900 tracking-tight">{category}</h2>
-                    <span className="text-[10px] font-semibold text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded-full">
-                      {allItemsInCategory.length}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-medium text-zinc-400">All available</span>
-                    <IOSToggle active={isCatAvailable} onClick={() => toggleCategoryAvailability(allItemsInCategory)} />
-                  </div>
+            {/* EMPTY STATE */}
+            {!isLoading && sortedCategories.length === 0 && (
+              <div className="flex flex-col items-center justify-center py-24 text-center animate-in fade-in">
+                <div className="w-14 h-14 rounded-2xl bg-white border border-zinc-200/80 flex items-center justify-center text-zinc-400 mb-4 shadow-2xs">
+                  <ChefHat size={28} strokeWidth={1.75} />
                 </div>
-
-                <div className="flex flex-col gap-3">
-                  {Object.keys(subCategories).map(subcat => {
-                    const items = subCategories[subcat];
-                    const isSubAvailable = items.some(i => i.is_available);
-                    const showSubcatHeader = subcat && subcat !== 'General' && subcat !== 'EMPTY' && subcat.toLowerCase() !== 'hjk';
-                    
-                    return (
-                      <div key={subcat} className="flex flex-col gap-2">
-                         {showSubcatHeader && (
-                           <div className="flex items-center justify-between">
-                              <h3 className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">{subcat}</h3>
-                              <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-zinc-400">Subcategory</span>
-                                <IOSToggle active={isSubAvailable} onClick={() => toggleCategoryAvailability(items)} />
-                              </div>
-                           </div>
-                         )}
-                         
-                         {/* Compact Horizontal Cards: 4 to 6 columns to decrease horizontal width */}
-                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5">
-                           {items.map(item => {
-                             const hasPortions = item.variantsConfig?.hasPortions && item.variantsConfig.portions.length > 0;
-                             
-                             return (
-                               <div
-                                 key={item.id}
-                                 onClick={() => setSelectedItem(item)}
-                                 className={`group relative bg-white rounded-xl p-3 border transition-all duration-200 cursor-pointer flex flex-col justify-between gap-2.5 hover:border-[#E46254]/50 hover:shadow-xs ${
-                                   item.is_available
-                                     ? 'border-zinc-200/80 bg-white'
-                                     : 'border-zinc-200/50 bg-zinc-50/70 opacity-60 hover:opacity-100'
-                                 }`}
-                               >
-                                 {/* Top Row: Thumbnail + FSSAI Indicator + Dish Title + Quick Edit */}
-                                 <div className="flex items-start justify-between gap-1.5">
-                                   <div className="flex items-start gap-2 min-w-0 flex-1">
-                                     {item.image_url ? (
-                                       <img
-                                         src={getOptimizedImageUrl(item.image_url, 160)}
-                                         alt={item.name}
-                                         loading="lazy"
-                                         className="w-9 h-9 rounded-lg object-cover object-center border border-zinc-200/80 shrink-0 bg-zinc-50"
-                                       />
-                                     ) : (
-                                       <div className="mt-0.5 shrink-0">
-                                         <DietaryIndicator isVeg={item.is_veg} />
-                                       </div>
-                                     )}
-                                     <div className="min-w-0 flex-1">
-                                       <div className="flex items-center gap-1.5 min-w-0">
-                                         {item.image_url && (
-                                           <div className="shrink-0">
-                                             <DietaryIndicator isVeg={item.is_veg} />
-                                           </div>
-                                         )}
-                                         <h3 className={`text-[13px] font-bold tracking-tight truncate leading-snug transition-colors ${
-                                           item.is_available ? 'text-zinc-900 group-hover:text-[#E46254]' : 'text-zinc-500 '
-                                         }`}>
-                                           {item.name}
-                                         </h3>
-                                       </div>
-                                       {item.badge && (
-                                         <span className="text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider bg-[#E46254]/10 text-[#E46254] inline-block mt-0.5">
-                                           {item.badge === 'CHEF_SIGNATURE' ? "Chef's" : item.badge === 'MUST_TRY' ? 'Must Try' : item.badge}
-                                         </span>
-                                       )}
-                                     </div>
-                                   </div>
-
-                                   <button
-                                     type="button"
-                                     onClick={(e) => handleOpenEditItem(item, e)}
-                                     className="p-1 rounded-md text-zinc-400 hover:text-[#E46254] hover:bg-[#E46254]/10 transition-colors cursor-pointer shrink-0"
-                                     title="Edit Dish"
-                                   >
-                                     <Pencil size={12} strokeWidth={2.2} />
-                                   </button>
-                                 </div>
-
-                                 {/* Bottom Row: Price on left, Toggle + Available/Unavailable on right */}
-                                 <div className="flex items-center justify-between gap-1.5 pt-0.5">
-                                   <div className="min-w-0 truncate">
-                                     {hasPortions && item.variantsConfig?.portions ? (
-                                       <span className="text-[11px] font-semibold text-zinc-700 truncate block">
-                                         {item.variantsConfig.portions
-                                           .filter(p => p && p.price !== undefined && p.price !== null)
-                                           .map(p => `₹${p.price}`)
-                                           .join(' · ') || formatCurrency(item.base_price)}
-                                       </span>
-                                     ) : (
-                                       <span className="text-[13px] font-bold text-zinc-900 font-mono tracking-tight">
-                                         {formatCurrency(item.base_price)}
-                                       </span>
-                                     )}
-                                   </div>
-
-                                   <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                                     <IOSToggle active={item.is_available} onClick={(e) => toggleAvailability(item, e)} />
-                                     <span className={`text-[10px] font-semibold select-none ${
-                                       item.is_available ? 'text-zinc-600' : 'text-zinc-400'
-                                     }`}>
-                                       {item.is_available ? 'Available' : 'Unavailable'}
-                                     </span>
-                                   </div>
-                                 </div>
-                               </div>
-                             );
-                           })}
-                         </div>
-                      </div>
-                    );
-                  })}
+                <h3 className="text-base font-semibold text-zinc-900 mb-1">
+                  {stockFilter === 'OUT_OF_STOCK' && !searchQuery
+                    ? 'Every dish is live!'
+                    : 'No menu items found'}
+                </h3>
+                <p className="text-xs text-zinc-500 max-w-sm mb-5">
+                  {stockFilter === 'OUT_OF_STOCK' && !searchQuery
+                    ? 'No dishes are currently marked out of stock.'
+                    : searchQuery || selectedCategoryFilter !== 'ALL' || dietaryFilter !== 'ALL' || stockFilter !== 'ALL'
+                      ? 'No dishes match the current filters. Reset filters to see your full catalog.'
+                      : 'Your menu catalog is currently empty. Get started by adding your first dish.'}
+                </p>
+                <div className="flex items-center gap-3">
+                  {(searchQuery || selectedCategoryFilter !== 'ALL' || dietaryFilter !== 'ALL' || stockFilter !== 'ALL') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedCategoryFilter('ALL');
+                        setDietaryFilter('ALL');
+                        setStockFilter('ALL');
+                        setSearchQuery('');
+                        window.dispatchEvent(new CustomEvent('menu_search_reset'));
+                      }}
+                      className="px-4 py-2 bg-white hover:bg-zinc-100 text-zinc-800 border border-zinc-200 rounded-xl font-semibold text-xs transition-colors cursor-pointer shadow-2xs"
+                    >
+                      Clear All Filters
+                    </button>
+                  )}
+                  <button
+                    onClick={handleOpenCreateModal}
+                    className="bg-[#E46254] hover:bg-[#d55345] text-white px-4 py-2 rounded-xl font-semibold text-xs shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Plus size={14} /> Add First Dish
+                  </button>
                 </div>
               </div>
-            );
-          })}
+            )}
+
+            {/* MENU CATEGORIES & CARDS / LIST */}
+            <div className="flex flex-col gap-7">
+              {sortedCategories.map((category) => {
+                const subCategories = groupedHierarchy[category];
+                const allItemsInCategory = Object.values(subCategories).flat();
+                const liveCount = allItemsInCategory.filter((i) => i.is_available).length;
+                const totalCount = allItemsInCategory.length;
+                const allCatAvailable = liveCount === totalCount && totalCount > 0;
+                const anyCatAvailable = liveCount > 0;
+
+                const formatBadgeLabel = (badge: MenuItem['badge']) =>
+                  badge === 'CHEF_SIGNATURE'
+                    ? "Chef's"
+                    : badge === 'MUST_TRY'
+                      ? 'Must Try'
+                      : badge;
+
+                const formatItemPrice = (item: MenuItem) => {
+                  const hasPortions = Boolean(item.variantsConfig?.hasPortions && item.variantsConfig.portions.length > 0);
+                  if (hasPortions && item.variantsConfig?.portions) {
+                    return (
+                      item.variantsConfig.portions
+                        .filter((p) => p && p.price !== undefined && p.price !== null)
+                        .map((p) => `${p.name ? p.name + ' ' : ''}₹${p.price}`)
+                        .join(' · ') || formatCurrency(item.base_price)
+                    );
+                  }
+                  return formatCurrency(item.base_price);
+                };
+
+                return (
+                  <div key={category} className="flex flex-col gap-3">
+                    {/* Quiet Category Heading */}
+                    <div className="flex items-center justify-between gap-3 py-1">
+                      <div className="flex items-baseline gap-2.5 min-w-0">
+                        <h2 className="text-[16px] font-bold text-zinc-950 tracking-tight truncate">
+                          {category}
+                        </h2>
+                        <span className="text-xs font-mono text-zinc-400 tabular-nums shrink-0">
+                          {allCatAvailable
+                            ? totalCount
+                            : `${liveCount} of ${totalCount} live`}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0" title={anyCatAvailable ? `Turn off all ${totalCount} items in ${category}` : `Enable all ${totalCount} items in ${category}`}>
+                        <IOSToggle
+                          active={anyCatAvailable}
+                          onClick={() =>
+                            toggleCategoryAvailability(
+                              allItemsInCategory,
+                              !anyCatAvailable,
+                              `${!anyCatAvailable ? 'Enabled' : 'Disabled'} all ${totalCount} items in ${category}`
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-4">
+                      {Object.keys(subCategories).map((subcat) => {
+                        const items = subCategories[subcat];
+                        const subLive = items.filter((i) => i.is_available).length;
+                        const isSubAnyAvailable = subLive > 0;
+                        const showSubcatHeader =
+                          subcat &&
+                          subcat !== 'General' &&
+                          subcat !== 'EMPTY' &&
+                          subcat.toLowerCase() !== 'hjk';
+
+                        return (
+                          <div key={subcat} className="flex flex-col gap-2.5">
+                            {showSubcatHeader && (
+                              <div className="flex items-center justify-between px-0.5">
+                                <h3 className="text-[11.5px] font-semibold text-zinc-400 uppercase tracking-wider">
+                                  {subcat} · {subLive}/{items.length}
+                                </h3>
+                                <IOSToggle
+                                  active={isSubAnyAvailable}
+                                  onClick={() =>
+                                    toggleCategoryAvailability(
+                                      items,
+                                      !isSubAnyAvailable,
+                                      `${!isSubAnyAvailable ? 'Enabled' : 'Disabled'} ${items.length} items in ${subcat}`
+                                    )
+                                  }
+                                />
+                              </div>
+                            )}
+
+                            {viewMode === 'LIST' ? (
+                              /* CLEAN LINEAR / NOTION-STYLE AVAILABILITY LEDGER */
+                              <div className="bg-white rounded-2xl border border-zinc-200/70 divide-y divide-zinc-100 overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                                {items.map((item) => (
+                                  <div
+                                    key={item.id}
+                                    onClick={() => setSelectedItem(item)}
+                                    className="group px-4 py-3 flex items-center justify-between gap-4 hover:bg-[#FAF8F7]/80 transition-colors cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                                      {item.image_url ? (
+                                        <img
+                                          src={getOptimizedImageUrl(item.image_url, 120)}
+                                          alt={item.name}
+                                          loading="lazy"
+                                          className={`w-10 h-10 rounded-xl object-cover shrink-0 transition-all ${
+                                            item.is_available ? '' : 'grayscale opacity-40'
+                                          }`}
+                                        />
+                                      ) : (
+                                        <div className={`w-10 h-10 rounded-xl bg-zinc-50 border border-zinc-200/50 flex items-center justify-center shrink-0 ${
+                                          item.is_available ? 'text-zinc-400' : 'text-zinc-300 opacity-60'
+                                        }`}>
+                                          <ChefHat size={16} strokeWidth={1.75} />
+                                        </div>
+                                      )}
+
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <DietaryIndicator isVeg={item.is_veg} />
+                                          <span
+                                            className={`text-[13.5px] font-semibold tracking-tight truncate transition-colors ${
+                                              item.is_available
+                                                ? 'text-zinc-900 group-hover:text-[#E46254]'
+                                                : 'text-zinc-400'
+                                            }`}
+                                          >
+                                            {item.name}
+                                          </span>
+                                          {item.badge && (
+                                            <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider bg-[#E46254]/10 text-[#E46254] shrink-0">
+                                              {formatBadgeLabel(item.badge)}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div className="flex items-center gap-4 shrink-0">
+                                      <span className={`text-[13px] font-mono font-semibold tabular-nums hidden sm:inline ${
+                                        item.is_available ? 'text-zinc-700' : 'text-zinc-400'
+                                      }`}>
+                                        {formatItemPrice(item)}
+                                      </span>
+
+                                      <div className="flex items-center gap-2.5" onClick={(e) => e.stopPropagation()}>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => handleOpenEditItem(item, e)}
+                                          className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg text-zinc-400 hover:text-[#E46254] hover:bg-[#E46254]/10 transition-all cursor-pointer"
+                                          title="Edit Dish"
+                                        >
+                                          <Pencil size={13} />
+                                        </button>
+                                        {!item.is_available && (
+                                          <span className="text-[11px] font-medium text-zinc-400 hidden sm:inline">
+                                            Paused
+                                          </span>
+                                        )}
+                                        <IOSToggle active={item.is_available} onClick={(e) => toggleAvailability(item, e)} />
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              /* QUIET LUXURY 3–4 COLUMN CARDS (TABLETAPY SIGNATURE TOUCH) */
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                                {items.map((item) => (
+                                  <div
+                                    key={item.id}
+                                    onClick={() => setSelectedItem(item)}
+                                    className={`group relative rounded-2xl p-4 border transition-all duration-200 cursor-pointer flex flex-col justify-between gap-4 overflow-hidden ${
+                                      item.is_available
+                                        ? 'bg-white border-zinc-200/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-[#E46254]/35 hover:shadow-[0_6px_18px_-6px_rgba(228,98,84,0.16)]'
+                                        : 'bg-white/65 border-zinc-200/50 hover:bg-white hover:border-zinc-300/80'
+                                    }`}
+                                  >
+                                    {/* Subtle TableTapy Top Coral Hairline on Live Hover */}
+                                    {item.is_available && (
+                                      <div className="pointer-events-none absolute top-0 left-5 right-5 h-[2px] bg-gradient-to-r from-transparent via-[#E46254]/70 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+                                    )}
+
+                                    {/* Top: Clean Photo/Emblem + Veg + Title + Hover Edit */}
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                                        {item.image_url ? (
+                                          <img
+                                            src={getOptimizedImageUrl(item.image_url, 160)}
+                                            alt={item.name}
+                                            loading="lazy"
+                                            className={`w-12 h-12 rounded-xl object-cover object-center shrink-0 bg-zinc-50 transition-all ${
+                                              item.is_available ? 'border border-zinc-200/60' : 'grayscale opacity-40 border border-zinc-200/40'
+                                            }`}
+                                          />
+                                        ) : (
+                                          <div
+                                            className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
+                                              item.is_available
+                                                ? 'bg-[#FAF8F7] border border-zinc-200/60 text-zinc-400 group-hover:text-[#E46254]'
+                                                : 'bg-zinc-100/70 text-zinc-300'
+                                            }`}
+                                          >
+                                            <ChefHat size={17} strokeWidth={1.75} />
+                                          </div>
+                                        )}
+
+                                        <div className="min-w-0 flex-1 pt-0.5">
+                                          <div className="flex items-start gap-1.5 min-w-0">
+                                            <div className="shrink-0 mt-1">
+                                              <DietaryIndicator isVeg={item.is_veg} />
+                                            </div>
+                                            <h3
+                                              title={item.name}
+                                              className={`text-[14px] font-semibold tracking-tight leading-snug line-clamp-2 break-words transition-colors ${
+                                                item.is_available
+                                                  ? 'text-zinc-900 group-hover:text-[#E46254]'
+                                                  : 'text-zinc-400'
+                                              }`}
+                                            >
+                                              {item.name}
+                                            </h3>
+                                          </div>
+                                          {item.badge && (
+                                            <span
+                                              className={`inline-block mt-1.5 text-[9.5px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider ${
+                                                item.is_available
+                                                  ? 'bg-[#E46254]/10 text-[#E46254]'
+                                                  : 'bg-zinc-100 text-zinc-400'
+                                              }`}
+                                            >
+                                              {formatBadgeLabel(item.badge)}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={(e) => handleOpenEditItem(item, e)}
+                                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 -mr-1 -mt-1 rounded-lg text-zinc-400 hover:text-[#E46254] hover:bg-[#E46254]/10 transition-all cursor-pointer shrink-0"
+                                        title="Edit Dish"
+                                      >
+                                        <Pencil size={13} strokeWidth={2} />
+                                      </button>
+                                    </div>
+
+                                    {/* Bottom: Calm Price + Minimal Switch */}
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span
+                                        className={`text-[13.5px] font-semibold font-mono tracking-tight truncate tabular-nums ${
+                                          item.is_available ? 'text-zinc-800' : 'text-zinc-400'
+                                        }`}
+                                      >
+                                        {formatItemPrice(item)}
+                                      </span>
+
+                                      <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                        {!item.is_available && (
+                                          <span className="text-[11px] font-medium text-zinc-400 select-none">
+                                            Off
+                                          </span>
+                                        )}
+                                        <IOSToggle active={item.is_available} onClick={(e) => toggleAvailability(item, e)} />
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
+
+        {/* FLOATING BULK UNDO BAR */}
+        {bulkUndoState && (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 bg-zinc-900 text-white px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-3 text-xs font-medium animate-in fade-in slide-in-from-bottom-4 duration-200">
+            <span>{bulkUndoState.label}</span>
+            <button
+              type="button"
+              onClick={handleUndoBulkToggle}
+              className="px-2.5 py-1 rounded-lg bg-white text-zinc-900 hover:bg-zinc-100 font-bold flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <RotateCcw size={12} />
+              <span>Undo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBulkUndoState(null)}
+              className="text-zinc-400 hover:text-white cursor-pointer"
+              title="Dismiss"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
         
         {/* ANIMATED INFO POPUP WITH EDIT/DELETE UX */}
         {selectedItem && (
@@ -1979,15 +2360,18 @@ export default function MenuManagerPage() {
                      <span className="text-xl font-bold text-zinc-900 tabular-nums font-mono">{formatCurrency(selectedItem.base_price)}</span>
                   </div>
                   
-                  <div className="flex items-center gap-2 mb-5">
-                     <div className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${selectedItem.is_available ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>
-                        {selectedItem.is_available ? 'In Stock (Active)' : "Unavailable"}
-                     </div>
-                     {selectedItem.badge && (
-                       <div className="px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wider bg-zinc-100 text-zinc-700">
-                         {selectedItem.badge.replace('_', ' ')}
+                  <div className="flex items-center justify-between gap-2 mb-5 bg-zinc-50 border border-zinc-200/70 rounded-xl px-3.5 py-2.5">
+                     <div className="flex items-center gap-2 flex-wrap">
+                       <div className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${selectedItem.is_available ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                          {selectedItem.is_available ? 'Live · Available' : 'Out of Stock'}
                        </div>
-                     )}
+                       {selectedItem.badge && (
+                         <div className="px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wider bg-white border border-zinc-200/70 text-zinc-700">
+                           {selectedItem.badge.replace('_', ' ')}
+                         </div>
+                       )}
+                     </div>
+                     <IOSToggle active={selectedItem.is_available} onClick={(e) => toggleAvailability(selectedItem, e)} />
                   </div>
 
                   {selectedItem.description && (
