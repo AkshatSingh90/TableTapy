@@ -9,8 +9,15 @@ export async function GET(req: NextRequest) {
   const urlEndpoint = process.env.NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT;
 
   if (!privateKey || !publicKey || !urlEndpoint) {
+    const missing = [
+      !privateKey ? "IMAGEKIT_PRIVATE_KEY" : null,
+      !publicKey ? "NEXT_PUBLIC_IMAGEKIT_PUBLIC_KEY" : null,
+      !urlEndpoint ? "NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT" : null,
+    ].filter(Boolean);
     return NextResponse.json(
-      { error: "ImageKit environment variables are not configured on the server." },
+      {
+        error: `ImageKit env var(s) missing on server: ${missing.join(", ")}. Add them to your deployment Environment Variables and redeploy.`,
+      },
       { status: 500 }
     );
   }

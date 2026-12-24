@@ -52,6 +52,13 @@ import {
   Search,
   ShieldAlert,
 } from "lucide-react";
+import {
+  AccountingInvoiceRecord,
+  buildOwnerEodDigestText,
+  buildTallyPrimeXml,
+  buildZohoBooksCsv,
+} from "@/utils/accountingExport";
+import { CreditNoteRow, fetchInvoicesAndCreditNotes } from "@/utils/invoiceLedger";
 
 type ReportTab = "DAY_WISE" | "ITEMS" | "BILLS" | "GST" | "AUDIT";
 type BillFilterChip = "ALL" | "UPI" | "CASH" | "CARD" | "FLAGGED" | "DISCOUNTED" | "B2B";
@@ -93,6 +100,7 @@ export default function AdminReportsPage() {
   const [billSearch, setBillSearch] = useState("");
   const [itemSearch, setItemSearch] = useState("");
   const [selectedBill, setSelectedBill] = useState<any | null>(null);
+  const [creditNotes, setCreditNotes] = useState<CreditNoteRow[]>([]);
 
   useEffect(() => {
     const loadReports = async () => {
@@ -234,6 +242,15 @@ export default function AdminReportsPage() {
             })
           );
         }
+        try {
+          const ledger = await fetchInvoicesAndCreditNotes(supabase, restaurantId);
+          setCreditNotes(
+            ledger.creditNotes.filter((c) => {
+              const t = new Date(c.created_at).getTime();
+              return t >= start.getTime() && t <= end.getTime();
+            })
+          );
+        } catch {}
       }
       setLoading(false);
     };
@@ -392,13 +409,24 @@ export default function AdminReportsPage() {
       shifts,
     });
 
+    const netExTax = Math.max(0, totalPaid - (cgstTotal + sgstTotal));
+    const estimatedCogs = itemRows.reduce((sum, it) => {
+      const unitCost = Number(itemCostMap[it.name.toLowerCase()] || 0);
+      return sum + unitCost * it.qty;
+    }, 0);
+    const grossProfitEst = Math.max(0, netExTax - estimatedCogs);
+    const grossMarginPct = netExTax > 0 && estimatedCogs > 0 ? Math.round((grossProfitEst / netExTax) * 100) : null;
+
     return {
       paidOrders,
       unpaidOrders,
       unpaidTotal,
       cancelledOrders,
       totalPaid,
-      netExTax: Math.max(0, totalPaid - (cgstTotal + sgstTotal)),
+      netExTax,
+      estimatedCogs,
+      grossProfitEst,
+      grossMarginPct,
       avgBill: paidOrders.length > 0 ? totalPaid / paidOrders.length : 0,
       cash,
       upi,
@@ -618,6 +646,7 @@ export default function AdminReportsPage() {
           <p className="text-2xl font-extrabold text-zinc-950 mt-1 tabular-nums">{formatInr(analytics.totalPaid)}</p>
           <span className="text-xs text-zinc-500">
             {analytics.paidOrders.length} paid bills · Net ex-GST {formatInr(analytics.netExTax)}
+            {analytics.grossMarginPct !== null ? ` · Margin ~${analytics.grossMarginPct}%` : ""}
           </span>
         </div>
 
@@ -1208,20 +1237,98 @@ export default function AdminReportsPage() {
                   >
                     B2B GSTIN CSV ({analytics.caPack.b2bRows.length})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const records: AccountingInvoiceRecord[] = analytics.paidOrders.map((o, i) => {
+                        const intel = analytics.billIntel[o.id];
+                        const grand = Number(o.total || 0);
+                        const tax = intel ? calculateBillTaxes({ subtotal: grand, discountAmount: intel.discountAmount, isDineIn: !isTakeawayOrder(o), settings: restConfig.taxSettings }) : null;
+                        return {
+                          invoiceNumber: `TT-${String(o.id).slice(0, 6).toUpperCase()}-${i + 1}`,
+                          dateIso: o.created_at,
+                          customerName: o.customer_name || "Guest",
+                          buyerGstin: intel?.b2b.gstin || "",
+                          paymentMethod: classifyTender(o.payment_method),
+                          subtotal: tax?.subtotal || grand,
+                          discountAmount: intel?.discountAmount || 0,
+                          taxableAmount: tax?.taxableAmount || grand,
+                          cgstAmount: tax?.cgstAmount || 0,
+                          sgstAmount: tax?.sgstAmount || 0,
+                          roundOff: tax?.roundOff || 0,
+                          grandTotal: grand,
+                        };
+                      });
+                      const xml = buildTallyPrimeXml({ companyName: restaurant?.name || "TableTapy Outlet", records });
+                      const blob = new Blob([xml], { type: "application/xml;charset=utf-8" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `TallyPrime-${rangeSlug}.xml`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-800 cursor-pointer"
+                  >
+                    TallyPrime XML
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const records: AccountingInvoiceRecord[] = analytics.paidOrders.map((o, i) => {
+                        const intel = analytics.billIntel[o.id];
+                        const grand = Number(o.total || 0);
+                        const tax = intel ? calculateBillTaxes({ subtotal: grand, discountAmount: intel.discountAmount, isDineIn: !isTakeawayOrder(o), settings: restConfig.taxSettings }) : null;
+                        return {
+                          invoiceNumber: `TT-${String(o.id).slice(0, 6).toUpperCase()}-${i + 1}`,
+                          dateIso: o.created_at,
+                          customerName: o.customer_name || "Guest",
+                          buyerGstin: intel?.b2b.gstin || "",
+                          paymentMethod: classifyTender(o.payment_method),
+                          subtotal: tax?.subtotal || grand,
+                          discountAmount: intel?.discountAmount || 0,
+                          taxableAmount: tax?.taxableAmount || grand,
+                          cgstAmount: tax?.cgstAmount || 0,
+                          sgstAmount: tax?.sgstAmount || 0,
+                          roundOff: tax?.roundOff || 0,
+                          grandTotal: grand,
+                        };
+                      });
+                      const csv = buildZohoBooksCsv(records);
+                      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `ZohoBooks-${rangeSlug}.csv`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-800 cursor-pointer"
+                  >
+                    Zoho Books CSV
+                  </button>
                   <a
                     href={`https://wa.me/?text=${encodeURIComponent(
-                      `${restaurant?.name || "Outlet"} GST Summary (${dateRange.label}):\nTaxable: ${formatInr(
-                        analytics.taxableTotal
-                      )}\nCGST: ${formatInr(analytics.cgstTotal)} | SGST: ${formatInr(
-                        analytics.sgstTotal
-                      )}\nTotal Tax: ${formatInr(analytics.totalTax)}\nGross Sales: ${formatInr(analytics.totalPaid)}`
+                      buildOwnerEodDigestText({
+                        restaurantName: restaurant?.name || "Outlet",
+                        dateLabel: dateRange.label,
+                        grossSales: analytics.totalPaid,
+                        creditNotesTotal: creditNotes.reduce((s, c) => s + Number(c.refund_total || 0), 0),
+                        netSales: Math.max(0, analytics.totalPaid - creditNotes.reduce((s, c) => s + Number(c.refund_total || 0), 0)),
+                        ordersCount: analytics.paidOrders.length,
+                        upiTotal: analytics.upi,
+                        cashTotal: analytics.cash,
+                        cardTotal: analytics.card,
+                        totalGst: analytics.totalTax,
+                        voidCount: analytics.cancelledOrders.length,
+                      })
                     )}`}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                   >
                     <MessageCircle size={13} />
-                    <span>WhatsApp CA</span>
+                    <span>WhatsApp CA / EOD</span>
                   </a>
                 </div>
               </div>

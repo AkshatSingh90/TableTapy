@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
-import { buildEscposBinaryBuffer } from '@/lib/escposBuilder';
+import { NextRequest, NextResponse } from 'next/server';
+import { buildEscposBinaryBuffer, buildPlainTextSlip } from '@/lib/escposBuilder';
+import { authorizeHardwareRequest } from '@/utils/hardwareAuth';
 import net from 'net';
 import fs from 'fs';
 import path from 'path';
@@ -111,9 +112,69 @@ public class TableTapyRawPrinterCli {
   return compileExePromise;
 }
 
-export async function POST(req: Request) {
+async function printViaWindowsGdi(
+  printerName: string,
+  slipText: string,
+  paperWidth: '58MM' | '80MM' = '80MM',
+  copies: number = 1
+): Promise<void> {
+  const txtPath = path.join(os.tmpdir(), `chit_gdi_${Date.now()}_${Math.random().toString(36).substring(7)}.txt`);
+  const psPath = path.join(os.tmpdir(), `chit_gdi_${Date.now()}_${Math.random().toString(36).substring(7)}.ps1`);
+  fs.writeFileSync(txtPath, slipText, 'utf8');
+
+  const fontSize = paperWidth === '58MM' ? 7.5 : 8.5;
+  const psContent = `
+param([string]$PrinterName, [string]$TextFile, [int]$Copies)
+Add-Type -AssemblyName System.Drawing
+$lines = Get-Content -Path $TextFile -Encoding UTF8
+for ($c = 0; $c -lt $Copies; $c++) {
+  $doc = New-Object System.Drawing.Printing.PrintDocument
+  $doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+  if ($PrinterName -and $PrinterName.Trim().Length -gt 0) {
+    $doc.PrinterSettings.PrinterName = $PrinterName.Trim()
+  }
+  $font = New-Object System.Drawing.Font("Consolas", ${fontSize})
+  $script:lineIdx = 0
+  $doc.add_PrintPage({
+    param($sender, $ev)
+    $y = 6
+    $lineHeight = $font.GetHeight($ev.Graphics) + 1
+    while ($script:lineIdx -lt $lines.Count) {
+      $ev.Graphics.DrawString($lines[$script:lineIdx], $font, [System.Drawing.Brushes]::Black, 4, $y)
+      $y += $lineHeight
+      $script:lineIdx++
+      if ($y -gt $ev.MarginBounds.Bottom -and $script:lineIdx -lt $lines.Count) {
+        $ev.HasMorePages = $true
+        return
+      }
+    }
+    $ev.HasMorePages = $false
+  })
+  $doc.Print()
+  $font.Dispose()
+  $doc.Dispose()
+}
+`;
+  fs.writeFileSync(psPath, psContent, 'utf8');
+
   try {
-    const { chit, rawBytes, printerName, network, copies } = await req.json();
+    await execFileAsync(
+      'powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psPath, '-PrinterName', printerName, '-TextFile', txtPath, '-Copies', String(copies)],
+      { timeout: 10000 }
+    );
+  } finally {
+    try { fs.unlinkSync(txtPath); } catch {}
+    try { fs.unlinkSync(psPath); } catch {}
+  }
+}
+
+export async function POST(req: NextRequest) {
+  if (!(await authorizeHardwareRequest(req))) {
+    return NextResponse.json({ success: false, error: 'Unauthorized hardware print request' }, { status: 401 });
+  }
+  try {
+    const { chit, rawBytes, printerName, network, copies, plainText, gdiMode } = await req.json();
 
     if (!chit && (!Array.isArray(rawBytes) || rawBytes.length === 0)) {
       return NextResponse.json({ success: false, error: 'Chit payload missing' }, { status: 400 });
@@ -173,11 +234,32 @@ export async function POST(req: Request) {
       }
     }
 
-    // 2. Windows Spooler Thermal Printer (Precompiled Win32 Helper < 30ms)
+    // 2. Windows Spooler Thermal Printer (Precompiled Win32 Helper < 30ms + GDI budget printer fallback)
     if (process.platform === 'win32') {
+      const targetPrinter = (printerName || '').trim();
+      const resolvedPlainText =
+        typeof plainText === 'string' && plainText.trim().length > 0
+          ? plainText
+          : chit
+          ? buildPlainTextSlip(chit)
+          : '';
+      const widthMode: '58MM' | '80MM' =
+        String(chit?.paperWidth || '80MM').toUpperCase() === '58MM' ? '58MM' : '80MM';
+
+      if (gdiMode && resolvedPlainText) {
+        try {
+          await printViaWindowsGdi(targetPrinter, resolvedPlainText, widthMode, copyCount);
+          return NextResponse.json({ success: true, method: 'winspool_gdi_direct' });
+        } catch (gdiErr: any) {
+          return NextResponse.json(
+            { success: false, error: gdiErr?.message || 'GDI printing failed' },
+            { status: 500 }
+          );
+        }
+      }
+
       const tempPath = path.join(os.tmpdir(), `chit_escpos_${Date.now()}_${Math.random().toString(36).substring(7)}.bin`);
       fs.writeFileSync(tempPath, binaryBuffer);
-      const targetPrinter = (printerName || '').trim();
 
       try {
         const cachedExe = await ensureCompiledRawPrinterExe();
@@ -201,6 +283,17 @@ export async function POST(req: Request) {
       } catch (err: any) {
         try { fs.unlinkSync(tempPath); } catch {}
         const code = err?.code;
+
+        // If RAW spooler rejected the job (common on cheap GDI-only printers), fall back to Windows GDI PrintDocument
+        if (code === 3 && resolvedPlainText) {
+          try {
+            await printViaWindowsGdi(targetPrinter, resolvedPlainText, widthMode, copyCount);
+            return NextResponse.json({ success: true, method: 'winspool_gdi_fallback' });
+          } catch (gdiErr) {
+            console.warn('[API Print] GDI fallback also failed:', gdiErr);
+          }
+        }
+
         const label = targetPrinter || 'Default Windows Printer';
         const friendly = code === 2
           ? `Windows printer "${label}" was not found. Re-scan USB printers in Settings.`

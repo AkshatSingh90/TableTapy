@@ -19,6 +19,16 @@ import {
   LOW_STOCK_DISMISSED_PREFIX,
   showDashboardAlert,
 } from "@/utils/toastAlert";
+import {
+  BatchIngredientUsage,
+  loadPurchaseOrders,
+  loadStockTransfersForOutlets,
+  markPurchaseOrderReceived,
+  markStockTransferReceived,
+  PurchaseOrderRecord,
+  saveBatchProductionLog,
+  StockTransferRecord,
+} from "@/utils/supplyChain";
 
 // --- DATA MODEL ---
 interface StockLog {
@@ -110,6 +120,17 @@ export default function InventoryPage() {
   const [adjustAmount, setAdjustAmount] = useState('');
   const [adjustNote, setAdjustNote] = useState('');
   const [isAdjusting, setIsAdjusting] = useState(false);
+
+  // Floor Supply Chain State (GRN Receive, Branch Transfers Receive, Batch Cook)
+  const [pendingPos, setPendingPos] = useState<PurchaseOrderRecord[]>([]);
+  const [incomingTransfers, setIncomingTransfers] = useState<StockTransferRecord[]>([]);
+  const [isGrnModalOpen, setIsGrnModalOpen] = useState(false);
+  const [isTransferReceiveModalOpen, setIsTransferReceiveModalOpen] = useState(false);
+  const [isBatchCookModalOpen, setIsBatchCookModalOpen] = useState(false);
+  const [batchOutputId, setBatchOutputId] = useState('');
+  const [batchProducedQty, setBatchProducedQty] = useState('5');
+  const [batchInputs, setBatchInputs] = useState<BatchIngredientUsage[]>([]);
+  const [processingFloorOp, setProcessingFloorOp] = useState(false);
 
   // Form State
   const [newMaterial, setNewMaterial] = useState({
@@ -221,6 +242,17 @@ export default function InventoryPage() {
         setItems(fallbackLocal.filter((r: any) => r.category !== 'STAFF_ROSTER').map(mapRowToInventoryItem));
       }
     }
+
+    try {
+      const [poList, trList] = await Promise.all([
+        loadPurchaseOrders(supabase, restId),
+        loadStockTransfersForOutlets(supabase, [restId]),
+      ]);
+      setPendingPos(poList.filter((p) => p.status === 'ORDERED'));
+      setIncomingTransfers(
+        trList.filter((t) => t.to_restaurant_id === restId && t.status === 'DISPATCHED')
+      );
+    } catch {}
     setIsLoadingData(false);
   };
 
@@ -937,7 +969,7 @@ export default function InventoryPage() {
               </div>
               
               <div className="flex items-center gap-3 w-full md:w-auto">
-                <div className="relative w-full md:w-64 group">
+                <div className="relative w-full md:w-56 group">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 group-focus-within:text-[#E46254] transition-colors" size={16} />
                   <input 
                     value={searchQuery}
@@ -946,6 +978,46 @@ export default function InventoryPage() {
                     className="w-full bg-white border border-gray-200 rounded-lg pl-9 pr-3 py-1.5 text-[13px] font-medium text-gray-900 placeholder:text-gray-400 outline-none focus:border-[#E46254] transition-all"
                   />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setIsGrnModalOpen(true)}
+                  className="shrink-0 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 px-3 py-1.5 rounded-lg font-medium text-[12.5px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ShoppingCart size={14} className="text-[#E46254]" />
+                  <span>GRN</span>
+                  {pendingPos.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-bold leading-none">
+                      {pendingPos.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsTransferReceiveModalOpen(true)}
+                  className="shrink-0 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 px-3 py-1.5 rounded-lg font-medium text-[12.5px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <PackagePlus size={14} className="text-gray-500" />
+                  <span>Transfers</span>
+                  {incomingTransfers.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold leading-none">
+                      {incomingTransfers.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const firstSemi = items.find((i) => i.isSemiFinished) || items[0];
+                    setBatchOutputId(firstSemi?.id || '');
+                    setBatchProducedQty('5');
+                    setBatchInputs([]);
+                    setIsBatchCookModalOpen(true);
+                  }}
+                  className="shrink-0 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 px-3 py-1.5 rounded-lg font-medium text-[12.5px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ChefHat size={14} className="text-gray-500" />
+                  <span>Batch Cook</span>
+                </button>
                 <button onClick={() => { setEditingMaterialId(null); setNewMaterial({ name: '', category: 'Meat & Poultry', stock: '', threshold: '', storageUnit: 'kg', vendorUnit: 'kg', vendorToStorage: '1', costPerVendorUnit: '', prepLoss: '0', expiryDate: '', isSemiFinished: false }); setIsAddingMode(true); }} className="shrink-0 bg-[#E46254] hover:bg-[#D35546] text-white px-3.5 py-1.5 rounded-lg active:scale-95 transition-all font-medium text-[13px] flex items-center justify-center gap-1.5">
                   <Plus size={16} /> Add Material
                 </button>
@@ -1863,6 +1935,290 @@ export default function InventoryPage() {
               </div>
 
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* FLOOR GRN RECEIVE MODAL (PENDING POs FROM WEBSITE HQ) */}
+      {isGrnModalOpen && (
+        <div className="fixed inset-0 z-50 bg-gray-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-bold text-gray-900">Receive Purchase Orders (GRN)</h3>
+                <p className="text-[12px] text-gray-500">Confirm vendor deliveries to credit live kitchen stock.</p>
+              </div>
+              <button onClick={() => setIsGrnModalOpen(false)} className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg cursor-pointer">
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-5 max-h-[65vh] overflow-y-auto space-y-3">
+              {pendingPos.length === 0 ? (
+                <p className="text-center text-xs text-gray-500 py-8">
+                  No pending purchase orders. Create POs from Owner Admin Website -&gt; Supply Chain.
+                </p>
+              ) : (
+                pendingPos.map((po) => (
+                  <div key={po.id} className="p-4 rounded-xl border border-gray-200 bg-gray-50/60 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="font-mono text-xs font-bold text-gray-900">{po.po_number}</span>
+                        <p className="text-xs text-gray-600">Supplier: <strong>{po.vendor_name}</strong></p>
+                      </div>
+                      <span className="text-xs font-bold text-gray-900">{formatCleanInr(po.estimated_total)}</span>
+                    </div>
+                    <div className="text-[11.5px] text-gray-600 space-y-0.5">
+                      {(po.items_json || []).map((line) => (
+                        <div key={line.materialId} className="flex justify-between">
+                          <span>{line.materialName}</span>
+                          <span className="font-mono">{line.orderedQty} {line.vendorUnit} (+{line.orderedQty * (line.vendorToStorage || 1)} {line.storageUnit})</span>
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={processingFloorOp}
+                      onClick={async () => {
+                        if (!restaurantId) return;
+                        setProcessingFloorOp(true);
+                        const grnNo = `GRN-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${Math.floor(10 + Math.random() * 89)}`;
+                        for (const line of po.items_json || []) {
+                          const mat = items.find((i) => i.id === line.materialId || i.name.toLowerCase() === line.materialName.toLowerCase());
+                          if (mat) {
+                            const addStorage = Number(line.orderedQty || 0) * (Number(line.vendorToStorage || mat.vendorToStorage || 1) || 1);
+                            const nextStock = Math.max(0, Number(mat.stock || 0) + addStorage);
+                            await supabase
+                              .from('inventory_items')
+                              .update({
+                                stock: nextStock,
+                                cost_per_vendor_unit: line.unitCost > 0 ? line.unitCost : mat.costPerVendorUnit,
+                              })
+                              .eq('id', mat.id);
+                            await supabase.from('inventory_ledgers').insert({
+                              inventory_item_id: mat.id,
+                              type: 'DELIVERY',
+                              amount: addStorage,
+                              note: `GRN ${grnNo} (${po.po_number} · ${po.vendor_name})`,
+                            });
+                          }
+                        }
+                        await markPurchaseOrderReceived(supabase, restaurantId, po.id, {
+                          items_json: po.items_json.map((l) => ({ ...l, receivedQty: l.orderedQty })),
+                          received_total: po.estimated_total,
+                          grn_number: grnNo,
+                          received_by: 'Counter / Store Staff',
+                        });
+                        setPendingPos((prev) => prev.filter((x) => x.id !== po.id));
+                        setProcessingFloorOp(false);
+                        showDashboardAlert(`Received ${po.po_number} under ${grnNo}`, 'success');
+                        fetchInventory();
+                      }}
+                      className="w-full py-2 rounded-lg bg-[#E46254] hover:bg-[#D35546] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {processingFloorOp ? 'Receiving...' : 'Confirm Full GRN & Credit Stock'}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* INCOMING INTER-BRANCH TRANSFERS MODAL */}
+      {isTransferReceiveModalOpen && (
+        <div className="fixed inset-0 z-50 bg-gray-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-bold text-gray-900">Incoming Branch Transfers</h3>
+                <p className="text-[12px] text-gray-500">Accept dispatches from Central Kitchen / HQ outlets.</p>
+              </div>
+              <button onClick={() => setIsTransferReceiveModalOpen(false)} className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg cursor-pointer">
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-5 max-h-[65vh] overflow-y-auto space-y-3">
+              {incomingTransfers.length === 0 ? (
+                <p className="text-center text-xs text-gray-500 py-8">No incoming stock transfers awaiting receipt.</p>
+              ) : (
+                incomingTransfers.map((tr) => (
+                  <div key={tr.id} className="p-4 rounded-xl border border-gray-200 bg-gray-50/60 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="font-mono text-xs font-bold text-gray-900">{tr.transfer_number}</span>
+                        <p className="text-xs text-gray-600">From: <strong>{tr.from_restaurant_name || 'Central Kitchen'}</strong></p>
+                      </div>
+                      <span className="text-xs font-bold text-gray-900">{formatCleanInr(tr.total_value)}</span>
+                    </div>
+                    <div className="text-[11.5px] text-gray-600 space-y-0.5">
+                      {(tr.items_json || []).map((line) => (
+                        <div key={line.materialId} className="flex justify-between">
+                          <span>{line.materialName}</span>
+                          <span className="font-mono">+{line.qty} {line.storageUnit}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={processingFloorOp}
+                      onClick={async () => {
+                        if (!restaurantId) return;
+                        setProcessingFloorOp(true);
+                        for (const line of tr.items_json || []) {
+                          const existing = items.find((i) => i.name.trim().toLowerCase() === line.materialName.trim().toLowerCase());
+                          if (existing) {
+                            await supabase
+                              .from('inventory_items')
+                              .update({ stock: existing.stock + Number(line.qty || 0) })
+                              .eq('id', existing.id);
+                          } else {
+                            await supabase.from('inventory_items').insert({
+                              restaurant_id: restaurantId,
+                              name: line.materialName,
+                              category: 'Dry Goods',
+                              stock: Number(line.qty || 0),
+                              storage_unit: line.storageUnit || 'kg',
+                              vendor_unit: line.storageUnit || 'kg',
+                              vendor_to_storage: 1,
+                              cost_per_vendor_unit: line.unitCost || 0,
+                            });
+                          }
+                        }
+                        await markStockTransferReceived(supabase, tr.id, 'Branch Kitchen Staff');
+                        setIncomingTransfers((prev) => prev.filter((x) => x.id !== tr.id));
+                        setProcessingFloorOp(false);
+                        showDashboardAlert(`Received transfer ${tr.transfer_number} into stock`, 'success');
+                        fetchInventory();
+                      }}
+                      className="w-full py-2 rounded-lg bg-zinc-900 hover:bg-black disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {processingFloorOp ? 'Crediting...' : 'Accept & Credit Branch Stock'}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUB-RECIPE BATCH PRODUCTION MODAL */}
+      {isBatchCookModalOpen && (
+        <div className="fixed inset-0 z-50 bg-gray-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-bold text-gray-900">Cook Sub-Recipe Batch</h3>
+                <p className="text-[12px] text-gray-500">Deduct raw ingredients and credit prepared batch stock.</p>
+              </div>
+              <button onClick={() => setIsBatchCookModalOpen(false)} className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg cursor-pointer">
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-5 space-y-3.5 max-h-[65vh] overflow-y-auto">
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Prepared Batch Output Item</label>
+                <select
+                  value={batchOutputId}
+                  onChange={(e) => setBatchOutputId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs font-semibold outline-none"
+                >
+                  {items.map((it) => (
+                    <option key={it.id} value={it.id}>
+                      {it.name} ({it.storageUnit}){it.isSemiFinished ? ' · Sub-Recipe' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Yield Produced</label>
+                <input
+                  type="number"
+                  min={0.1}
+                  step="0.1"
+                  value={batchProducedQty}
+                  onChange={(e) => setBatchProducedQty(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs font-mono font-bold outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1.5">Raw Ingredients Consumed</label>
+                <div className="max-h-36 overflow-y-auto border border-gray-200 rounded-xl divide-y divide-gray-100">
+                  {items.filter((i) => i.id !== batchOutputId).map((raw) => {
+                    const entry = batchInputs.find((x) => x.materialId === raw.id);
+                    return (
+                      <div key={raw.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <span className="truncate">{raw.name}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.1"
+                          placeholder="0"
+                          value={entry ? entry.qty : ''}
+                          onChange={(e) => {
+                            const qty = Math.max(0, Number(e.target.value) || 0);
+                            setBatchInputs((prev) => {
+                              const rest = prev.filter((p) => p.materialId !== raw.id);
+                              return qty > 0
+                                ? [...rest, { materialId: raw.id, materialName: raw.name, qty, storageUnit: raw.storageUnit }]
+                                : rest;
+                            });
+                          }}
+                          className="w-20 px-2 py-1 rounded-lg border border-gray-200 text-right font-mono"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+            <div className="px-5 py-3.5 border-t border-gray-100 flex justify-end gap-2">
+              <button onClick={() => setIsBatchCookModalOpen(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-gray-600 hover:bg-gray-100 cursor-pointer">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={processingFloorOp || !batchOutputId || Number(batchProducedQty) <= 0}
+                onClick={async () => {
+                  const outItem = items.find((i) => i.id === batchOutputId);
+                  if (!restaurantId || !outItem) return;
+                  const produced = Math.max(0.01, Number(batchProducedQty) || 0);
+                  setProcessingFloorOp(true);
+                  let batchCost = 0;
+                  for (const inp of batchInputs) {
+                    const rawItem = items.find((i) => i.id === inp.materialId);
+                    if (rawItem) {
+                      const nextRaw = Math.max(0, rawItem.stock - inp.qty);
+                      const unitC = (rawItem.costPerVendorUnit || 0) / (rawItem.vendorToStorage || 1);
+                      batchCost += unitC * inp.qty;
+                      await supabase.from('inventory_items').update({ stock: nextRaw }).eq('id', rawItem.id);
+                    }
+                  }
+                  await supabase
+                    .from('inventory_items')
+                    .update({ stock: outItem.stock + produced, is_semi_finished: true })
+                    .eq('id', outItem.id);
+                  await saveBatchProductionLog(supabase, {
+                    restaurant_id: restaurantId,
+                    output_material_id: outItem.id,
+                    output_material_name: outItem.name,
+                    produced_qty: produced,
+                    storage_unit: outItem.storageUnit,
+                    ingredients_used_json: batchInputs,
+                    batch_cost: Math.round(batchCost * 100) / 100,
+                    cooked_by: 'Kitchen Staff',
+                  });
+                  setProcessingFloorOp(false);
+                  setIsBatchCookModalOpen(false);
+                  showDashboardAlert(`Logged +${produced} ${outItem.storageUnit} ${outItem.name} batch`, 'success');
+                  fetchInventory();
+                }}
+                className="px-4 py-2 rounded-xl bg-[#E46254] hover:bg-[#D35546] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+              >
+                {processingFloorOp ? 'Recording...' : 'Record Batch Production'}
+              </button>
+            </div>
           </div>
         </div>
       )}

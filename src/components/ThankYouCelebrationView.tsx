@@ -29,6 +29,7 @@ export interface SettlementData {
   effectiveSgstRate?: number;
   isComposition?: boolean;
   isInclusive?: boolean;
+  roundOff?: number;
   earnedCoins: number;
   totalCoins: number;
   previousCoins?: number;
@@ -369,6 +370,30 @@ export function ThankYouCelebrationView({
                         </span>
                       </div>
                     )}
+
+                    {(() => {
+                      const computedRoundOff =
+                        settlement.roundOff !== undefined
+                          ? settlement.roundOff
+                          : Math.round(
+                              (settlement.grandTotal -
+                                (settlement.subtotal -
+                                  (settlement.discount || 0) +
+                                  (settlement.serviceChargeAmount || 0) +
+                                  (settlement.isInclusive || settlement.isComposition ? 0 : settlement.taxAmount || 0))) *
+                                100
+                            ) / 100;
+                      if (Math.abs(computedRoundOff) < 0.005) return null;
+                      return (
+                        <div className="flex justify-between text-zinc-500">
+                          <span>Round Off</span>
+                          <span className="font-mono tabular-nums">
+                            {computedRoundOff >= 0 ? '+' : '-'}
+                            {formatCurrency(Math.abs(computedRoundOff))}
+                          </span>
+                        </div>
+                      );
+                    })()}
 
                     {/* Double-Rule Final Total Row */}
                     <div className="mt-2 pt-2.5 pb-1 border-t border-zinc-900/15 flex items-baseline justify-between text-zinc-950">

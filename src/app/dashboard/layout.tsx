@@ -37,6 +37,7 @@ import {
 } from "@/utils/roleAccess";
 import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
+import { startPrintQueueAutoDrain } from "@/lib/thermalPrinterBridge";
 import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
 import {
   ActiveShiftSession,
@@ -205,9 +206,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     setIsOpen(false);
   }, [pathname]);
 
-  // Start Background Outbox & Auto-Sync Engine and PWA Service Worker
+  // Start Background Outbox & Auto-Sync Engine, Persistent Print Queue, and PWA Service Worker
   useEffect(() => {
     OfflineSyncEngine.start();
+    const stopPrintQueueDrain = startPrintQueueAutoDrain();
 
     // Register PWA Service Worker for 100% offline startup in production, or clear in development
     if (typeof window !== "undefined" && "serviceWorker" in navigator) {
@@ -235,6 +237,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     return () => {
       OfflineSyncEngine.stop();
+      stopPrintQueueDrain();
     };
   }, []);
 

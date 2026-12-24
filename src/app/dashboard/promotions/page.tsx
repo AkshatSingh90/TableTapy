@@ -17,6 +17,17 @@ import {
   Repeat,
   CalendarDays,
   ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  ImagePlus,
+  Loader2,
+  Heart,
+  Coffee,
+  IceCreamCone,
+  GlassWater,
+  ArrowRight,
+  X,
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
@@ -24,15 +35,98 @@ import { showDashboardAlert } from "@/utils/toastAlert";
 import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteStore";
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
 import {
+  extractDishImageUrl,
+  extractVariantsFromDescription,
+  buildTaggedDescription,
+} from "@/utils/menuItemVariants";
+import {
+  uploadDishImageToImageKit,
+  getOptimizedImageUrl,
+} from "@/utils/imagekitUpload";
+import {
   PromotionsConfig,
   DEFAULT_PROMOTIONS_CONFIG,
   sanitizePromotionsConfig,
   parsePromotionsFromBgImage,
   LoyaltyMilestone,
-  CartUpsellRule,
+  BeforeBillDishSelection,
+  BeforeBillIconKey,
+  BEFORE_BILL_ICON_OPTIONS,
+  BEFORE_BILL_PRESET_TAGS,
   PromoCoupon,
   computePromotionsAnalytics,
+  resolveBeforeBillShowcaseItems,
+  formatCategoryTeaser,
+  getBeforeBillInviteLabel,
 } from "@/utils/promotionsEngine";
+
+const BEFORE_BILL_STARTER_NOTES: {
+  id: string;
+  chipLabel: string;
+  icon: BeforeBillIconKey;
+  headline: string;
+  message: string;
+  signoff: string;
+  inviteLabel: string;
+}[] = [
+  {
+    id: "sweet",
+    chipLabel: "Sweet finish",
+    icon: "dessert",
+    headline: "Room for something sweet?",
+    message:
+      "Take your time — desserts are made fresh to order and brought right to your table.",
+    signoff: "From our kitchen",
+    inviteLabel: "See desserts",
+  },
+  {
+    id: "drink",
+    chipLabel: "Juice & coolers",
+    icon: "drink",
+    headline: "Something chilled before you go?",
+    message:
+      "Freshly poured juices and house coolers, served cold whenever you're ready.",
+    signoff: "From our bar",
+    inviteLabel: "See drinks",
+  },
+  {
+    id: "coffee",
+    chipLabel: "Coffee & bakes",
+    icon: "coffee",
+    headline: "Coffee & a warm bake?",
+    message:
+      "Finish your meal with a fresh brew or something straight out of the oven.",
+    signoff: "House café",
+    inviteLabel: "Coffee & bakes",
+  },
+  {
+    id: "table",
+    chipLabel: "One last round",
+    icon: "heart",
+    headline: "Before we bring your bill…",
+    message:
+      "Still relaxing? Add one last favourite for the table in one tap — or skip anytime.",
+    signoff: "",
+    inviteLabel: "One last pick",
+  },
+];
+
+function renderPreviewIcon(iconKey: BeforeBillIconKey | undefined, size = 15) {
+  switch (iconKey) {
+    case "heart":
+      return <Heart size={size} className="text-[#E46254]" strokeWidth={2.2} />;
+    case "dessert":
+      return <IceCreamCone size={size} className="text-[#E46254]" strokeWidth={2.1} />;
+    case "drink":
+      return <GlassWater size={size} className="text-[#E46254]" strokeWidth={2.1} />;
+    case "coffee":
+      return <Coffee size={size} className="text-[#E46254]" strokeWidth={2.1} />;
+    case "sparkle":
+      return <Sparkles size={size} className="text-[#E46254]" strokeWidth={2.1} />;
+    default:
+      return null;
+  }
+}
 
 interface MenuItemOption {
   id: string;
@@ -40,6 +134,8 @@ interface MenuItemOption {
   category: string;
   base_price: number;
   is_available: boolean;
+  raw_description?: string;
+  img_url?: string;
 }
 
 interface OrderAnalyticsRow {
@@ -78,11 +174,10 @@ export default function PromotionsPage() {
   const [menuItems, setMenuItems] = useState<MenuItemOption[]>([]);
   const [ordersHistory, setOrdersHistory] = useState<OrderAnalyticsRow[]>([]);
 
-  // Upsell Builder State
-  const [newUpsellItemId, setNewUpsellItemId] = useState("");
-  const [newUpsellPrice, setNewUpsellPrice] = useState("");
-  const [newUpsellTagline, setNewUpsellTagline] = useState("Pair with your order");
-  const [newUpsellMinSpend, setNewUpsellMinSpend] = useState("0");
+  // Before-Bill Showcase Picker State
+  const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({});
+  const [showcaseSearch, setShowcaseSearch] = useState("");
+  const [uploadingDishId, setUploadingDishId] = useState<string | null>(null);
 
   // Coupon Builder State
   const [newCouponCode, setNewCouponCode] = useState("");
@@ -161,7 +256,7 @@ export default function PromotionsPage() {
         supabase.from("restaurants").select("name, bg_image").eq("id", restId).maybeSingle(),
         supabase
           .from("menu_items_v2")
-          .select("id, name, category, base_price, is_available")
+          .select("id, name, category, base_price, description, is_available")
           .eq("restaurant_id", restId)
           .order("name", { ascending: true }),
         supabase
@@ -198,6 +293,8 @@ export default function PromotionsPage() {
           category: String(m.category || "General"),
           base_price: Number(m.base_price || 0),
           is_available: m.is_available !== false,
+          raw_description: String(m.description || ""),
+          img_url: extractDishImageUrl(m.description),
         }));
       } else {
         try {
@@ -208,14 +305,12 @@ export default function PromotionsPage() {
             category: String(m.category || "General"),
             base_price: Number(m.base_price || 0),
             is_available: m.is_available !== false,
+            raw_description: String((m as any).description || ""),
+            img_url: extractDishImageUrl((m as any).description || ""),
           }));
         } catch {}
       }
       setMenuItems(loadedMenu);
-      if (loadedMenu.length > 0 && !newUpsellItemId) {
-        setNewUpsellItemId(loadedMenu[0].id);
-        setNewUpsellPrice(String(Math.max(0, Math.round(loadedMenu[0].base_price * 0.8))));
-      }
 
       if (Array.isArray(ordersRes.data)) {
         setOrdersHistory(ordersRes.data as OrderAnalyticsRow[]);
@@ -292,42 +387,191 @@ export default function PromotionsPage() {
     }));
   };
 
-  // Upsell helpers
-  const handleSelectNewUpsellItem = (itemId: string) => {
-    setNewUpsellItemId(itemId);
-    const matched = menuItems.find((m) => m.id === itemId);
-    if (matched) {
-      setNewUpsellPrice(String(Math.max(0, Math.round(matched.base_price * 0.8))));
+  // Before-Bill Showcase Category & Dish Picker Helpers
+  const menuByCategory = useMemo(() => {
+    const groups = new Map<string, MenuItemOption[]>();
+    for (const item of menuItems) {
+      const cat = String(item.category || "General").trim() || "General";
+      if (!groups.has(cat)) groups.set(cat, []);
+      groups.get(cat)!.push(item);
     }
+    return Array.from(groups.entries()).map(([category, items]) => ({
+      category,
+      items,
+      availableCount: items.filter((i) => i.is_available).length,
+    }));
+  }, [menuItems]);
+
+  const resolvedShowcasePreview = useMemo(
+    () =>
+      resolveBeforeBillShowcaseItems(
+        { ...config, beforeBillEnabled: true },
+        menuItems
+      ),
+    [config, menuItems]
+  );
+
+  const toggleWholeCategory = (category: string) => {
+    setConfig((prev) => {
+      const lower = category.trim().toLowerCase();
+      const exists = (prev.beforeBillWholeCategories || []).some(
+        (c) => c.trim().toLowerCase() === lower
+      );
+      const nextCats = exists
+        ? prev.beforeBillWholeCategories.filter((c) => c.trim().toLowerCase() !== lower)
+        : [...(prev.beforeBillWholeCategories || []), category];
+      return {
+        ...prev,
+        beforeBillEnabled: !exists ? true : prev.beforeBillEnabled,
+        beforeBillWholeCategories: nextCats,
+      };
+    });
   };
 
-  const handleAddUpsell = () => {
-    const dish = menuItems.find((m) => m.id === newUpsellItemId);
-    if (!dish) {
-      showDashboardAlert("Please select a menu dish for the upsell.");
-      return;
+  const togglePickedDish = (dish: MenuItemOption) => {
+    setConfig((prev) => {
+      const exists = (prev.beforeBillPickedItems || []).some(
+        (p) => p.menuItemId === dish.id
+      );
+      if (exists) {
+        return {
+          ...prev,
+          beforeBillPickedItems: prev.beforeBillPickedItems.filter(
+            (p) => p.menuItemId !== dish.id
+          ),
+        };
+      }
+      const nextItem: BeforeBillDishSelection = {
+        id: `bb-${Date.now()}-${dish.id.slice(0, 6)}`,
+        menuItemId: dish.id,
+        menuItemName: dish.name,
+        category: dish.category || "General",
+        originalPrice: dish.base_price,
+        offerPrice: undefined,
+        tagline: "",
+        active: true,
+      };
+      return {
+        ...prev,
+        beforeBillEnabled: true,
+        beforeBillPickedItems: [...(prev.beforeBillPickedItems || []), nextItem],
+      };
+    });
+  };
+
+  const updatePickedDishField = (
+    dish: MenuItemOption,
+    field: "offerPrice" | "tagline",
+    val: string
+  ) => {
+    setConfig((prev) => {
+      const existing = (prev.beforeBillPickedItems || []).find(
+        (p) => p.menuItemId === dish.id
+      );
+      if (!existing) {
+        const created: BeforeBillDishSelection = {
+          id: `bb-${Date.now()}-${dish.id.slice(0, 6)}`,
+          menuItemId: dish.id,
+          menuItemName: dish.name,
+          category: dish.category || "General",
+          originalPrice: dish.base_price,
+          offerPrice:
+            field === "offerPrice" && val.trim() !== ""
+              ? Math.max(0, Number(val) || 0)
+              : undefined,
+          tagline: field === "tagline" ? val : "",
+          active: true,
+        };
+        return {
+          ...prev,
+          beforeBillEnabled: true,
+          beforeBillPickedItems: [...(prev.beforeBillPickedItems || []), created],
+        };
+      }
+      return {
+        ...prev,
+        beforeBillPickedItems: prev.beforeBillPickedItems.map((p) => {
+          if (p.menuItemId !== dish.id) return p;
+          if (field === "offerPrice") {
+            return {
+              ...p,
+              offerPrice: val.trim() === "" ? undefined : Math.max(0, Number(val) || 0),
+            };
+          }
+          return { ...p, tagline: val };
+        }),
+      };
+    });
+  };
+
+  const togglePickedDishTag = (dish: MenuItemOption, tag: string) => {
+    setConfig((prev) => {
+      const existing = (prev.beforeBillPickedItems || []).find(
+        (p) => p.menuItemId === dish.id
+      );
+      if (!existing) {
+        const created: BeforeBillDishSelection = {
+          id: `bb-${Date.now()}-${dish.id.slice(0, 6)}`,
+          menuItemId: dish.id,
+          menuItemName: dish.name,
+          category: dish.category || "General",
+          originalPrice: dish.base_price,
+          tagline: "",
+          tags: [tag],
+          active: true,
+        };
+        return {
+          ...prev,
+          beforeBillEnabled: true,
+          beforeBillPickedItems: [...(prev.beforeBillPickedItems || []), created],
+        };
+      }
+      const currentTags = Array.isArray(existing.tags) ? existing.tags : [];
+      const hasTag = currentTags.includes(tag);
+      const nextTags = hasTag
+        ? currentTags.filter((t) => t !== tag)
+        : currentTags.length >= 2
+        ? [...currentTags.slice(1), tag]
+        : [...currentTags, tag];
+      return {
+        ...prev,
+        beforeBillPickedItems: prev.beforeBillPickedItems.map((p) =>
+          p.menuItemId === dish.id ? { ...p, tags: nextTags } : p
+        ),
+      };
+    });
+  };
+
+  const handleQuickUploadDishPhoto = async (dish: MenuItemOption, file: File) => {
+    if (!restaurantId || !file) return;
+    setUploadingDishId(dish.id);
+    try {
+      const { url } = await uploadDishImageToImageKit(file, restaurantId);
+      const { cleanDescription, config: variantsCfg } = extractVariantsFromDescription(
+        dish.raw_description || "",
+        dish.base_price
+      );
+      const updatedDesc = buildTaggedDescription(cleanDescription, variantsCfg, restaurantId, url);
+      const { error } = await supabase
+        .from("menu_items_v2")
+        .update({ description: updatedDesc })
+        .eq("id", dish.id)
+        .eq("restaurant_id", restaurantId);
+      if (error) {
+        showDashboardAlert("Could not save photo: " + error.message);
+        return;
+      }
+      setMenuItems((prev) =>
+        prev.map((m) =>
+          m.id === dish.id ? { ...m, raw_description: updatedDesc, img_url: url } : m
+        )
+      );
+      showDashboardAlert(`Photo saved for "${dish.name}"!`);
+    } catch (err: any) {
+      showDashboardAlert(err?.message || "Photo upload failed. Please try a JPG, PNG, or WebP file.");
+    } finally {
+      setUploadingDishId(null);
     }
-    if (config.upsells.some((u) => u.menuItemId === dish.id)) {
-      showDashboardAlert(`"${dish.name}" is already in your upsells list.`);
-      return;
-    }
-    const offerPrice = Math.max(0, Number(newUpsellPrice) || dish.base_price);
-    const rule: CartUpsellRule = {
-      id: `up-${Date.now()}`,
-      menuItemId: dish.id,
-      menuItemName: dish.name,
-      originalPrice: dish.base_price,
-      offerPrice,
-      tagline: newUpsellTagline.trim() || "Pair with your meal",
-      minCartSpend: Math.max(0, Number(newUpsellMinSpend) || 0),
-      active: true,
-    };
-    setConfig((prev) => ({
-      ...prev,
-      upsellsEnabled: true,
-      upsells: [...prev.upsells, rule],
-    }));
-    showDashboardAlert(`Added "${dish.name}" to 1-tap cart upsells. Click Save Changes to publish.`);
   };
 
   // Coupon helpers
@@ -371,10 +615,14 @@ export default function PromotionsPage() {
     showDashboardAlert(`Created promo code "${cleanCode}". Click Save Changes to publish.`);
   };
 
+  const hasBeforeBillSelection =
+    (config.beforeBillWholeCategories?.length || 0) > 0 ||
+    (config.beforeBillPickedItems?.some((u) => u.active) ?? false);
+
   const activeEnginesCount =
     (config.loyaltyEnabled ? 1 : 0) +
     (config.cartBoosterEnabled ? 1 : 0) +
-    (config.upsellsEnabled && config.upsells.some((u) => u.active) ? 1 : 0) +
+    (config.beforeBillEnabled && hasBeforeBillSelection ? 1 : 0) +
     (config.couponsEnabled && config.coupons.some((c) => c.active) ? 1 : 0);
 
   if (loading) {
@@ -399,7 +647,7 @@ export default function PromotionsPage() {
                 Promotions &amp; Growth
               </h1>
               <p className="text-zinc-500 text-xs mt-0.5">
-                Full control over coins, threshold rewards, 1-tap upsells, and trackable promo codes across QR &amp; POS.
+                Full control over coins, threshold rewards, before-bill dessert/drink showcase, and trackable promo codes across QR &amp; POS.
               </p>
             </div>
 
@@ -435,7 +683,7 @@ export default function PromotionsPage() {
               [
                 { id: "OVERVIEW", label: "Overview & Data", icon: BarChart3 },
                 { id: "COINS", label: "Coins & Comeback", icon: Coins },
-                { id: "BOOSTERS", label: "Boosters & Upsells", icon: Gift },
+                { id: "BOOSTERS", label: "Boosters & Finale", icon: Gift },
                 {
                   id: "COUPONS",
                   label: `Promo Codes${config.coupons.length > 0 ? ` (${config.coupons.length})` : ""}`,
@@ -515,13 +763,13 @@ export default function PromotionsPage() {
 
                 <div className="bg-white rounded-2xl border border-zinc-200/75 p-4 space-y-1">
                   <span className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">
-                    1-Tap Upsell Sales
+                    Before-Bill Add-On Sales
                   </span>
                   <div className="text-xl font-bold font-mono text-zinc-950 tabular-nums">
                     {formatCurrency(analytics.upsellRevenueDriven)}
                   </div>
                   <p className="text-[11px] text-zinc-500">
-                    From {analytics.upsellOrdersCount} upsell orders
+                    From {analytics.upsellOrdersCount} add-on rounds
                   </p>
                 </div>
 
@@ -569,10 +817,10 @@ export default function PromotionsPage() {
                     tab: "BOOSTERS" as const,
                   },
                   {
-                    title: "1-Tap Cart Upsells",
-                    desc: `${config.upsells.filter((u) => u.active).length} active pairing offers in QR cart`,
-                    enabled: config.upsellsEnabled,
-                    onToggle: () => setConfig((p) => ({ ...p, upsellsEnabled: !p.upsellsEnabled })),
+                    title: "Before-Bill Showcase",
+                    desc: `${resolvedShowcasePreview.length} dishes curated (${config.beforeBillWholeCategories.length} whole categories, ${config.beforeBillPickedItems.length} picked)`,
+                    enabled: config.beforeBillEnabled,
+                    onToggle: () => setConfig((p) => ({ ...p, beforeBillEnabled: !p.beforeBillEnabled })),
                     tab: "BOOSTERS" as const,
                   },
                   {
@@ -615,10 +863,10 @@ export default function PromotionsPage() {
                   </span>
                 </div>
 
-                {config.coupons.length === 0 && config.upsells.length === 0 ? (
+                {config.coupons.length === 0 && !hasBeforeBillSelection && Object.keys(analytics.upsellStats).length === 0 ? (
                   <div className="px-5 py-10 text-center space-y-2">
                     <p className="text-xs text-zinc-500">
-                      No promo codes or upsells configured yet. Add one in the{" "}
+                      No promo codes or before-bill items configured yet. Add them in{" "}
                       <button
                         type="button"
                         onClick={() => setActiveTab("COUPONS")}
@@ -632,9 +880,9 @@ export default function PromotionsPage() {
                         onClick={() => setActiveTab("BOOSTERS")}
                         className="text-[#E46254] font-semibold hover:underline cursor-pointer"
                       >
-                        Boosters &amp; Upsells
+                        Boosters &amp; Finale
                       </button>{" "}
-                      tab to start tracking live ROI.
+                      to start tracking live ROI.
                     </p>
                   </div>
                 ) : (
@@ -694,28 +942,29 @@ export default function PromotionsPage() {
                             </tr>
                           );
                         })}
-                        {config.upsells.map((up) => {
-                          const st = analytics.upsellStats[up.menuItemName.toLowerCase()] || {
+                        {resolvedShowcasePreview.map((item) => {
+                          const st = analytics.upsellStats[item.name.toLowerCase()] || {
                             orders: 0,
                             qty: 0,
                             revenue: 0,
                           };
                           return (
-                            <tr key={up.id} className="hover:bg-zinc-50/60">
+                            <tr key={item.id} className="hover:bg-zinc-50/60">
                               <td className="px-5 py-3 font-semibold text-zinc-900">
-                                {up.menuItemName}
+                                {item.name}
                                 <span className="block font-normal text-[11px] text-zinc-400">
-                                  Cart Upsell @ {formatCurrency(up.offerPrice)}
+                                  {item.category} · {formatCurrency(item.offerPrice)}
+                                  {item.regularPrice > item.offerPrice ? ` (was ${formatCurrency(item.regularPrice)})` : ""}
                                 </span>
                               </td>
-                              <td className="px-5 py-3 text-zinc-600">1-Tap Upsell</td>
+                              <td className="px-5 py-3 text-zinc-600">Before-Bill Showcase</td>
                               <td className="px-5 py-3">
                                 <span
                                   className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
-                                    up.active ? "bg-emerald-50 text-emerald-700" : "bg-zinc-100 text-zinc-500"
+                                    config.beforeBillEnabled ? "bg-emerald-50 text-emerald-700" : "bg-zinc-100 text-zinc-500"
                                   }`}
                                 >
-                                  {up.active ? "Active" : "Paused"}
+                                  {config.beforeBillEnabled ? "Active" : "Paused"}
                                 </span>
                               </td>
                               <td className="px-5 py-3 text-right font-mono font-semibold text-zinc-800">
@@ -1250,171 +1499,598 @@ export default function PromotionsPage() {
                 </div>
               </section>
 
-              {/* 1-Tap Cart Checkout Upsells */}
-              <section className="bg-white rounded-2xl border border-zinc-200/75 p-5 md:p-6 space-y-4">
+              {/* Before-Bill Finale Showcase (Desserts, Coolers & Add-Ons) */}
+              <section className="bg-white rounded-2xl border border-zinc-200/75 p-5 md:p-6 space-y-5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
                       <TrendingUp size={17} className="text-[#E46254]" />
                       <h2 className="text-[15.5px] font-bold text-zinc-950">
-                        1-Tap Checkout Cart Upsells
+                        Before-Bill Finale Showcase
                       </h2>
                     </div>
                     <p className="text-xs text-zinc-500 mt-0.5">
-                      Pick high-margin dishes or combos to show as 1-tap add-on deals inside the guest QR cart.
+                      Shown once when a table taps Request Bill or Pay — guests can add desserts or drinks in 1 tap, or tap Skip.
                     </p>
                   </div>
                   <ToggleSwitch
-                    active={config.upsellsEnabled}
-                    onClick={() => setConfig((p) => ({ ...p, upsellsEnabled: !p.upsellsEnabled }))}
+                    active={config.beforeBillEnabled}
+                    onClick={() =>
+                      setConfig((p) => ({ ...p, beforeBillEnabled: !p.beforeBillEnabled }))
+                    }
                   />
                 </div>
 
-                {/* Add New Upsell Builder */}
-                <div className="p-4 rounded-xl bg-[#FAF8F7] border border-zinc-200/75 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                  <div className="sm:col-span-4 space-y-1">
-                    <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
-                      Menu Dish
-                    </label>
-                    <select
-                      value={newUpsellItemId}
-                      onChange={(e) => handleSelectNewUpsellItem(e.target.value)}
-                      className="w-full px-3 py-2 text-xs font-semibold rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254] cursor-pointer"
-                    >
-                      {menuItems.length === 0 ? (
-                        <option value="">No menu items found</option>
-                      ) : (
-                        menuItems.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name} (₹{m.base_price})
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
+                {/* Owner-Editable Hospitality Message + Live Guest Preview */}
+                {(() => {
+                  const previewCategories = Array.from(
+                    new Set(resolvedShowcasePreview.map((i) => i.category))
+                  );
+                  const previewCategoryTeaser = formatCategoryTeaser(previewCategories);
+                  const previewInviteCta = getBeforeBillInviteLabel(config, previewCategories);
+                  const previewIcon = renderPreviewIcon(config.beforeBillIcon, 15);
+                  const previewHeadline =
+                    (config.beforeBillHeadline || "").trim() || "Anything else for the table?";
+                  const previewMessage = (config.beforeBillSubtitle || "").trim();
+                  const previewSignoff = (config.beforeBillSignoff || "").trim();
 
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
-                      Deal Price (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={newUpsellPrice}
-                      onChange={(e) => setNewUpsellPrice(e.target.value)}
-                      className="w-full px-3 py-2 text-xs font-mono font-bold rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
-                    />
-                  </div>
-
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
-                      Min Cart (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={newUpsellMinSpend}
-                      onChange={(e) => setNewUpsellMinSpend(e.target.value)}
-                      className="w-full px-3 py-2 text-xs font-mono font-bold rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
-                    />
-                  </div>
-
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
-                      Short Tagline
-                    </label>
-                    <input
-                      type="text"
-                      value={newUpsellTagline}
-                      onChange={(e) => setNewUpsellTagline(e.target.value)}
-                      placeholder="Pair with meal"
-                      className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
-                    />
-                  </div>
-
-                  <div className="sm:col-span-2">
-                    <button
-                      type="button"
-                      onClick={handleAddUpsell}
-                      disabled={menuItems.length === 0}
-                      className="w-full py-2 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <Plus size={13} />
-                      <span>Add Upsell</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Upsells List */}
-                {config.upsells.length === 0 ? (
-                  <p className="text-xs text-zinc-400 text-center py-4">
-                    No checkout upsells added yet. Pick a drink, side, or dessert above to lift average ticket value.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-zinc-100 border border-zinc-200/75 rounded-2xl overflow-hidden">
-                    {config.upsells.map((up) => {
-                      const st = analytics.upsellStats[up.menuItemName.toLowerCase()] || {
-                        orders: 0,
-                        qty: 0,
-                        revenue: 0,
-                      };
-                      return (
-                        <div
-                          key={up.id}
-                          className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white hover:bg-zinc-50/50"
-                        >
-                          <div className="space-y-0.5">
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-bold text-zinc-900">{up.menuItemName}</span>
-                              {up.tagline && (
-                                <span className="text-[11px] bg-zinc-100 text-zinc-600 px-2 py-0.5 rounded-full">
-                                  {up.tagline}
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-3 text-xs text-zinc-500">
-                              <span className="font-mono font-bold text-[#E46254]">
-                                ₹{up.offerPrice}
-                              </span>
-                              {up.originalPrice > up.offerPrice && (
-                                <span className="font-mono line-through text-zinc-400">
-                                  ₹{up.originalPrice}
-                                </span>
-                              )}
-                              {up.minCartSpend > 0 && <span>· Cart ₹{up.minCartSpend}+</span>}
-                              <span>· Sold {st.qty} ({formatCurrency(st.revenue)})</span>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-3 self-end sm:self-auto">
-                            <ToggleSwitch
-                              active={up.active}
-                              onClick={() =>
-                                setConfig((p) => ({
-                                  ...p,
-                                  upsells: p.upsells.map((x) =>
-                                    x.id === up.id ? { ...x, active: !x.active } : x
-                                  ),
-                                }))
-                              }
-                            />
+                  return (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                      {/* Left: Message Editor */}
+                      <div className="lg:col-span-7 p-4 rounded-2xl bg-[#FAF8F7] border border-zinc-200/75 space-y-3.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider mr-1">
+                            Starter notes:
+                          </span>
+                          {BEFORE_BILL_STARTER_NOTES.map((tpl) => (
                             <button
+                              key={tpl.id}
                               type="button"
                               onClick={() =>
                                 setConfig((p) => ({
                                   ...p,
-                                  upsells: p.upsells.filter((x) => x.id !== up.id),
+                                  beforeBillIcon: tpl.icon,
+                                  beforeBillHeadline: tpl.headline,
+                                  beforeBillSubtitle: tpl.message,
+                                  beforeBillSignoff: tpl.signoff,
+                                  beforeBillInviteLabel: tpl.inviteLabel,
                                 }))
                               }
-                              className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer transition-colors"
-                              title="Delete upsell"
+                              className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white hover:bg-zinc-900 hover:text-white text-zinc-700 border border-zinc-200 transition-colors cursor-pointer"
                             >
-                              <Trash2 size={14} />
+                              {tpl.chipLabel}
                             </button>
+                          ))}
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
+                            Guest Headline
+                          </label>
+                          <input
+                            type="text"
+                            value={config.beforeBillHeadline}
+                            onChange={(e) =>
+                              setConfig((p) => ({ ...p, beforeBillHeadline: e.target.value }))
+                            }
+                            placeholder="e.g. Room for something sweet?"
+                            className="w-full px-3 py-2 text-xs font-semibold rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
+                              Personal Guest Message
+                            </label>
+                            <span
+                              className={`text-[10.5px] font-mono ${
+                                config.beforeBillSubtitle.length > 160
+                                  ? "text-amber-700 font-semibold"
+                                  : "text-zinc-400"
+                              }`}
+                            >
+                              {config.beforeBillSubtitle.length}/160
+                            </span>
+                          </div>
+                          <textarea
+                            rows={3}
+                            maxLength={220}
+                            value={config.beforeBillSubtitle}
+                            onChange={(e) =>
+                              setConfig((p) => ({ ...p, beforeBillSubtitle: e.target.value }))
+                            }
+                            placeholder="Write a warm note guests will read before ordering (e.g. Fresh juices and desserts made to order — take your time!)"
+                            className="w-full px-3 py-2 text-xs leading-relaxed rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254] resize-none"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
+                              Note Sign-off (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={config.beforeBillSignoff}
+                              onChange={(e) =>
+                                setConfig((p) => ({ ...p, beforeBillSignoff: e.target.value }))
+                              }
+                              placeholder="e.g. From our kitchen"
+                              className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
+                              On-Table Pill Label (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={config.beforeBillInviteLabel}
+                              onChange={(e) =>
+                                setConfig((p) => ({ ...p, beforeBillInviteLabel: e.target.value }))
+                              }
+                              placeholder={
+                                previewCategories[0]
+                                  ? `Auto: Browse ${previewCategories[0]}`
+                                  : "Auto: See picks"
+                              }
+                              className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
+                            />
                           </div>
                         </div>
-                      );
-                    })}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+                          <div className="sm:col-span-7 space-y-1.5">
+                            <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider block">
+                              Accent Icon
+                            </label>
+                            <div className="flex flex-wrap gap-1.5">
+                              {BEFORE_BILL_ICON_OPTIONS.map((opt) => {
+                                const active = (config.beforeBillIcon || "none") === opt.key;
+                                return (
+                                  <button
+                                    key={opt.key}
+                                    type="button"
+                                    onClick={() =>
+                                      setConfig((p) => ({ ...p, beforeBillIcon: opt.key }))
+                                    }
+                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                      active
+                                        ? "bg-zinc-900 text-white border-zinc-900"
+                                        : "bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="sm:col-span-5 space-y-1">
+                            <label className="text-[10.5px] font-semibold text-zinc-500 uppercase tracking-wider">
+                              Skip Button Text
+                            </label>
+                            <input
+                              type="text"
+                              value={config.beforeBillSkipLabel}
+                              onChange={(e) =>
+                                setConfig((p) => ({ ...p, beforeBillSkipLabel: e.target.value }))
+                              }
+                              placeholder="Auto default"
+                              className="w-full px-3 py-1.5 text-xs font-medium rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Right: Live Guest Preview */}
+                      <div className="lg:col-span-5 p-4 rounded-2xl border border-zinc-200/80 bg-zinc-50/70 flex flex-col justify-between gap-3.5">
+                        <div className="space-y-3">
+                          <p className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-500">
+                            Live Guest Preview
+                          </p>
+
+                          {/* Preview 1: On-Table Dining Pill */}
+                          <div className="space-y-1.5">
+                            <span className="text-[10.5px] font-medium text-zinc-400 block">
+                              1. While dining (above View Table Bill)
+                            </span>
+                            <div className="flex items-center justify-between gap-2 pl-3 pr-2 py-2 rounded-2xl border border-[#E46254]/25 bg-white shadow-2xs">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="w-2 h-2 rounded-full bg-[#E46254] shrink-0" />
+                                <span className="text-[11.5px] font-bold text-zinc-900 truncate">
+                                  {(config.beforeBillHeadline || "").trim() ||
+                                    previewCategoryTeaser ||
+                                    "Your curated picks"}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-bold text-white bg-[#E46254]">
+                                  <span className="whitespace-nowrap">{previewInviteCta}</span>
+                                  <ArrowRight size={10.5} />
+                                </span>
+                                <span className="w-5 h-5 rounded-full bg-zinc-100 flex items-center justify-center text-zinc-400">
+                                  <X size={10.5} />
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Preview 2: Hospitality Note Card inside Sheet */}
+                          <div className="space-y-1.5">
+                            <span className="text-[10.5px] font-medium text-zinc-400 block">
+                              2. Message card inside showcase sheet
+                            </span>
+                            <div
+                              className="p-4 rounded-2xl border space-y-2"
+                              style={{
+                                background:
+                                  "linear-gradient(145deg, rgba(228,98,84,0.10) 0%, rgba(228,98,84,0.03) 100%)",
+                                borderColor: "rgba(228,98,84,0.20)",
+                              }}
+                            >
+                              {(previewIcon || previewCategoryTeaser) && (
+                                <div className="flex items-center gap-2">
+                                  {previewIcon && (
+                                    <span className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 bg-[#E46254]/12 border border-[#E46254]/20">
+                                      {previewIcon}
+                                    </span>
+                                  )}
+                                  {previewCategoryTeaser && (
+                                    <span className="text-[10.5px] font-semibold text-zinc-600">
+                                      {resolvedShowcasePreview.length}{" "}
+                                      {resolvedShowcasePreview.length === 1 ? "pick" : "picks"} ·{" "}
+                                      {previewCategoryTeaser}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              <h4 className="text-[17px] font-extrabold text-zinc-950 leading-snug tracking-tight">
+                                {previewHeadline}
+                              </h4>
+                              {previewMessage ? (
+                                <p className="text-[12px] text-zinc-600 leading-relaxed whitespace-pre-line">
+                                  {previewMessage}
+                                </p>
+                              ) : (
+                                <p className="text-[11px] text-zinc-400 italic">
+                                  Add a personal message or pick a starter note on the left.
+                                </p>
+                              )}
+                              {previewSignoff && (
+                                <p className="text-[11px] font-semibold text-zinc-500">
+                                  — {previewSignoff}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {resolvedShowcasePreview.length === 0 ? (
+                          <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200/80 rounded-xl px-3 py-2 font-medium">
+                            Select at least 1 category or dish below to display this to guests.
+                          </p>
+                        ) : (
+                          <p className="text-[10.5px] text-zinc-400">
+                            Colors automatically adapt to each restaurant&apos;s live QR brand theme.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Live Selection Counter + Search Filter */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-zinc-900 text-white text-[11px] font-semibold">
+                      {resolvedShowcasePreview.length} live {resolvedShowcasePreview.length === 1 ? "dish" : "dishes"} selected
+                    </span>
+                    {resolvedShowcasePreview.length > 12 && (
+                      <span className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200/80 px-2.5 py-1 rounded-full">
+                        Tip: 6–10 curated items convert best (guest view folds extra items behind Show More)
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="relative w-full sm:w-64">
+                    <Search
+                      size={13.5}
+                      className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400"
+                    />
+                    <input
+                      type="text"
+                      value={showcaseSearch}
+                      onChange={(e) => setShowcaseSearch(e.target.value)}
+                      placeholder="Search categories or dishes..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-zinc-200 bg-white outline-none focus:border-[#E46254]"
+                    />
+                  </div>
+                </div>
+
+                {/* Category + Cherry-Pick Dish Accordion */}
+                {menuByCategory.length === 0 ? (
+                  <p className="text-xs text-zinc-400 text-center py-6">
+                    No menu items found yet. Add dishes in your menu first.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {menuByCategory
+                      .filter((grp) => {
+                        const q = showcaseSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          grp.category.toLowerCase().includes(q) ||
+                          grp.items.some((i) => i.name.toLowerCase().includes(q))
+                        );
+                      })
+                      .map((grp) => {
+                        const lowerCat = grp.category.trim().toLowerCase();
+                        const isWholeCat = (config.beforeBillWholeCategories || []).some(
+                          (c) => c.trim().toLowerCase() === lowerCat
+                        );
+                        const pickedInCat = (config.beforeBillPickedItems || []).filter(
+                          (p) =>
+                            p.active &&
+                            grp.items.some((i) => i.id === p.menuItemId)
+                        );
+                        const q = showcaseSearch.trim().toLowerCase();
+                        const isExpanded =
+                          Boolean(expandedCategories[grp.category]) ||
+                          (q.length > 0 &&
+                            !grp.category.toLowerCase().includes(q) &&
+                            grp.items.some((i) => i.name.toLowerCase().includes(q)));
+
+                        const visibleDishes = q
+                          ? grp.items.filter(
+                              (i) =>
+                                grp.category.toLowerCase().includes(q) ||
+                                i.name.toLowerCase().includes(q)
+                            )
+                          : grp.items;
+
+                        return (
+                          <div
+                            key={grp.category}
+                            className={`rounded-2xl border transition-colors overflow-hidden ${
+                              isWholeCat || pickedInCat.length > 0
+                                ? "border-[#E46254]/45 bg-[#FFFDFC]"
+                                : "border-zinc-200/80 bg-white"
+                            }`}
+                          >
+                            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedCategories((prev) => ({
+                                    ...prev,
+                                    [grp.category]: !prev[grp.category],
+                                  }))
+                                }
+                                className="flex items-center gap-2.5 text-left cursor-pointer group"
+                              >
+                                <span className="text-zinc-400 group-hover:text-zinc-700">
+                                  {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                                </span>
+                                <div>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[13.5px] font-bold text-zinc-900">
+                                      {grp.category}
+                                    </span>
+                                    <span className="text-[11px] text-zinc-400 font-medium">
+                                      {grp.availableCount} live
+                                    </span>
+                                    {isWholeCat ? (
+                                      <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                                        Whole category
+                                      </span>
+                                    ) : pickedInCat.length > 0 ? (
+                                      <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254]">
+                                        {pickedInCat.length} picked
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </button>
+
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleWholeCategory(grp.category)}
+                                  className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    isWholeCat
+                                      ? "bg-emerald-600 text-white border-emerald-600"
+                                      : "bg-zinc-50 hover:bg-zinc-100 text-zinc-700 border-zinc-200"
+                                  }`}
+                                >
+                                  {isWholeCat ? "Whole Category ✓" : "Include Whole Category"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedCategories((prev) => ({
+                                      ...prev,
+                                      [grp.category]: !prev[grp.category],
+                                    }))
+                                  }
+                                  className="px-3 py-1.5 rounded-xl text-[11px] font-semibold bg-white hover:bg-zinc-50 text-zinc-700 border border-zinc-200 cursor-pointer"
+                                >
+                                  {isExpanded ? "Hide Dishes" : "Pick Dishes"}
+                                </button>
+                              </div>
+                            </div>
+
+                            {isExpanded && (
+                              <div className="px-4 pb-4 pt-2 border-t border-zinc-100 grid grid-cols-1 md:grid-cols-2 gap-2.5 bg-zinc-50/40">
+                                {visibleDishes.map((dish) => {
+                                  const pickedRule = (config.beforeBillPickedItems || []).find(
+                                    (p) => p.menuItemId === dish.id && p.active
+                                  );
+                                  const isPicked = Boolean(pickedRule);
+                                  const effectiveActive = isPicked || isWholeCat;
+                                  const st = analytics.upsellStats[dish.name.toLowerCase()];
+
+                                  return (
+                                    <div
+                                      key={dish.id}
+                                      className={`p-3 rounded-xl border transition-all space-y-2 ${
+                                        effectiveActive
+                                          ? "bg-white border-[#E46254]/50 shadow-2xs"
+                                          : "bg-white/70 border-zinc-200/75"
+                                      } ${!dish.is_available ? "opacity-55" : ""}`}
+                                    >
+                                      <div className="flex items-start justify-between gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => togglePickedDish(dish)}
+                                          className="flex items-start gap-2.5 text-left cursor-pointer flex-1"
+                                        >
+                                          <span
+                                            className={`mt-0.5 w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                              isPicked
+                                                ? "bg-[#E46254] border-[#E46254] text-white"
+                                                : isWholeCat
+                                                ? "bg-emerald-500 border-emerald-500 text-white"
+                                                : "border-zinc-300 bg-white"
+                                            }`}
+                                          >
+                                            {(isPicked || isWholeCat) && <Check size={11} strokeWidth={3} />}
+                                          </span>
+                                          <div className="min-w-0">
+                                            <p className="text-xs font-bold text-zinc-900 truncate">
+                                              {dish.name}
+                                            </p>
+                                            <p className="text-[11px] text-zinc-500 flex items-center gap-2 mt-0.5">
+                                              <span className="font-mono font-semibold text-zinc-700">
+                                                ₹{dish.base_price}
+                                              </span>
+                                              {!dish.is_available && (
+                                                <span className="text-rose-600 font-semibold">Out of stock</span>
+                                              )}
+                                              {isWholeCat && !isPicked && (
+                                                <span className="text-emerald-700 font-medium">Included via category</span>
+                                              )}
+                                              {st && st.qty > 0 && (
+                                                <span className="text-zinc-600">
+                                                  · Sold {st.qty} ({formatCurrency(st.revenue)})
+                                                </span>
+                                              )}
+                                            </p>
+                                          </div>
+                                        </button>
+
+                                        {/* Quick 1-click Photo Upload / Thumbnail */}
+                                        <label
+                                          className={`shrink-0 flex items-center gap-1.5 rounded-lg border transition-colors cursor-pointer ${
+                                            dish.img_url
+                                              ? "p-0.5 border-zinc-200 bg-white hover:border-zinc-400"
+                                              : "px-2 py-1 border-dashed border-zinc-300 bg-zinc-50 hover:bg-zinc-100 text-[10.5px] font-semibold text-zinc-600"
+                                          }`}
+                                          title={dish.img_url ? "Change dish photo" : "Upload dish photo (boosts conversion)"}
+                                        >
+                                          <input
+                                            type="file"
+                                            accept="image/jpeg,image/png,image/webp,image/avif"
+                                            className="hidden"
+                                            disabled={uploadingDishId === dish.id}
+                                            onChange={(e) => {
+                                              const f = e.target.files?.[0];
+                                              e.target.value = "";
+                                              if (f) handleQuickUploadDishPhoto(dish, f);
+                                            }}
+                                          />
+                                          {uploadingDishId === dish.id ? (
+                                            <span className="px-1.5 py-0.5 flex items-center gap-1 text-[10px] text-zinc-500">
+                                              <Loader2 size={11} className="animate-spin" />
+                                            </span>
+                                          ) : dish.img_url ? (
+                                            <img
+                                              src={getOptimizedImageUrl(dish.img_url, 120)}
+                                              alt={dish.name}
+                                              className="w-8 h-8 rounded-md object-cover"
+                                            />
+                                          ) : (
+                                            <>
+                                              <ImagePlus size={12} className="text-zinc-500" />
+                                              <span>Add photo</span>
+                                            </>
+                                          )}
+                                        </label>
+                                      </div>
+
+                                      {effectiveActive && (
+                                        <div className="space-y-2 pt-1">
+                                          <div className="grid grid-cols-12 gap-2">
+                                            <div className="col-span-5">
+                                              <input
+                                                type="number"
+                                                min="0"
+                                                value={
+                                                  pickedRule?.offerPrice !== undefined
+                                                    ? String(pickedRule.offerPrice)
+                                                    : ""
+                                                }
+                                                onChange={(e) =>
+                                                  updatePickedDishField(dish, "offerPrice", e.target.value)
+                                                }
+                                                placeholder={`Deal ₹ (${dish.base_price})`}
+                                                className={`w-full px-2.5 py-1.5 text-[11px] font-mono rounded-lg border bg-zinc-50/70 focus:bg-white outline-none ${
+                                                  pickedRule?.offerPrice !== undefined && pickedRule.offerPrice > dish.base_price
+                                                    ? "border-rose-400 focus:border-rose-500"
+                                                    : "border-zinc-200 focus:border-[#E46254]"
+                                                }`}
+                                              />
+                                              {pickedRule?.offerPrice !== undefined && pickedRule.offerPrice > dish.base_price && (
+                                                <p className="text-[10px] font-semibold text-rose-600 mt-0.5">
+                                                  Higher than ₹{dish.base_price} menu price
+                                                </p>
+                                              )}
+                                            </div>
+                                            <div className="col-span-7">
+                                              <input
+                                                type="text"
+                                                value={pickedRule?.tagline || ""}
+                                                onChange={(e) =>
+                                                  updatePickedDishField(dish, "tagline", e.target.value)
+                                                }
+                                                placeholder="Optional short note"
+                                                className="w-full px-2.5 py-1.5 text-[11px] rounded-lg border border-zinc-200 bg-zinc-50/70 focus:bg-white outline-none focus:border-[#E46254]"
+                                              />
+                                            </div>
+                                          </div>
+
+                                          {/* Optional 1-Tap Sensory / Wait-Time Chips (max 2) */}
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            {BEFORE_BILL_PRESET_TAGS.map((tag) => {
+                                              const activeTag = Boolean(pickedRule?.tags?.includes(tag));
+                                              return (
+                                                <button
+                                                  key={tag}
+                                                  type="button"
+                                                  onClick={() => togglePickedDishTag(dish, tag)}
+                                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors cursor-pointer ${
+                                                    activeTag
+                                                      ? "bg-zinc-900 text-white border-zinc-900"
+                                                      : "bg-zinc-50 text-zinc-500 border-zinc-200 hover:border-zinc-300 hover:text-zinc-800"
+                                                  }`}
+                                                >
+                                                  {tag}
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </section>

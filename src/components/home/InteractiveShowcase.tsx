@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 
 export function InteractiveShowcase() {
-  const [activeTab, setActiveTab] = useState<'pos' | 'tables' | 'delivery' | 'kds'>('pos');
+  const [activeTab, setActiveTab] = useState<'pos' | 'tables' | 'gst' | 'kds'>('pos');
   const [selectedItem, setSelectedItem] = useState<string>('all');
   const [dualPrintSimulated, setDualPrintSimulated] = useState<boolean>(false);
 
@@ -55,14 +55,14 @@ export function InteractiveShowcase() {
           </button>
 
           <button
-            onClick={() => setActiveTab('delivery')}
+            onClick={() => setActiveTab('gst')}
             className={`px-4 sm:px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all duration-300 flex items-center gap-2 whitespace-nowrap ${
-              activeTab === 'delivery'
+              activeTab === 'gst'
                 ? 'bg-gradient-to-r from-[#E46254] to-[#C2410C] text-white shadow-lg shadow-[#E46254]/30'
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
             }`}
           >
-            <Smartphone size={15} /> UrbanPiper Delivery Hub
+            <Receipt size={15} /> GST &amp; CA Reporting
           </button>
 
           <button
@@ -351,99 +351,66 @@ export function InteractiveShowcase() {
             </div>
           )}
 
-          {/* TAB 3: URBANPIPER DELIVERY HUB */}
-          {activeTab === 'delivery' && (
+          {/* TAB 3: GST INVOICES, GSTR-1 & TALLY EXPORT */}
+          {activeTab === 'gst' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 animate-in fade-in duration-300">
-              {/* Left Column: Real-time Online Orders */}
+              {/* Left Column: Live Tax & GSTR-1 Summary */}
               <div className="lg:col-span-8 space-y-3">
                 <div className="flex items-center justify-between text-xs pb-2 border-b border-white/[0.06]">
                   <div className="flex items-center gap-2">
                     <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                    <span className="font-semibold text-white">Live Aggregator Stream</span>
-                    <span className="text-zinc-500 font-mono">(Atlas Webhook v2)</span>
+                    <span className="font-semibold text-white">CA-Ready GST Compliance</span>
+                    <span className="text-zinc-500 font-mono">(GSTR-1 + TallyPrime XML)</span>
                   </div>
-                  <span className="text-xs text-[#E46254] font-mono">2 Active Orders</span>
+                  <span className="text-xs text-[#E46254] font-mono">FY 26-27 Sequential</span>
                 </div>
 
-                {/* Swiggy Card */}
-                <div className="p-4 rounded-2xl backdrop-blur-2xl bg-white/[0.03] border border-orange-500/30 relative overflow-hidden shadow-lg">
+                <div className="p-4 rounded-2xl backdrop-blur-2xl bg-white/[0.03] border border-emerald-500/25 relative overflow-hidden shadow-lg">
                   <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-lg bg-[#FC8019] text-white text-[11px] font-bold tracking-wider">
-                        SWIGGY
+                      <span className="px-2.5 py-1 rounded-lg bg-[#E46254] text-white text-[11px] font-bold tracking-wider">
+                        TAX INVOICE
                       </span>
-                      <span className="font-mono text-xs text-white font-semibold">#SW-9842</span>
-                      <span className="text-[11px] text-zinc-400 font-mono">• 2 Items</span>
+                      <span className="font-mono text-xs text-white font-semibold">TT/26-27/0148</span>
+                      <span className="text-[11px] text-zinc-400 font-mono">• SAC 996331</span>
                     </div>
-                    <span className="text-xs font-mono text-orange-400 bg-orange-500/10 px-2 py-0.5 rounded border border-orange-500/20 animate-pulse">
-                      ⏱ Accept in 01:42
+                    <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+                      Settled via UPI
                     </span>
                   </div>
 
                   <div className="text-xs text-zinc-300 space-y-1 mb-4 font-sans">
-                    <p>• 2x Hyderabadi Mutton Dum Biryani (Spicy)</p>
-                    <p>• 1x Mirchi Ka Salan (Extra)</p>
-                    <p className="text-[11px] text-amber-300 italic">Note: Please do not add cutlery / napkins.</p>
+                    <p>• Taxable Value: ₹840.00 (Mixed Slabs 5% Food / 18% Beverages)</p>
+                    <p>• CGST + SGST + Explicit Round-Off (-₹0.20)</p>
+                    <p className="text-[11px] text-zinc-400 italic">Post-settlement refunds issue formal Credit Notes (CN/26-27/...)</p>
                   </div>
 
                   <div className="flex items-center justify-between pt-3 border-t border-white/[0.06]">
                     <div className="text-xs font-mono">
-                      <span className="text-zinc-500">Order Total: </span>
-                      <strong className="text-white">₹840.00</strong>
+                      <span className="text-zinc-500">Monthly Workbook: </span>
+                      <strong className="text-white">5-Sheet GSTR-1 (.xlsx)</strong>
                     </div>
                     <div className="flex gap-2">
-                      <button className="px-3 py-1.5 rounded-lg text-xs font-medium text-rose-400 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20">
-                        Reject (86 Out)
-                      </button>
-                      <button className="px-4 py-1.5 rounded-lg text-xs font-bold text-white bg-gradient-to-r from-emerald-600 to-emerald-500 hover:brightness-110 shadow-md">
-                        Accept (Est. 20m) &amp; Print KOT
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Zomato Card */}
-                <div className="p-4 rounded-2xl backdrop-blur-2xl bg-white/[0.03] border border-rose-500/30 relative overflow-hidden shadow-lg">
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-lg bg-[#E23744] text-white text-[11px] font-bold tracking-wider">
-                        ZOMATO
+                      <span className="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 bg-white/[0.06] border border-white/10">
+                        Tally XML
                       </span>
-                      <span className="font-mono text-xs text-white font-semibold">#ZM-4109</span>
-                      <span className="text-[11px] text-zinc-400 font-mono">• 3 Items</span>
+                      <span className="px-4 py-1.5 rounded-lg text-xs font-bold text-white bg-gradient-to-r from-emerald-600 to-emerald-500">
+                        Zoho Books CSV
+                      </span>
                     </div>
-                    <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                      Food Ready • Rider Arrived
-                    </span>
-                  </div>
-
-                  <div className="text-xs text-zinc-300 space-y-1 mb-4">
-                    <p>• 1x Paneer Tikka Masala</p>
-                    <p>• 3x Roomali Roti</p>
-                    <p>• 1x Virgin Mojito</p>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-3 border-t border-white/[0.06]">
-                    <div className="text-xs">
-                      <span className="text-zinc-400">Rider: </span>
-                      <strong className="text-zinc-200">Sanjay Kumar (KA 05 EQ 8812)</strong>
-                    </div>
-                    <button className="px-4 py-1.5 rounded-lg text-xs font-bold text-white bg-gradient-to-r from-[#E46254] to-[#C2410C]">
-                      Handover to Rider
-                    </button>
                   </div>
                 </div>
               </div>
 
-              {/* Right Column: Instant 86 Inventory Lock */}
+              {/* Right Column: Instant 86 Stock Control */}
               <div className="lg:col-span-4 rounded-2xl backdrop-blur-2xl bg-zinc-900/60 border border-white/[0.08] p-4 flex flex-col justify-between">
                 <div>
                   <div className="flex items-center gap-2 pb-3 border-b border-white/[0.06]">
                     <ShieldAlert size={16} className="text-[#E46254]" />
-                    <span className="text-xs font-bold text-white uppercase tracking-wider">Instant 86 Stock Lock</span>
+                    <span className="text-xs font-bold text-white uppercase tracking-wider">Instant 86 Floor Sync</span>
                   </div>
                   <p className="text-[11px] text-zinc-400 mt-2 leading-relaxed">
-                    Toggle an item OFF in TableTapy, and UrbanPiper marks it unavailable on both Swiggy &amp; Zomato in &lt;10 seconds.
+                    Toggle any dish OFF in Menu or Inventory, and Counter POS, Captain app, and QR Menu update instantaneously.
                   </p>
 
                   <div className="mt-4 space-y-2.5 text-xs">
@@ -464,7 +431,7 @@ export function InteractiveShowcase() {
 
                 <div className="pt-3 border-t border-white/[0.06]">
                   <span className="text-[10px] font-mono text-zinc-500 block text-center">
-                    Auto-sync active via UrbanPiper Partner Cloud
+                    Real-Time Sync Across POS, Captain &amp; QR
                   </span>
                 </div>
               </div>

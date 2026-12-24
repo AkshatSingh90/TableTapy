@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import QRCode from "react-qr-code";
 import { 
   X, 
@@ -10,6 +10,7 @@ import {
   Smartphone, 
   Banknote, 
   ArrowLeft, 
+  ArrowRight,
   Printer, 
   Loader2, 
   UtensilsCrossed,
@@ -25,16 +26,46 @@ import {
   QrCode,
   ShieldCheck,
   CreditCard,
-  RotateCcw
+  RotateCcw,
+  Plus,
+  Minus,
+  Users,
+  Coffee,
+  GlassWater,
+  Heart,
+  IceCreamCone
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
+import { isDarkColor } from "@/utils/colorExtractor";
 import { extractSessionId } from "@/utils/orderSession";
 import { TaxSettings, DEFAULT_TAX_SETTINGS, calculateBillTaxes } from "@/utils/tax";
 import {
   sanitizePromotionsConfig,
   evaluateCoinsEarned,
   extractPromoTagFromNote,
+  resolveBeforeBillShowcaseItems,
+  ResolvedBeforeBillItem,
+  BeforeBillIconKey,
+  formatCategoryTeaser,
 } from "@/utils/promotionsEngine";
+import { BeforeBillFinaleSheet, BeforeBillSelectedLine } from "@/components/BeforeBillFinaleSheet";
+
+function renderInviteIcon(iconKey: BeforeBillIconKey | undefined, color: string, size = 15) {
+  switch (iconKey) {
+    case "heart":
+      return <Heart size={size} strokeWidth={2.2} style={{ color }} />;
+    case "dessert":
+      return <IceCreamCone size={size} strokeWidth={2.1} style={{ color }} />;
+    case "drink":
+      return <GlassWater size={size} strokeWidth={2.1} style={{ color }} />;
+    case "coffee":
+      return <Coffee size={size} strokeWidth={2.1} style={{ color }} />;
+    case "sparkle":
+      return <Sparkles size={size} strokeWidth={2.1} style={{ color }} />;
+    default:
+      return null;
+  }
+}
 
 interface OrderItem {
   item: {
@@ -89,6 +120,16 @@ interface DigitalBillModalProps {
   onReleaseLock?: () => Promise<void>;
   onPaymentSettled: (settlementSnapshot?: any) => void;
   billingMode?: 'STAFF_ASSISTED' | 'SELF_PAY';
+  menuItems?: any[];
+  bgColor?: string;
+  font?: string;
+  primaryColor?: string;
+  radius?: string;
+  cardStyle?: string;
+  activeGuestsCount?: number;
+  itemOrderCounts?: Record<string, number>;
+  defaultView?: 'BILL' | 'FINALE_UPSELL';
+  onAddBeforeBillItems?: (pickedLines: BeforeBillSelectedLine[]) => Promise<boolean>;
 }
 
 export function DigitalBillModal({
@@ -111,14 +152,37 @@ export function DigitalBillModal({
   onReleaseLock,
   onPaymentSettled,
   billingMode = 'STAFF_ASSISTED',
+  menuItems = [],
+  bgColor = '#f9fafb',
+  font,
+  primaryColor = '#E46254',
+  radius = 'rounded',
+  cardStyle = 'solid',
+  activeGuestsCount = 1,
+  itemOrderCounts = {},
+  defaultView = 'BILL',
+  onAddBeforeBillItems,
 }: DigitalBillModalProps) {
   const supabase = createClient();
   const isAlreadyCash = orders.some(o => o.payment_status === 'CASH_REQUESTED');
   const isAlreadyUpi = orders.some(o => o.payment_status === 'UPI_VERIFICATION_PENDING');
   const hasUnpaid = orders.some(o => o.payment_status === 'PENDING');
-  const initialView = isAlreadyCash ? 'CASH' : isAlreadyUpi ? 'UPI' : 'BILL';
+  const initialView = isAlreadyCash
+    ? 'CASH'
+    : isAlreadyUpi
+    ? 'UPI'
+    : defaultView === 'FINALE_UPSELL'
+    ? 'FINALE_UPSELL'
+    : 'BILL';
 
-  const [view, setView] = useState<'BILL' | 'UPI' | 'CONFIRMED' | 'CASH'>(initialView);
+  const [view, setView] = useState<'BILL' | 'UPI' | 'CONFIRMED' | 'CASH' | 'FINALE_UPSELL'>(initialView);
+  const [pendingBillAction, setPendingBillAction] = useState<'REQUEST_BILL' | 'UPI' | 'CASH' | null>(null);
+  const [activeUpsellCategory, setActiveUpsellCategory] = useState<string>('ALL');
+  const [showAllUpsells, setShowAllUpsells] = useState(false);
+  const [selectedLines, setSelectedLines] = useState<BeforeBillSelectedLine[]>([]);
+  const [isSubmittingAddons, setIsSubmittingAddons] = useState(false);
+  const [addonsConfirmedToast, setAddonsConfirmedToast] = useState<string | null>(null);
+  const [splitWays, setSplitWays] = useState<number>(1);
 
   // Synchronous render-phase adjustment:
   // If diner has active unpaid dishes (PENDING) and view is CONFIRMED, reset immediately during render BEFORE any frame paints!
@@ -843,6 +907,7 @@ export function DigitalBillModal({
       if (onReleaseLock) {
         await onReleaseLock();
       }
+      seenFinaleRoundsRef.current.clear();
       setCashCalled(false);
       setView('BILL');
     } catch (err: any) {
@@ -880,13 +945,278 @@ export function DigitalBillModal({
 
   const coinBrandName = `${(restaurantName || '').trim() || 'Restaurant'} Coins`;
 
-  // ─── CLEAN RESTAURANT CHECK MODAL (BILL VIEW, UPI QR VIEW & CASH WAITING) ───
+  const showcaseItems = useMemo(
+    () => resolveBeforeBillShowcaseItems(promoCfg, menuItems || []),
+    [promoCfg, menuItems]
+  );
+  const showcaseCategories = useMemo(
+    () => Array.from(new Set(showcaseItems.map((i) => i.category))),
+    [showcaseItems]
+  );
+
+  const selectedAddonsQty = selectedLines.reduce((acc, l) => acc + l.qty, 0);
+
+  const seenFinaleRoundsRef = useRef<Set<string>>(new Set());
+  const roundSignatureKey = `${restaurantId || ''}_${(tableNo || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '')}_${orders.length}`;
+
+  const hasSeenBeforeBillForRound = () => {
+    return seenFinaleRoundsRef.current.has(roundSignatureKey);
+  };
+
+  const markBeforeBillSeen = (roundCountOffset = 0) => {
+    const cleanTbl = (tableNo || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+    seenFinaleRoundsRef.current.add(`${restaurantId || ''}_${cleanTbl}_${orders.length + roundCountOffset}`);
+  };
+
+  const executePendingBillAction = async (action: 'REQUEST_BILL' | 'UPI' | 'CASH' | null) => {
+    if (action === 'UPI') {
+      await handleSelectPayViaUpi();
+    } else if (action === 'CASH') {
+      await handleCallWaiterCash();
+    } else {
+      await handleRequestBillToTable();
+    }
+  };
+
+  const triggerBeforeBillOrProceed = async (
+    action: 'REQUEST_BILL' | 'UPI' | 'CASH',
+    proceedFn: () => Promise<void>
+  ) => {
+    if (
+      !isHeldByOtherGuest &&
+      showcaseItems.length > 0 &&
+      onAddBeforeBillItems &&
+      !hasSeenBeforeBillForRound()
+    ) {
+      setPendingBillAction(action);
+      setActiveUpsellCategory('ALL');
+      setShowAllUpsells(false);
+      setSelectedLines([]);
+      setView('FINALE_UPSELL');
+      return;
+    }
+    await proceedFn();
+  };
+
+  const handleSkipShowcase = async () => {
+    const action = pendingBillAction;
+    setSelectedLines([]);
+    setPendingBillAction(null);
+    if (action === null) {
+      setView('BILL');
+      return;
+    }
+    markBeforeBillSeen(0);
+    await executePendingBillAction(action);
+  };
+
+  const handleConfirmShowcaseAddons = async () => {
+    if (!onAddBeforeBillItems || selectedLines.length === 0 || isSubmittingAddons) return;
+    setIsSubmittingAddons(true);
+    setErrorMessage(null);
+    try {
+      const ok = await onAddBeforeBillItems(selectedLines);
+      if (ok) {
+        markBeforeBillSeen(1);
+        setSelectedLines([]);
+        setPendingBillAction(null);
+        setAddonsConfirmedToast(
+          `${selectedAddonsQty} ${selectedAddonsQty === 1 ? 'item' : 'items'} added · Sent to kitchen`
+        );
+        setView('BILL');
+        setTimeout(() => setAddonsConfirmedToast(null), 5000);
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Could not add items to table order. Please try again.');
+    } finally {
+      setIsSubmittingAddons(false);
+    }
+  };
+
+  const handleAddSimpleShowcaseItem = (item: ResolvedBeforeBillItem) => {
+    setSelectedLines((prev) => {
+      const key = `simple_${item.menuItemId}`;
+      const existingIdx = prev.findIndex((l) => l.lineKey === key);
+      if (existingIdx !== -1) {
+        return prev.map((l, idx) =>
+          idx === existingIdx ? { ...l, qty: l.qty + 1 } : l
+        );
+      }
+      return [
+        ...prev,
+        {
+          lineKey: key,
+          item,
+          customizedDish: {
+            ...(item.rawDish || {}),
+            id: item.menuItemId,
+            name: item.name,
+            basePrice: item.offerPrice,
+            category: item.category,
+            isVeg: item.isVeg,
+            img: item.img,
+            _isUpsell: true,
+          },
+          unitPrice: item.offerPrice,
+          qty: 1,
+        },
+      ];
+    });
+  };
+
+  const handleDecrementShowcaseItem = (menuItemId: string) => {
+    setSelectedLines((prev) => {
+      let targetIdx = -1;
+      for (let i = prev.length - 1; i >= 0; i--) {
+        if (prev[i].item.menuItemId === menuItemId) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) return prev;
+      const target = prev[targetIdx];
+      if (target.qty > 1) {
+        return prev.map((l, idx) =>
+          idx === targetIdx ? { ...l, qty: l.qty - 1 } : l
+        );
+      }
+      return prev.filter((_, idx) => idx !== targetIdx);
+    });
+  };
+
+  const handleAddCustomizedShowcaseLine = (
+    item: ResolvedBeforeBillItem,
+    customizedDish: any,
+    finalPrice: number
+  ) => {
+    const key = `custom_${item.menuItemId}_${customizedDish?.name || ''}_${customizedDish?.notes || ''}_${finalPrice}`;
+    setSelectedLines((prev) => {
+      const existingIdx = prev.findIndex((l) => l.lineKey === key);
+      if (existingIdx !== -1) {
+        return prev.map((l, idx) =>
+          idx === existingIdx ? { ...l, qty: l.qty + 1 } : l
+        );
+      }
+      return [
+        ...prev,
+        {
+          lineKey: key,
+          item,
+          customizedDish: {
+            ...customizedDish,
+            id: item.menuItemId,
+            _isUpsell: true,
+          },
+          unitPrice: finalPrice,
+          qty: 1,
+        },
+      ];
+    });
+  };
+
+  const displayTableLabel = /^table\b/i.test((tableNo || '').trim())
+    ? (tableNo || '').trim()
+    : `Table ${tableNo || '1'}`;
+  const isDarkBg = isDarkColor(bgColor || '#f9fafb');
+  const effectiveCardStyle = (cardStyle || 'solid').split(':')[0];
+  const isBrutalist = effectiveCardStyle === 'brutalist';
+  const radSheetClass = isBrutalist
+    ? 'rounded-none'
+    : radius === 'sharp'
+    ? 'rounded-none'
+    : radius === 'pill'
+    ? 'rounded-t-[3rem]'
+    : 'rounded-t-3xl';
+
+  if (view === 'FINALE_UPSELL' && showcaseItems.length > 0 && onAddBeforeBillItems) {
+    return (
+      <BeforeBillFinaleSheet
+        restaurantName={restaurantName}
+        tableNo={tableNo}
+        bgColor={bgColor}
+        font={font}
+        primaryColor={primaryColor}
+        radius={radius}
+        cardStyle={cardStyle}
+        promoCfg={promoCfg}
+        showcaseItems={showcaseItems}
+        showcaseCategories={showcaseCategories}
+        activeCategory={activeUpsellCategory}
+        onSelectCategory={(cat) => {
+          setActiveUpsellCategory(cat);
+          setShowAllUpsells(false);
+        }}
+        showAll={showAllUpsells}
+        onToggleShowAll={() => setShowAllUpsells(true)}
+        selectedLines={selectedLines}
+        onAddSimpleItem={handleAddSimpleShowcaseItem}
+        onDecrementItem={handleDecrementShowcaseItem}
+        onAddCustomizedLine={handleAddCustomizedShowcaseLine}
+        currentSubtotal={subtotal}
+        discountAmount={totalDiscount}
+        taxSettings={effectiveTaxSettings}
+        grandTotal={grandTotal}
+        itemOrderCounts={itemOrderCounts}
+        pendingBillAction={pendingBillAction}
+        isProcessing={isProcessing}
+        isSubmittingAddons={isSubmittingAddons}
+        errorMessage={errorMessage}
+        onDismissError={() => setErrorMessage(null)}
+        onBackToBill={() => {
+          setSelectedLines([]);
+          setPendingBillAction(null);
+          setView('BILL');
+        }}
+        onClose={() => {
+          setSelectedLines([]);
+          setPendingBillAction(null);
+          setView('BILL');
+          onClose();
+        }}
+        onSkip={handleSkipShowcase}
+        onConfirmAddons={handleConfirmShowcaseAddons}
+      />
+    );
+  }
+
+  // ─── CLEAN RESTAURANT CHECK MODAL (MATCHES CARTSHEET & MENU THEME) ───
   return (
-    <div className="fixed inset-0 z-[110] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-200">
-      <div className="bg-[#FAF9F6] w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl border border-zinc-200 flex flex-col max-h-[90vh] overflow-hidden">
+    <div
+      className="fixed inset-0 z-[110] flex flex-col justify-end items-center animate-in fade-in duration-200 pointer-events-auto"
+      style={{ fontFamily: font || undefined }}
+    >
+      <div
+        className="absolute inset-0 bg-gray-900/40 backdrop-blur-sm"
+        onClick={async () => {
+          if (onReleaseLock && (view === 'UPI' || view === 'CASH')) {
+            await onReleaseLock();
+          }
+          setSelectedLines([]);
+          setPendingBillAction(null);
+          setView('BILL');
+          onClose();
+        }}
+      />
+      <div
+        className={`relative w-full max-w-md flex flex-col max-h-[88dvh] overflow-hidden animate-in slide-in-from-bottom-full duration-300 shadow-2xl ${
+          isBrutalist
+            ? 'bg-white border-t-4 border-l-4 border-r-4 border-black text-black'
+            : isDarkBg
+            ? 'bg-zinc-900 border-t border-white/10 text-zinc-100'
+            : 'bg-white text-gray-900'
+        } ${radSheetClass}`}
+      >
         
         {/* MODAL HEADER */}
-        <div className="px-5 py-4 border-b border-zinc-200/80 flex items-center justify-between shrink-0 bg-white sticky top-0 z-10">
+        <div
+          className={`p-4 px-5 flex items-center justify-between shrink-0 sticky top-0 z-10 ${
+            isBrutalist
+              ? 'border-b-4 border-black bg-white'
+              : isDarkBg
+              ? 'border-b border-zinc-800 bg-zinc-900'
+              : 'border-b border-gray-100 bg-white'
+          }`}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             {view !== 'BILL' && (
               <button 
@@ -896,21 +1226,27 @@ export function DigitalBillModal({
                   }
                   setView('BILL');
                 }} 
-                className="p-1.5 -ml-1 text-zinc-500 hover:text-zinc-900 rounded-lg hover:bg-zinc-100 transition-colors cursor-pointer"
+                className={`w-8 h-8 flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                  isBrutalist
+                    ? 'bg-white border-2 border-black text-black'
+                    : isDarkBg
+                    ? 'rounded-full bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                    : 'rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200'
+                }`}
                 title="Back to Table Check"
               >
-                <ArrowLeft size={18} />
+                <ArrowLeft size={15} />
               </button>
             )}
             <div className="min-w-0">
-              <h3 className="text-[15.5px] font-bold text-zinc-950 tracking-tight flex items-center gap-2 truncate">
-                <Receipt size={16} className="text-zinc-700 shrink-0" />
+              <h3 className={`text-[17px] font-extrabold tracking-tight flex items-center gap-2 truncate ${isDarkBg && !isBrutalist ? 'text-zinc-50' : 'text-zinc-900'}`}>
+                <Receipt size={16} className="text-zinc-500 shrink-0" />
                 <span className="truncate">
-                  {view === 'UPI' ? `UPI Payment · ${tableNo}` : view === 'CASH' ? (billingMode === 'STAFF_ASSISTED' ? `Bill Requested · ${tableNo}` : `Cash Payment · ${tableNo}`) : `${restaurantName || 'Restaurant'} · Check`}
+                  {view === 'UPI' ? `UPI Payment · ${displayTableLabel}` : view === 'CASH' ? (billingMode === 'STAFF_ASSISTED' ? `Bill Requested · ${displayTableLabel}` : `Cash Payment · ${displayTableLabel}`) : `${restaurantName || 'Restaurant'} · Check`}
                 </span>
               </h3>
-              <p className="text-[11.5px] font-medium text-zinc-500">
-                Table {tableNo} · {orders.length} {orders.length === 1 ? 'order' : 'orders'} placed
+              <p className={`text-[11.5px] font-medium ${isDarkBg && !isBrutalist ? 'text-zinc-400' : 'text-zinc-500'}`}>
+                {displayTableLabel} · {orders.length} {orders.length === 1 ? 'order' : 'orders'} placed
               </p>
             </div>
           </div>
@@ -920,12 +1256,20 @@ export function DigitalBillModal({
               if (onReleaseLock && (view === 'UPI' || view === 'CASH')) {
                 await onReleaseLock();
               }
+              setSelectedLines([]);
+              setPendingBillAction(null);
               setView('BILL');
               onClose();
             }} 
-            className="p-1.5 text-zinc-400 hover:text-zinc-800 rounded-full hover:bg-zinc-100 transition-colors cursor-pointer shrink-0"
+            className={`w-8 h-8 flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+              isBrutalist
+                ? 'bg-white border-2 border-black text-black'
+                : isDarkBg
+                ? 'rounded-full bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                : 'rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200'
+            }`}
           >
-            <X size={18} />
+            <X size={16} />
           </button>
         </div>
 
@@ -937,8 +1281,19 @@ export function DigitalBillModal({
           </div>
         )}
 
+        {/* Confirmation Pill after adding from Before-Bill Showcase */}
+        {addonsConfirmedToast && view === 'BILL' && (
+          <div className="mx-5 mt-3 p-3 bg-emerald-50 border border-emerald-200/80 text-emerald-900 text-[12px] font-semibold rounded-xl flex items-center justify-between shrink-0 animate-in fade-in">
+            <span className="flex items-center gap-2">
+              <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+              {addonsConfirmedToast}
+            </span>
+            <button onClick={() => setAddonsConfirmedToast(null)} className="text-emerald-600 font-bold ml-2 text-sm cursor-pointer">×</button>
+          </div>
+        )}
+
         {/* BODY CONTENT */}
-        <div className="p-5 overflow-y-auto space-y-4 text-zinc-900 flex-1">
+        <div className="p-5 overflow-y-auto space-y-4 text-zinc-900 flex-1 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
           
           {/* VIEW: RUNNING CHECK BREAKDOWN */}
           {view === 'BILL' && (
@@ -1059,10 +1414,53 @@ export function DigitalBillModal({
                     </>
                   )}
 
+                  {Math.abs(billTaxCalc.roundOff || 0) >= 0.005 && (
+                    <div className="flex justify-between text-zinc-500 text-[12px]">
+                      <span>Round Off</span>
+                      <span className="tabular-nums font-mono text-zinc-700">
+                        {billTaxCalc.roundOff >= 0 ? '+' : '-'}
+                        {formatCurrency(Math.abs(billTaxCalc.roundOff))}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="flex justify-between items-baseline pt-2.5 border-t border-dashed border-zinc-300 text-[16px] font-black text-zinc-950">
                     <span>Total Payable</span>
                     <span className="tabular-nums font-mono text-[19px] text-zinc-950">{formatCurrency(grandTotal)}</span>
                   </div>
+
+                  {/* Interactive Group Bill Split Helper */}
+                  <div className="pt-2.5 border-t border-zinc-100 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-zinc-500 flex items-center gap-1.5">
+                      <Users size={12.5} className="text-zinc-400" />
+                      <span>Split check</span>
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setSplitWays(n)}
+                          className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                            splitWays === n
+                              ? 'text-white shadow-2xs'
+                              : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200'
+                          }`}
+                          style={splitWays === n ? { backgroundColor: primaryColor || '#E46254' } : undefined}
+                        >
+                          {n === 1 ? '1' : `÷${n}`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {splitWays > 1 && (
+                    <div className="px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200/75 flex items-center justify-between text-[12px]">
+                      <span className="text-zinc-600 font-medium">Per guest ({splitWays} ways)</span>
+                      <span className="font-mono font-bold text-zinc-950">
+                        {formatCurrency(grandTotal / splitWays)}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1106,6 +1504,66 @@ export function DigitalBillModal({
                 </div>
               )}
 
+              {/* Calm Hospitality Invitation Card (always lets guests browse curated picks on demand) */}
+              {!isHeldByOtherGuest && showcaseItems.length > 0 && onAddBeforeBillItems && (() => {
+                const inviteAccent = primaryColor || '#E46254';
+                const inviteIcon = renderInviteIcon(promoCfg.beforeBillIcon, inviteAccent, 15);
+                const inviteHeadline = (promoCfg.beforeBillHeadline || '').trim() || 'Anything else for the table?';
+                const inviteSubtitle = (promoCfg.beforeBillSubtitle || '').trim();
+                const categorySummary = formatCategoryTeaser(showcaseCategories);
+
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingBillAction(null);
+                      setActiveUpsellCategory('ALL');
+                      setShowAllUpsells(false);
+                      setSelectedLines([]);
+                      setView('FINALE_UPSELL');
+                    }}
+                    className="w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all active:scale-[0.99] cursor-pointer group"
+                    style={{
+                      background: isBrutalist
+                        ? '#ffffff'
+                        : `linear-gradient(135deg, ${inviteAccent}14 0%, ${inviteAccent}06 100%)`,
+                      borderColor: isBrutalist ? '#000000' : `${inviteAccent}28`,
+                      borderWidth: isBrutalist ? 2 : 1,
+                    }}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      {inviteIcon && (
+                        <span
+                          className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 border mt-0.5"
+                          style={{
+                            backgroundColor: `${inviteAccent}16`,
+                            borderColor: `${inviteAccent}26`,
+                          }}
+                        >
+                          {inviteIcon}
+                        </span>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13.5px] font-bold text-zinc-900 leading-snug">
+                          {inviteHeadline}
+                        </p>
+                        <p className="text-[11.5px] text-zinc-600 leading-snug line-clamp-2 mt-0.5">
+                          {inviteSubtitle || `${showcaseItems.length} ${showcaseItems.length === 1 ? 'pick' : 'picks'}${categorySummary ? ` · ${categorySummary}` : ''}`}
+                        </p>
+                      </div>
+                    </div>
+
+                    <span
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[11.5px] font-bold text-white shrink-0 shadow-2xs group-hover:brightness-105 transition-all"
+                      style={{ backgroundColor: inviteAccent }}
+                    >
+                      <span>View</span>
+                      <ArrowRight size={12.5} />
+                    </span>
+                  </button>
+                );
+              })()}
+
               {/* Settlement Options */}
               {isHeldByOtherGuest ? (
                 <div className="pt-2">
@@ -1136,9 +1594,13 @@ export function DigitalBillModal({
                 <div className="pt-2 space-y-2">
                   <button
                     type="button"
-                    onClick={handleRequestBillToTable}
+                    onClick={() => triggerBeforeBillOrProceed('REQUEST_BILL', handleRequestBillToTable)}
                     disabled={isProcessing}
-                    className="w-full py-4 px-4 bg-[#E46254] hover:bg-[#c84d40] text-white rounded-2xl text-[14.5px] font-bold transition-all flex flex-col items-center justify-center gap-0.5 shadow-md shadow-[#E46254]/20 cursor-pointer active:scale-[0.99] disabled:opacity-70"
+                    className="w-full py-4 px-4 hover:brightness-105 text-white rounded-2xl text-[14.5px] font-bold transition-all flex flex-col items-center justify-center gap-0.5 shadow-md cursor-pointer active:scale-[0.99] disabled:opacity-70"
+                    style={{
+                      backgroundColor: primaryColor || '#E46254',
+                      boxShadow: `0 8px 24px -4px ${(primaryColor || '#E46254')}45`,
+                    }}
                   >
                     <div className="flex items-center gap-2">
                       {isProcessing ? (
@@ -1157,7 +1619,7 @@ export function DigitalBillModal({
                 <div className="pt-2 space-y-2.5">
                   <button
                     type="button"
-                    onClick={handleSelectPayViaUpi}
+                    onClick={() => triggerBeforeBillOrProceed('UPI', handleSelectPayViaUpi)}
                     disabled={isProcessing}
                     className="w-full py-3.5 px-4 bg-zinc-900 hover:bg-black text-white rounded-2xl text-[13.5px] font-bold transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer active:scale-[0.99] disabled:opacity-70"
                   >
@@ -1171,7 +1633,7 @@ export function DigitalBillModal({
 
                   <button
                     type="button"
-                    onClick={handleCallWaiterCash}
+                    onClick={() => triggerBeforeBillOrProceed('CASH', handleCallWaiterCash)}
                     disabled={isProcessing}
                     className="w-full py-3 px-4 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 text-zinc-700 rounded-2xl text-[13px] font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] disabled:opacity-70"
                   >

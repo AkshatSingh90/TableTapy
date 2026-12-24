@@ -11,7 +11,15 @@ import {
   ItemVariantsConfig,
 } from "@/utils/menuItemVariants";
 import { getOptimizedImageUrl, uploadDishImageToImageKit } from "@/utils/imagekitUpload";
-import { ImagePlus, Loader2, Plus, Search, Trash2, Edit2, X, Check } from "lucide-react";
+import {
+  appendCatalogMetaTag,
+  DAYPART_SCHEDULES,
+  DaypartId,
+  extractCatalogMeta,
+  parseMenuCsv,
+  serializeMenuToCsv,
+} from "@/utils/menuCatalogMeta";
+import { Download, ImagePlus, Loader2, Plus, Search, Trash2, Upload, Edit2, X, Check } from "lucide-react";
 
 interface MenuRow {
   id: string;
@@ -47,12 +55,22 @@ export default function AdminMenuPage() {
     name: "",
     category: "Main Course",
     base_price: "",
+    takeaway_price: "",
+    gst_rate: "",
+    hsn_code: "996331",
+    dayparts: [] as DaypartId[],
     cost_price: "",
     is_veg: true,
     is_available: true,
     description: "",
     img_url: "",
   });
+
+  // Bulk CSV Import State
+  const [csvModalOpen, setCsvModalOpen] = useState(false);
+  const [csvPreviewText, setCsvPreviewText] = useState("");
+  const [importingCsv, setImportingCsv] = useState(false);
+  const [csvFeedback, setCsvFeedback] = useState("");
 
   const loadMenu = async (restId: string, bgCosts?: Record<string, number>) => {
     setLoadError("");
@@ -137,6 +155,10 @@ export default function AdminMenuPage() {
       name: "",
       category: "Main Course",
       base_price: "",
+      takeaway_price: "",
+      gst_rate: "",
+      hsn_code: "996331",
+      dayparts: [],
       cost_price: "",
       is_veg: true,
       is_available: true,
@@ -151,11 +173,16 @@ export default function AdminMenuPage() {
     setFormError("");
     const existingCost = itemCosts[(row.name || "").toLowerCase()];
     const { cleanDescription, config } = extractVariantsFromDescription(row.description, Number(row.base_price ?? 0));
+    const { meta } = extractCatalogMeta(row as any);
     setEditingVariants(config);
     setForm({
       name: row.name || "",
       category: row.category || "Main Course",
       base_price: String(row.base_price ?? 0),
+      takeaway_price: meta.takeawayPrice ? String(meta.takeawayPrice) : "",
+      gst_rate: meta.gstRate !== null && meta.gstRate !== undefined ? String(meta.gstRate) : "",
+      hsn_code: meta.hsnCode || "996331",
+      dayparts: meta.dayparts || [],
       cost_price: existingCost ? String(existingCost) : "",
       is_veg: row.is_veg !== false,
       is_available: row.is_available !== false,
@@ -217,12 +244,20 @@ export default function AdminMenuPage() {
     setSaving(true);
     try {
       const variantsToKeep = editingVariants || getDefaultVariantsConfig(priceNum);
-      const taggedDesc = buildTaggedDescription(
+      const takeawayNum = form.takeaway_price.trim() ? Number(form.takeaway_price) : null;
+      const gstNum = form.gst_rate.trim() !== "" ? Number(form.gst_rate) : null;
+      const taggedVariantsDesc = buildTaggedDescription(
         form.description.trim(),
         variantsToKeep,
         activeRestId,
         form.img_url.trim() || null
       );
+      const taggedDesc = appendCatalogMetaTag(taggedVariantsDesc, {
+        takeawayPrice: takeawayNum && !Number.isNaN(takeawayNum) ? takeawayNum : null,
+        gstRate: gstNum !== null && !Number.isNaN(gstNum) ? gstNum : null,
+        hsnCode: form.hsn_code.trim() || "996331",
+        dayparts: form.dayparts,
+      });
       const payload = {
         restaurant_id: activeRestId,
         name: form.name.trim(),
@@ -244,6 +279,20 @@ export default function AdminMenuPage() {
         const { error } = await supabase.from("menu_items_v2").insert(payload);
         if (error) throw error;
       }
+
+      // Sync optional v2 structured columns silently if SQL migration was applied
+      try {
+        await supabase
+          .from("menu_items_v2")
+          .update({
+            takeaway_price: takeawayNum && !Number.isNaN(takeawayNum) ? takeawayNum : null,
+            gst_rate: gstNum !== null && !Number.isNaN(gstNum) ? gstNum : null,
+            hsn_code: form.hsn_code.trim() || "996331",
+            daypart_tags: form.dayparts,
+          })
+          .eq("restaurant_id", activeRestId)
+          .eq("name", form.name.trim());
+      } catch {}
 
       // Persist optional Making Cost cleanly in bg_image (immediate) + cost_price column if migrated
       const nextCosts = { ...itemCosts };
@@ -305,6 +354,38 @@ export default function AdminMenuPage() {
 
   return (
     <div className="px-4 sm:px-7 py-6 max-w-6xl mx-auto space-y-5">
+      {/* CSV Import / Export Bar */}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            const csv = serializeMenuToCsv(items);
+            const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "tabletapy-menu-export.csv";
+            a.click();
+            URL.revokeObjectURL(url);
+          }}
+          className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-700 inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <Download size={13.5} />
+          <span>Export CSV</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setCsvFeedback("");
+            setCsvModalOpen(true);
+          }}
+          className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-700 inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <Upload size={13.5} />
+          <span>Bulk CSV Import</span>
+        </button>
+      </div>
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 flex-1">
           <div className="relative flex-1 max-w-sm">
@@ -396,7 +477,19 @@ export default function AdminMenuPage() {
                   </span>
                   <div className="min-w-0">
                     <p className="text-[13.5px] font-semibold text-zinc-900 truncate">{dish.name}</p>
-                    <p className="text-[11.5px] text-zinc-500 truncate">{dish.category}</p>
+                    <p className="text-[11.5px] text-zinc-500 truncate">
+                      {dish.category}
+                      {(() => {
+                        const m = extractCatalogMeta(dish as any).meta;
+                        const bits: string[] = [];
+                        if (m.takeawayPrice) bits.push(`Takeaway ${formatInr(m.takeawayPrice)}`);
+                        if (m.gstRate !== null && m.gstRate !== undefined) bits.push(`${m.gstRate}% GST`);
+                        if (m.dayparts && m.dayparts.length > 0 && !m.dayparts.includes("ALL_DAY")) {
+                          bits.push(m.dayparts.join("/"));
+                        }
+                        return bits.length ? ` · ${bits.join(" · ")}` : "";
+                      })()}
+                    </p>
                   </div>
                 </div>
 
@@ -577,6 +670,82 @@ export default function AdminMenuPage() {
                 />
               </div>
 
+              {/* Channel Pricing, Per-Item GST Slab & Daypart Schedule */}
+              <div className="p-3 rounded-2xl bg-[#FCFBFA] border border-zinc-200/80 space-y-3">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 block">
+                  Channel Pricing, GST &amp; Schedule
+                </span>
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">Takeaway (₹)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={form.takeaway_price}
+                      onChange={(e) => setForm((s) => ({ ...s, takeaway_price: e.target.value }))}
+                      placeholder="Same"
+                      className="w-full px-2.5 py-2 rounded-xl bg-white border border-zinc-200 text-xs outline-none focus:border-[#E46254]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">GST Slab (%)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={28}
+                      step="0.5"
+                      value={form.gst_rate}
+                      onChange={(e) => setForm((s) => ({ ...s, gst_rate: e.target.value }))}
+                      placeholder="Store Def."
+                      className="w-full px-2.5 py-2 rounded-xl bg-white border border-zinc-200 text-xs outline-none focus:border-[#E46254]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">HSN / SAC</label>
+                    <input
+                      type="text"
+                      value={form.hsn_code}
+                      onChange={(e) => setForm((s) => ({ ...s, hsn_code: e.target.value }))}
+                      placeholder="996331"
+                      className="w-full px-2.5 py-2 rounded-xl bg-white border border-zinc-200 text-xs font-mono outline-none focus:border-[#E46254]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-700 mb-1.5">
+                    Daypart Availability (leave unselected for All Day)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DAYPART_SCHEDULES.filter((d) => d.id !== "ALL_DAY").map((sched) => {
+                      const active = form.dayparts.includes(sched.id);
+                      return (
+                        <button
+                          key={sched.id}
+                          type="button"
+                          onClick={() =>
+                            setForm((s) => ({
+                              ...s,
+                              dayparts: active
+                                ? s.dayparts.filter((id) => id !== sched.id)
+                                : [...s.dayparts, sched.id],
+                            }))
+                          }
+                          className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold border cursor-pointer transition-colors ${
+                            active
+                              ? "bg-[#E46254] text-white border-[#E46254]"
+                              : "bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50"
+                          }`}
+                        >
+                          {sched.id.replace("_", " ")}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
               <div className="flex items-center gap-4 pt-1">
                 <label className="flex items-center gap-2 text-xs font-semibold text-zinc-700 cursor-pointer">
                   <input
@@ -607,6 +776,95 @@ export default function AdminMenuPage() {
                 <span>{editingId ? "Save Changes" : "Add to Menu"}</span>
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk CSV Import Modal */}
+      {csvModalOpen && (
+        <div
+          onClick={() => setCsvModalOpen(false)}
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg bg-white rounded-3xl border border-zinc-200 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-zinc-950">Bulk Menu CSV Import</h3>
+              <button
+                type="button"
+                onClick={() => setCsvModalOpen(false)}
+                className="w-8 h-8 rounded-full border border-zinc-200 flex items-center justify-center text-zinc-500 cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-500">
+              Upload a CSV or paste rows with headers: <code className="text-zinc-800">name,category,base_price,takeaway_price,gst_rate,hsn_code,is_veg,is_available,dayparts,description</code>
+            </p>
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const txt = await file.text();
+                setCsvPreviewText(txt);
+              }}
+              className="block w-full text-xs text-zinc-600 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-zinc-100 file:text-zinc-800 hover:file:bg-zinc-200"
+            />
+            <textarea
+              rows={6}
+              value={csvPreviewText}
+              onChange={(e) => setCsvPreviewText(e.target.value)}
+              placeholder={"name,category,base_price,takeaway_price,gst_rate,hsn_code,is_veg,is_available,dayparts,description\nPaneer Tikka,Starters,280,295,5,996331,TRUE,TRUE,LUNCH|DINNER,Charcoal grilled"}
+              className="w-full p-3 rounded-xl border border-zinc-200 text-xs font-mono outline-none focus:border-[#E46254]"
+            />
+            {csvFeedback && <p className="text-xs font-semibold text-emerald-700">{csvFeedback}</p>}
+            <button
+              type="button"
+              disabled={importingCsv || !csvPreviewText.trim()}
+              onClick={async () => {
+                if (!restaurantId) return;
+                const { rows, errors } = parseMenuCsv(csvPreviewText);
+                if (rows.length === 0) {
+                  setCsvFeedback(errors[0] || "No valid rows found.");
+                  return;
+                }
+                setImportingCsv(true);
+                const payloads = rows.map((r) => {
+                  const baseDesc = buildTaggedDescription(r.description, getDefaultVariantsConfig(r.base_price), restaurantId, null);
+                  const fullDesc = appendCatalogMetaTag(baseDesc, {
+                    takeawayPrice: r.takeaway_price,
+                    gstRate: r.gst_rate,
+                    hsnCode: r.hsn_code,
+                    dayparts: r.dayparts,
+                  });
+                  return {
+                    restaurant_id: restaurantId,
+                    name: r.name,
+                    category: r.category,
+                    base_price: r.base_price,
+                    is_veg: r.is_veg,
+                    is_available: r.is_available,
+                    description: fullDesc,
+                  };
+                });
+                const { error } = await supabase.from("menu_items_v2").insert(payloads);
+                setImportingCsv(false);
+                if (error) {
+                  setCsvFeedback(`Import failed: ${error.message}`);
+                  return;
+                }
+                setCsvFeedback(`Imported ${rows.length} dishes!${errors.length ? ` (${errors.length} skipped)` : ""}`);
+                await loadMenu(restaurantId, itemCosts);
+                setTimeout(() => setCsvModalOpen(false), 900);
+              }}
+              className="w-full py-3 rounded-xl bg-[#E46254] hover:bg-[#d55446] disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
+            >
+              {importingCsv ? "Importing Dishes..." : "Import Menu Rows"}
+            </button>
           </div>
         </div>
       )}

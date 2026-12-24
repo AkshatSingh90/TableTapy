@@ -15,6 +15,86 @@ export interface CartUpsellRule {
   active: boolean;
 }
 
+export const BEFORE_BILL_PRESET_TAGS = [
+  "Ready in 5 min",
+  "Served chilled",
+  "Warm & fresh",
+  "Light finish",
+  "Great for 2",
+] as const;
+
+export type BeforeBillIconKey =
+  | "none"
+  | "heart"
+  | "dessert"
+  | "drink"
+  | "coffee"
+  | "sparkle";
+
+export const BEFORE_BILL_ICON_OPTIONS: { key: BeforeBillIconKey; label: string }[] = [
+  { key: "none", label: "None" },
+  { key: "heart", label: "Heart" },
+  { key: "dessert", label: "Dessert" },
+  { key: "drink", label: "Juice / Drink" },
+  { key: "coffee", label: "Coffee" },
+  { key: "sparkle", label: "Special" },
+];
+
+const VALID_BEFORE_BILL_ICONS = new Set<string>(
+  BEFORE_BILL_ICON_OPTIONS.map((o) => o.key)
+);
+
+/**
+ * Formats a clean human-readable category teaser (e.g. "Ice Creams & Drinks").
+ */
+export function formatCategoryTeaser(categories: string[]): string {
+  const clean = Array.from(new Set(categories.map((c) => (c || "").trim()).filter(Boolean)));
+  if (clean.length === 0) return "";
+  if (clean.length === 1) return clean[0];
+  if (clean.length === 2) return `${clean[0]} & ${clean[1]}`;
+  return `${clean[0]}, ${clean[1]} & ${clean.length - 2} more`;
+}
+
+/**
+ * Resolves the compact guest-facing invite label without hardcoded marketing hype.
+ */
+export function getBeforeBillInviteLabel(
+  config: Partial<PromotionsConfig> | null | undefined,
+  categories: string[]
+): string {
+  const custom = (config?.beforeBillInviteLabel || "").trim();
+  if (custom) return custom;
+  const firstCat = categories.map((c) => (c || "").trim()).find(Boolean);
+  return firstCat ? `Browse ${firstCat}` : "See picks";
+}
+
+export interface BeforeBillDishSelection {
+  id: string;
+  menuItemId: string;
+  menuItemName: string;
+  category: string;
+  originalPrice: number;
+  offerPrice?: number; // undefined => live menu price; number => special before-bill price
+  tagline?: string;
+  tags?: string[]; // max 2 short sensory/wait-time chips
+  active: boolean;
+}
+
+export interface ResolvedBeforeBillItem {
+  id: string;
+  menuItemId: string;
+  name: string;
+  category: string;
+  regularPrice: number;
+  offerPrice: number;
+  tagline: string;
+  tags: string[];
+  img: string;
+  isVeg?: boolean;
+  isHighlightedPick: boolean;
+  rawDish: any;
+}
+
 export interface PromoCoupon {
   id: string;
   code: string;
@@ -49,7 +129,17 @@ export interface PromotionsConfig {
   cartBoosterFreeItemId?: string;
   cartBoosterFreeItemName?: string;
   cartBoosterFreeItemValue?: number;
-  // 1-Tap Cart Upsells
+  // Before-Bill Showcase (Post-Meal Finale: Desserts, Drinks, Coolers)
+  beforeBillEnabled: boolean;
+  beforeBillHeadline: string;
+  beforeBillSubtitle: string;
+  beforeBillSignoff: string;
+  beforeBillInviteLabel: string;
+  beforeBillIcon: BeforeBillIconKey;
+  beforeBillSkipLabel: string;
+  beforeBillWholeCategories: string[];
+  beforeBillPickedItems: BeforeBillDishSelection[];
+  // Legacy 1-Tap Cart Upsells (kept for backward data compatibility)
   upsellsEnabled: boolean;
   upsells: CartUpsellRule[];
   // Trackable Promo Codes
@@ -81,6 +171,15 @@ export const DEFAULT_PROMOTIONS_CONFIG: PromotionsConfig = {
   cartBoosterFreeItemId: "",
   cartBoosterFreeItemName: "",
   cartBoosterFreeItemValue: 0,
+  beforeBillEnabled: false,
+  beforeBillHeadline: "",
+  beforeBillSubtitle: "",
+  beforeBillSignoff: "",
+  beforeBillInviteLabel: "",
+  beforeBillIcon: "none",
+  beforeBillSkipLabel: "",
+  beforeBillWholeCategories: [],
+  beforeBillPickedItems: [],
   upsellsEnabled: false,
   upsells: [],
   couponsEnabled: false,
@@ -129,6 +228,49 @@ export function sanitizePromotionsConfig(raw: any): PromotionsConfig {
         }))
     : [];
 
+  const safeBeforeBillCategories: string[] = Array.isArray(raw?.beforeBillWholeCategories)
+    ? Array.from(
+        new Set(
+          raw.beforeBillWholeCategories
+            .map((c: any) => String(c || "").trim())
+            .filter(Boolean)
+        )
+      )
+    : [];
+
+  const rawPickedSource = Array.isArray(raw?.beforeBillPickedItems)
+    ? raw.beforeBillPickedItems
+    : Array.isArray(raw?.upsells)
+    ? raw.upsells
+    : [];
+
+  const safeBeforeBillPickedItems: BeforeBillDishSelection[] = rawPickedSource
+    .filter((u: any) => u && (u.menuItemId || u.menuItemName))
+    .map((u: any, idx: number) => ({
+      id: String(u.id || `bb-${idx + 1}`),
+      menuItemId: String(u.menuItemId || ""),
+      menuItemName: String(u.menuItemName || "Dish"),
+      category: String(u.category || "General"),
+      originalPrice: Math.max(0, Number(u.originalPrice ?? u.offerPrice ?? 0)),
+      offerPrice:
+        u.offerPrice !== undefined && u.offerPrice !== null && u.offerPrice !== ""
+          ? Math.max(0, Number(u.offerPrice))
+          : undefined,
+      tagline: typeof u.tagline === "string" ? u.tagline : "",
+      tags: Array.isArray(u.tags)
+        ? u.tags
+            .map((t: any) => String(t || "").trim())
+            .filter(Boolean)
+            .slice(0, 2)
+        : [],
+      active: u.active !== false,
+    }));
+
+  const safeBeforeBillEnabled =
+    raw?.beforeBillEnabled !== undefined
+      ? Boolean(raw.beforeBillEnabled)
+      : Boolean(raw?.upsellsEnabled);
+
   return {
     loyaltyEnabled: raw?.loyaltyEnabled ?? DEFAULT_PROMOTIONS_CONFIG.loyaltyEnabled,
     coinValueInRupees: Math.max(0.1, Number(raw?.coinValueInRupees ?? DEFAULT_PROMOTIONS_CONFIG.coinValueInRupees)),
@@ -150,11 +292,107 @@ export function sanitizePromotionsConfig(raw: any): PromotionsConfig {
     cartBoosterFreeItemId: raw?.cartBoosterFreeItemId ? String(raw.cartBoosterFreeItemId) : "",
     cartBoosterFreeItemName: raw?.cartBoosterFreeItemName ? String(raw.cartBoosterFreeItemName) : "",
     cartBoosterFreeItemValue: Math.max(0, Number(raw?.cartBoosterFreeItemValue ?? 0)),
+    beforeBillEnabled: safeBeforeBillEnabled,
+    beforeBillHeadline: typeof raw?.beforeBillHeadline === "string" ? raw.beforeBillHeadline : "",
+    beforeBillSubtitle: typeof raw?.beforeBillSubtitle === "string" ? raw.beforeBillSubtitle : "",
+    beforeBillSignoff: typeof raw?.beforeBillSignoff === "string" ? raw.beforeBillSignoff : "",
+    beforeBillInviteLabel: typeof raw?.beforeBillInviteLabel === "string" ? raw.beforeBillInviteLabel : "",
+    beforeBillIcon:
+      typeof raw?.beforeBillIcon === "string" && VALID_BEFORE_BILL_ICONS.has(raw.beforeBillIcon)
+        ? (raw.beforeBillIcon as BeforeBillIconKey)
+        : "none",
+    beforeBillSkipLabel: typeof raw?.beforeBillSkipLabel === "string" ? raw.beforeBillSkipLabel : "",
+    beforeBillWholeCategories: safeBeforeBillCategories,
+    beforeBillPickedItems: safeBeforeBillPickedItems,
     upsellsEnabled: Boolean(raw?.upsellsEnabled ?? safeUpsells.length > 0),
     upsells: safeUpsells,
     couponsEnabled: Boolean(raw?.couponsEnabled ?? safeCoupons.length > 0),
     coupons: safeCoupons,
   };
+}
+
+/**
+ * Resolves curated dishes for the Before-Bill showcase from owner-selected categories
+ * and cherry-picked dishes, prioritizing cherry-picked items first and skipping unavailable dishes.
+ */
+export function resolveBeforeBillShowcaseItems(
+  config: PromotionsConfig,
+  menuItems: any[]
+): ResolvedBeforeBillItem[] {
+  if (!config?.beforeBillEnabled || !Array.isArray(menuItems) || menuItems.length === 0) {
+    return [];
+  }
+
+  const wholeCatSet = new Set(
+    (config.beforeBillWholeCategories || []).map((c) => c.trim().toLowerCase()).filter(Boolean)
+  );
+  const pickedById = new Map<string, BeforeBillDishSelection>();
+  const pickedByName = new Map<string, BeforeBillDishSelection>();
+
+  for (const p of config.beforeBillPickedItems || []) {
+    if (!p.active) continue;
+    if (p.menuItemId) pickedById.set(String(p.menuItemId), p);
+    if (p.menuItemName) pickedByName.set(p.menuItemName.trim().toLowerCase(), p);
+  }
+
+  const pickedList: ResolvedBeforeBillItem[] = [];
+  const categoryList: ResolvedBeforeBillItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const dish of menuItems) {
+    if (dish?.is_available === false) continue;
+    const dishId = String(dish?.id || "");
+    const dishName = String(dish?.name || "").trim();
+    if (!dishName) continue;
+    const dishCat = String(dish?.category || "General").trim() || "General";
+    const lowerCat = dishCat.toLowerCase();
+    const lowerName = dishName.toLowerCase();
+
+    const matchedPick =
+      (dishId ? pickedById.get(dishId) : undefined) || pickedByName.get(lowerName);
+    const inWholeCategory = wholeCatSet.has(lowerCat);
+
+    if (!matchedPick && !inWholeCategory) continue;
+
+    const dedupeKey = dishId || lowerName;
+    if (seenIds.has(dedupeKey)) continue;
+    seenIds.add(dedupeKey);
+
+    const regularPrice = Math.max(
+      0,
+      Number(dish?.basePrice ?? dish?.base_price ?? matchedPick?.originalPrice ?? 0)
+    );
+    const hasCustomOffer =
+      matchedPick?.offerPrice !== undefined &&
+      matchedPick?.offerPrice !== null &&
+      !Number.isNaN(Number(matchedPick.offerPrice));
+    const offerPrice = hasCustomOffer ? Math.max(0, Number(matchedPick!.offerPrice)) : regularPrice;
+    const rawDesc = String(dish?.desc || dish?.description || "").trim();
+    const tagline = (matchedPick?.tagline || "").trim() || rawDesc;
+
+    const entry: ResolvedBeforeBillItem = {
+      id: matchedPick?.id || dishId || lowerName,
+      menuItemId: dishId || matchedPick?.menuItemId || lowerName,
+      name: dishName,
+      category: dishCat,
+      regularPrice,
+      offerPrice,
+      tagline,
+      tags: Array.isArray(matchedPick?.tags) ? matchedPick!.tags.slice(0, 2) : [],
+      img: String(dish?.img || dish?.image_url || dish?.img_url || ""),
+      isVeg: dish?.isVeg ?? dish?.is_veg,
+      isHighlightedPick: Boolean(matchedPick),
+      rawDish: dish,
+    };
+
+    if (matchedPick) {
+      pickedList.push(entry);
+    } else {
+      categoryList.push(entry);
+    }
+  }
+
+  return [...pickedList, ...categoryList];
 }
 
 export function parsePromotionsFromBgImage(bgImage: any): PromotionsConfig {
@@ -290,6 +528,12 @@ export function computePromotionsAnalytics(
   }
   for (const up of config.upsells || []) {
     summary.upsellStats[up.menuItemName.toLowerCase()] = { orders: 0, qty: 0, revenue: 0 };
+  }
+  for (const bb of config.beforeBillPickedItems || []) {
+    const key = bb.menuItemName.toLowerCase();
+    if (!summary.upsellStats[key]) {
+      summary.upsellStats[key] = { orders: 0, qty: 0, revenue: 0 };
+    }
   }
 
   const cutoffMs =

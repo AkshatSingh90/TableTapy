@@ -260,7 +260,13 @@ export function MenuTemplate({
   const [dietFilter, setDietFilter] = useState('ALL');
   const [showFilterModal, setShowFilterModal] = useState(false);
 
+  const [showHospitalityMenu, setShowHospitalityMenu] = useState(false);
+
   const hasBadgedItems = useMemo(() => items.some((i: any) => i.badge), [items]);
+  const spotlightItems = useMemo(
+    () => (items || []).filter((i: any) => Boolean(i.badge) && !String(i.category || '').toLowerCase().includes('service')).slice(0, 6),
+    [items]
+  );
   const displayCategories = useMemo(() => {
     if (hasBadgedItems && !categories.includes('HIGHLIGHTS')) {
       const remaining = categories.filter((c: string) => c !== 'ALL');
@@ -416,88 +422,255 @@ export function MenuTemplate({
         ></div>
       )}
 
-      {/* ── LEVEL 2: PROUD BRAND HERO HEADER ── */}
-      <div className="pt-3 pb-3 mb-2 relative z-10 flex items-center justify-between gap-3 sm:gap-4">
-        {/* Left Section: Emblem Squircle + Cafe Name */}
-        <div className="flex items-center gap-3.5 sm:gap-4 min-w-0 flex-1">
-          {logoUrl ? (
-            <div className="relative shrink-0 flex items-center justify-center">
-              <div className={`relative w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden shadow-sm ring-1 flex items-center justify-center transition-transform duration-300 hover:scale-102 ${
-                isDarkBg ? 'bg-zinc-900 ring-white/10' : 'bg-white ring-black/[0.07]'
-              }`}>
-                <img 
-                  src={getOptimizedImageUrl(logoUrl, 240)} 
-                  alt={restaurantName || 'Logo'} 
-                  className="w-full h-full object-cover" 
-                />
+      {/* Subtle Ambient Brand Aura at Top */}
+      {!resolvedBgImage && (
+        <div
+          className="pointer-events-none absolute top-0 left-0 right-0 h-56 z-0 opacity-60"
+          style={{
+            background: `radial-gradient(ellipse 85% 65% at 50% 0%, ${(primaryColor || '#E46254')}18 0%, transparent 100%)`,
+          }}
+        />
+      )}
+
+      {/* ── LEVEL 2: BOUTIQUE HOSPITALITY HERO HEADER ── */}
+      <div className="pt-2 pb-3.5 relative z-20 space-y-3">
+        <div className="flex items-center justify-between gap-3 sm:gap-4">
+          {/* Left Section: Emblem + Brand & Table Seat */}
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
+            {logoUrl ? (
+              <div className="relative shrink-0">
+                <div className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl overflow-hidden shadow-sm ring-1 flex items-center justify-center ${
+                  isDarkBg ? 'bg-zinc-900 ring-white/15' : 'bg-white ring-black/[0.08]'
+                }`}>
+                  <img 
+                    src={getOptimizedImageUrl(logoUrl, 240)} 
+                    alt={restaurantName || 'Logo'} 
+                    className="w-full h-full object-cover" 
+                  />
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="relative shrink-0 flex items-center justify-center">
-              <div className={`relative w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden shadow-sm ring-1 flex items-center justify-center font-black text-2xl uppercase bg-zinc-950 text-white ${
-                isDarkBg ? 'ring-white/10' : 'ring-black/10'
+            ) : (
+              <div className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl shrink-0 shadow-sm ring-1 flex items-center justify-center font-black text-xl uppercase ${
+                isDarkBg ? 'bg-zinc-900 text-white ring-white/15' : 'bg-zinc-950 text-white ring-black/10'
               }`}>
                 {(restaurantName || 'M').charAt(0)}
               </div>
-            </div>
-          )}
+            )}
 
-          <div className="min-w-0 flex-1 flex flex-col justify-center">
-            <h1 className={`font-black text-xl sm:text-2xl md:text-[26px] tracking-[-0.03em] leading-tight truncate ${
-              isDarkBg ? 'text-zinc-50' : 'text-zinc-950'
-            }`}>
-              {restaurantName || 'Menu'}
-            </h1>
-            <p className={`text-[11px] font-bold tracking-[0.2em] uppercase mt-1 ${
-              isDarkBg ? 'text-zinc-400' : 'text-zinc-500'
-            }`}>
-              Dine-In · {cleanTableDisplay}
-            </p>
+            <div className="min-w-0 flex-1">
+              <h1 className={`font-black text-[20px] sm:text-[23px] tracking-[-0.03em] leading-tight truncate ${
+                isDarkBg ? 'text-zinc-50' : 'text-zinc-950'
+              }`}>
+                {restaurantName || 'Menu'}
+              </h1>
+              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold tracking-wide border ${
+                  isDarkBg
+                    ? 'bg-zinc-900/80 border-white/10 text-zinc-300'
+                    : 'bg-white/90 border-black/[0.07] text-zinc-700 shadow-2xs'
+                }`}>
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span>{cleanTableDisplay}</span>
+                </span>
+                {customerCoins && Number(customerCoins.balance || 0) > 0 && (
+                  <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold border ${
+                    isDarkBg
+                      ? 'bg-amber-500/15 border-amber-400/25 text-amber-300'
+                      : 'bg-amber-50 border-amber-200/80 text-amber-800'
+                  }`}>
+                    <Coins size={11} className="text-amber-500" />
+                    <span>{customerCoins.balance}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Section: Quick Captain Concierge + Tray Button */}
+          <div className="flex items-center gap-2 shrink-0 relative">
+            {onCallWaiter && (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic();
+                  setShowHospitalityMenu((p) => !p);
+                }}
+                className={`h-11 px-3 rounded-2xl border flex items-center gap-1.5 text-[11.5px] font-bold transition-all active:scale-95 cursor-pointer ${
+                  isWaiterCalled
+                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                    : isDarkBg
+                    ? 'bg-zinc-900/85 border-white/10 text-zinc-200 hover:bg-zinc-800'
+                    : 'bg-white/90 border-black/[0.08] text-zinc-700 hover:text-zinc-950 shadow-2xs'
+                }`}
+                title="Table Assistance"
+              >
+                <Bell size={14} className={isWaiterCalled ? 'animate-bounce' : ''} />
+                <span className="hidden xs:inline">{isWaiterCalled ? 'Notified' : 'Assist'}</span>
+              </button>
+            )}
+
+            {onOpenCart && (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic();
+                  onOpenCart();
+                }}
+                className={`relative shrink-0 w-11 h-11 rounded-2xl flex items-center justify-center transition-all duration-200 active:scale-95 cursor-pointer shadow-2xs ${
+                  cart && cart.length > 0
+                    ? isDarkBg
+                      ? 'bg-zinc-900 text-white border border-white/15 shadow-sm'
+                      : 'bg-white text-zinc-900 border border-black/10 shadow-sm'
+                    : isDarkBg
+                    ? 'bg-zinc-900/80 text-zinc-300 border border-white/10 hover:text-white'
+                    : 'bg-white/90 text-zinc-600 border border-black/[0.08] hover:text-zinc-950'
+                }`}
+                title="Your Order"
+              >
+                <UtensilsCrossed size={18} strokeWidth={2.1} />
+                {cart && cart.length > 0 && (
+                  <span 
+                    className="absolute -top-1.5 -right-1.5 min-w-[20px] h-5 px-1 rounded-full text-white font-black text-[10.5px] flex items-center justify-center shadow-sm animate-in zoom-in-75 duration-150 tabular-nums"
+                    style={{ backgroundColor: primaryColor || '#E46254' }}
+                  >
+                    {cart.length}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {/* 1-Tap Hospitality Popover (Captain / Water / Cutlery) */}
+            {showHospitalityMenu && onCallWaiter && (
+              <div
+                className={`absolute right-0 top-13 w-52 rounded-2xl p-2 shadow-xl border z-50 animate-in fade-in zoom-in-95 duration-150 ${
+                  isDarkBg
+                    ? 'bg-zinc-900 border-white/10 text-zinc-100'
+                    : 'bg-white border-zinc-200/80 text-zinc-900'
+                }`}
+              >
+                <p className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
+                  Table Concierge
+                </p>
+                {[
+                  { label: 'Call Captain', reason: 'Captain Requested' },
+                  { label: 'Drinking Water', reason: 'Drinking Water' },
+                  { label: 'Extra Cutlery & Napkins', reason: 'Cutlery & Napkins' },
+                  { label: 'Clean Table', reason: 'Table Cleanup' },
+                ].map((opt) => (
+                  <button
+                    key={opt.reason}
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic();
+                      onCallWaiter(opt.reason);
+                      setShowHospitalityMenu(false);
+                    }}
+                    className={`w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer flex items-center justify-between ${
+                      isDarkBg ? 'hover:bg-zinc-800' : 'hover:bg-zinc-100'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <ArrowRight size={12} className="opacity-40" />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
-
-        {/* Right Section: Dining Order Tray Button */}
-        {onOpenCart && (
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic();
-              onOpenCart();
-            }}
-            className={`relative shrink-0 w-12 h-12 rounded-2xl flex items-center justify-center transition-all duration-200 active:scale-95 cursor-pointer shadow-xs ${
-              cart && cart.length > 0
-                ? isDarkBg
-                  ? 'bg-zinc-900 text-white border border-white/15 shadow-sm'
-                  : 'bg-white text-zinc-900 border border-black/10 shadow-sm'
-                : isDarkBg
-                ? 'bg-zinc-900/75 text-zinc-300 border border-white/10 hover:text-white'
-                : 'bg-white/90 text-zinc-600 border border-black/[0.08] hover:text-zinc-950'
-            }`}
-            title="Your Order"
-          >
-            <UtensilsCrossed size={19} strokeWidth={2.1} />
-            
-            {/* Active Order Counter Badge */}
-            {cart && cart.length > 0 && (
-              <span 
-                className="absolute -top-1.5 -right-1.5 min-w-[20px] h-5 px-1 rounded-full text-white font-black text-[10.5px] flex items-center justify-center shadow-sm animate-in zoom-in-75 duration-150 tabular-nums"
-                style={{ 
-                  backgroundColor: primaryColor || '#E46254',
-                }}
-              >
-                {cart.length}
-              </span>
-            )}
-          </button>
-        )}
       </div>
 
-      {/* ── LEVEL 3: SEAMLESS DISCOVERY & CATEGORY BAR ── */}
+      {/* ── CHEF'S SPOTLIGHT STRIP (Shown only on ALL view when badged dishes exist) ── */}
+      {activeCategory === 'ALL' && !searchTerm.trim() && spotlightItems.length > 0 && (
+        <div className="relative z-10 pb-3.5 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className={`text-[11px] font-bold uppercase tracking-[0.16em] flex items-center gap-1.5 ${
+              isDarkBg ? 'text-zinc-400' : 'text-zinc-500'
+            }`}>
+              <Sparkles size={12} style={{ color: primaryColor || '#E46254' }} />
+              <span>House Signatures</span>
+            </span>
+          </div>
+          <div className="flex items-stretch gap-3 overflow-x-auto no-scrollbar pb-1 -mx-1 px-1">
+            {spotlightItems.map((item: MenuItem) => {
+              const qty = getItemQuantity(item.id);
+              const hasPhoto = Boolean(shouldShowImages && item.img);
+              return (
+                <div
+                  key={`spot-${item.id}`}
+                  onClick={() => { triggerHaptic(); onSelectItem(item); }}
+                  className={`shrink-0 w-[230px] rounded-2xl overflow-hidden border transition-all active:scale-[0.98] cursor-pointer flex flex-col justify-between ${getCardClasses()}`}
+                >
+                  {hasPhoto && (
+                    <div className="relative h-28 w-full overflow-hidden bg-zinc-900/10">
+                      <img
+                        src={item.img}
+                        alt={item.name}
+                        className="w-full h-full object-cover"
+                        loading="lazy"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-transparent" />
+                      {item.badge && (
+                        <div className="absolute top-2 left-2">
+                          <DishBadgePill badge={item.badge} mode="glass" />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div className="p-3.5 flex flex-col justify-between flex-1 gap-2.5">
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5 mb-1">
+                        <VegSymbol isVeg={item.isVeg} />
+                        {!hasPhoto && item.badge && <DishBadgePill badge={item.badge} mode="inline" />}
+                      </div>
+                      <h3 className={`font-black text-[13.5px] leading-snug line-clamp-1 ${isDarkBg ? 'text-zinc-100' : 'text-zinc-950'}`}>
+                        {item.name}
+                      </h3>
+                      {item.desc && (
+                        <p className={`text-[11px] line-clamp-1 mt-0.5 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-500'}`}>
+                          {item.desc}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className={`font-mono font-black text-sm ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
+                        ₹{item.basePrice.toFixed(0)}
+                      </span>
+                      {qty === 0 ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerHaptic();
+                            if (onUpdateQuantity) onUpdateQuantity(item, 1);
+                            else onSelectItem(item);
+                          }}
+                          className="px-3 py-1 rounded-full text-[11px] font-bold text-white cursor-pointer active:scale-95"
+                          style={{ backgroundColor: primaryColor || '#E46254' }}
+                        >
+                          + Add
+                        </button>
+                      ) : (
+                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                          {qty} in tray
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ── LEVEL 3: FROSTED DISCOVERY & COURSE NAVIGATION ── */}
       <div
-        className={`sticky top-0 z-30 -mx-5 px-5 py-2.5 border-b transition-colors duration-200 ${
+        className={`sticky top-0 z-30 -mx-5 px-5 py-2.5 border-b backdrop-blur-xl transition-colors duration-200 ${
           isDarkBg ? 'border-white/10' : 'border-black/[0.06]'
         }`}
-        style={{ backgroundColor: rootStyle.backgroundColor || bgColor }}
+        style={{
+          backgroundColor: isDarkBg ? 'rgba(9, 9, 11, 0.82)' : `${(rootStyle.backgroundColor || bgColor || '#ffffff')}E6`,
+        }}
       >
         {/* Row 1: Unified Sleek Search Capsule + Dedicated Filter Button */}
         <div className="flex items-center gap-2 mb-2">
@@ -782,78 +955,112 @@ export function MenuTemplate({
 
       {/* ── MENU ITEMS (Grouped with Section Headers in ALL view, clean single list when filtered) ── */}
       {(() => {
-        const renderDishCard = (item: MenuItem, showCategoryLabel: boolean) => {
-          const qty = getItemQuantity(item.id);
-          const isGrid = layoutMode === 'grid';
-          const effectivePrice = item.basePrice;
-          const itemWithPromo = item;
+        const renderQtyControl = (targetItem: MenuItem, qty: number, compact = false) =>
+          qty === 0 ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                triggerHaptic();
+                if (onUpdateQuantity) onUpdateQuantity(targetItem, 1);
+                else onSelectItem(targetItem);
+              }}
+              className={`${compact ? 'px-3 py-1.5 text-[11px]' : 'px-3.5 py-1.5 text-xs'} rounded-full font-bold text-white transition-all duration-150 hover:brightness-110 active:scale-90 shadow-xs flex items-center gap-1 cursor-pointer shrink-0`}
+              style={{ backgroundColor: primaryColor || '#E46254' }}
+            >
+              <span>Add</span>
+              <span className="text-xs font-black leading-none">+</span>
+            </button>
+          ) : (
+            <div className={`flex items-center gap-1 p-0.5 rounded-full border shrink-0 ${isDarkBg ? 'bg-zinc-900 border-white/10' : 'bg-white border-black/10 shadow-2xs'}`}>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerHaptic();
+                  if (onUpdateQuantity) onUpdateQuantity(targetItem, -1);
+                }}
+                className={`${compact ? 'w-6 h-6' : 'w-7 h-7'} rounded-full flex items-center justify-center text-xs font-black active:scale-90 transition-all cursor-pointer ${
+                  isDarkBg ? 'text-zinc-200 bg-zinc-800 hover:bg-zinc-700' : 'text-zinc-800 bg-zinc-100 hover:bg-zinc-200'
+                }`}
+              >
+                -
+              </button>
+              <span className="w-4 text-center font-black text-xs select-none tabular-nums">
+                {qty}
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerHaptic();
+                  if (onUpdateQuantity) onUpdateQuantity(targetItem, 1);
+                }}
+                className={`${compact ? 'w-6 h-6' : 'w-7 h-7'} rounded-full flex items-center justify-center text-xs font-black text-white active:scale-90 transition-all cursor-pointer`}
+                style={{ backgroundColor: primaryColor || '#E46254' }}
+              >
+                +
+              </button>
+            </div>
+          );
 
+        const renderDishCard = (item: MenuItem, showCategoryLabel: boolean, forceListStyle = false) => {
+          const qty = getItemQuantity(item.id);
+          const isGrid = !forceListStyle && layoutMode === 'grid';
+          const effectivePrice = item.basePrice;
+          const itemHasPhoto = Boolean(shouldShowImages && item.img && item.img.trim().length > 0);
+          const isCustomizable = Boolean(
+            item.variantsConfig?.hasPortions ||
+            item.variantsConfig?.hasAddons ||
+            (item.variantsConfig?.prepTags && item.variantsConfig.prepTags.length > 0)
+          );
           const subMetaText = showCategoryLabel
             ? item.category
             : (item.desc || '').trim();
 
-          // MODE A: TEXT-ONLY EDITORIAL CARDS
-          if (!shouldShowImages) {
+          // Editorial Text-First Layout (used when no photo exists — zero grey placeholder boxes!)
+          if (!itemHasPhoto) {
             if (isGrid) {
               return (
                 <div
                   key={item.id}
-                  onClick={() => { triggerHaptic(); onSelectItem(itemWithPromo); }}
-                  className={`group cursor-pointer w-full flex flex-col justify-between p-3.5 sm:p-4 rounded-2xl transition-all duration-200 active:scale-[0.98] ${getCardClasses()}`}
+                  onClick={() => { triggerHaptic(); onSelectItem(item); }}
+                  className={`group cursor-pointer w-full flex flex-col justify-between p-4 rounded-2xl transition-all duration-200 active:scale-[0.98] ${getCardClasses()}`}
                 >
                   <div>
                     <div className="flex items-center justify-between mb-2 gap-1.5">
-                      <VegSymbol isVeg={item.isVeg ?? (item.category === 'BURGERS' || item.category === 'SNACKS')} />
+                      <VegSymbol isVeg={item.isVeg} />
                       {item.badge ? (
                         <DishBadgePill badge={item.badge} mode="inline" />
-                      ) : subMetaText ? (
-                        <span className={`text-[9px] font-bold tracking-wider uppercase truncate ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
-                          {subMetaText}
+                      ) : showCategoryLabel && item.category ? (
+                        <span className="text-[9px] font-bold tracking-wider uppercase truncate text-zinc-400">
+                          {item.category}
                         </span>
                       ) : null}
                     </div>
 
-                    <h3 className={`font-black text-xs sm:text-[13px] md:text-sm tracking-tight leading-snug break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
+                    <h3 className={`font-bold text-[13.5px] sm:text-sm tracking-tight leading-snug break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
                       {item.name}
                     </h3>
+                    {!showCategoryLabel && item.desc && (
+                      <p className={`text-[11px] leading-relaxed line-clamp-2 mt-1 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-500'}`}>
+                        {item.desc}
+                      </p>
+                    )}
                   </div>
 
-                  <div className={`mt-3 pt-2.5 border-t flex items-center justify-between gap-1.5 ${isDarkBg ? 'border-white/10' : 'border-black/[0.06]'}`}>
+                  <div className={`mt-3.5 pt-2.5 border-t flex items-center justify-between gap-1.5 ${isDarkBg ? 'border-white/10' : 'border-black/[0.06]'}`}>
                     <div className="flex flex-col">
-                      <span className={`font-black text-sm sm:text-base tracking-tight font-mono ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
+                      <span className={`font-bold text-[14.5px] tracking-tight font-mono tabular-nums ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
                         ₹{effectivePrice.toFixed(0)}
                       </span>
+                      {isCustomizable && (
+                        <span className={`text-[9.5px] font-medium ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
+                          Customizable
+                        </span>
+                      )}
                     </div>
-
-                    {qty === 0 ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); else onSelectItem(itemWithPromo); }}
-                        className="px-3.5 py-1.5 rounded-full text-[11px] font-black text-white transition-all duration-150 hover:brightness-110 active:scale-90 shadow-xs flex items-center gap-1 cursor-pointer shrink-0"
-                        style={{ backgroundColor: primaryColor || '#E46254' }}
-                      >
-                        <span>ADD</span>
-                        <span className="text-xs font-black leading-none">+</span>
-                      </button>
-                    ) : (
-                      <div className={`flex items-center gap-1 p-0.5 rounded-full border shrink-0 ${isDarkBg ? 'bg-zinc-900 border-white/10' : 'bg-white border-black/10'}`}>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, -1); }}
-                          className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-black active:scale-90 transition-all cursor-pointer ${
-                            isDarkBg ? 'text-zinc-200 bg-zinc-800 hover:bg-zinc-700' : 'text-zinc-800 bg-zinc-100 hover:bg-zinc-200'
-                          }`}
-                        >
-                          -
-                        </button>
-                        <span className={`w-4 text-center font-black text-xs select-none tabular-nums ${isDarkBg ? 'text-zinc-100' : 'text-zinc-950'}`}>{qty}</span>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); }}
-                          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-black text-white active:scale-90 transition-all cursor-pointer"
-                          style={{ backgroundColor: primaryColor || '#E46254' }}
-                        >
-                          +
-                        </button>
-                      </div>
-                    )}
+                    {renderQtyControl(item, qty, true)}
                   </div>
                 </div>
               );
@@ -862,152 +1069,86 @@ export function MenuTemplate({
             return (
               <div
                 key={item.id}
-                onClick={() => { triggerHaptic(); onSelectItem(itemWithPromo); }}
-                className={`group cursor-pointer w-full flex items-center justify-between p-3.5 sm:p-4 rounded-2xl transition-all duration-200 active:scale-[0.99] ${getCardClasses()}`}
+                onClick={() => { triggerHaptic(); onSelectItem(item); }}
+                className={`group cursor-pointer w-full flex items-center justify-between p-4 rounded-2xl transition-all duration-200 active:scale-[0.99] ${getCardClasses()}`}
               >
-                <div className="flex items-start gap-2.5 flex-1 min-w-0 pr-3">
-                  <div className="mt-0.5 shrink-0">
-                    <VegSymbol isVeg={item.isVeg ?? (item.category === 'BURGERS' || item.category === 'SNACKS')} />
+                <div className="flex items-start gap-3 flex-1 min-w-0 pr-3">
+                  <div className="mt-1 shrink-0">
+                    <VegSymbol isVeg={item.isVeg} />
                   </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
-                      <h3 className={`font-black text-sm sm:text-base tracking-tight break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
+                  <div className="flex-1 min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className={`font-bold text-[14.5px] sm:text-[15.5px] tracking-tight break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-950'}`}>
                         {item.name}
                       </h3>
-                      {item.badge && (
-                        <DishBadgePill badge={item.badge} mode="inline" />
-                      )}
+                      {item.badge && <DishBadgePill badge={item.badge} mode="inline" />}
                     </div>
                     {subMetaText && (
-                      <p className={`text-[11px] leading-snug line-clamp-1 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-500'} ${showCategoryLabel ? 'font-bold uppercase tracking-wider text-[10px]' : 'font-medium'}`}>
+                      <p className={`text-[12px] leading-relaxed line-clamp-2 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-500'} ${showCategoryLabel ? 'font-bold uppercase tracking-wider text-[10px]' : 'font-normal'}`}>
                         {subMetaText}
                       </p>
+                    )}
+                    {isCustomizable && (
+                      <span className={`inline-block text-[10px] font-medium pt-0.5 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
+                        Portions &amp; add-ons available
+                      </span>
                     )}
                   </div>
                 </div>
 
                 <div className="flex items-center gap-3 shrink-0">
-                  <div className="flex flex-col items-end">
-                    <span className={`font-black text-sm sm:text-base tracking-tight font-mono ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
-                      ₹{effectivePrice.toFixed(0)}
-                    </span>
-                  </div>
-
-                  {qty === 0 ? (
-                    <button
-                      onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); else onSelectItem(itemWithPromo); }}
-                      className="px-3.5 py-1.5 rounded-full text-xs font-black text-white transition-all duration-150 hover:brightness-110 active:scale-95 shadow-xs flex items-center gap-1 cursor-pointer shrink-0"
-                      style={{ backgroundColor: primaryColor || '#E46254' }}
-                    >
-                      <span>ADD</span>
-                      <span className="text-xs font-black leading-none">+</span>
-                    </button>
-                  ) : (
-                    <div className={`flex items-center gap-1 p-0.5 rounded-full border shrink-0 ${isDarkBg ? 'bg-zinc-900 border-white/10' : 'bg-white border-black/10'}`}>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, -1); }}
-                        className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-black active:scale-90 transition-all cursor-pointer ${
-                          isDarkBg ? 'text-zinc-200 bg-zinc-800 hover:bg-zinc-700' : 'text-zinc-800 bg-zinc-100 hover:bg-zinc-200'
-                        }`}
-                      >
-                        -
-                      </button>
-                      <span className={`w-5 text-center font-black text-xs select-none tabular-nums ${isDarkBg ? 'text-zinc-100' : 'text-zinc-950'}`}>{qty}</span>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); }}
-                        className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-black text-white active:scale-90 transition-all cursor-pointer"
-                        style={{ backgroundColor: primaryColor || '#E46254' }}
-                      >
-                        +
-                      </button>
-                    </div>
-                  )}
+                  <span className={`font-bold text-[15px] tracking-tight font-mono tabular-nums ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
+                    ₹{effectivePrice.toFixed(0)}
+                  </span>
+                  {renderQtyControl(item, qty, false)}
                 </div>
               </div>
             );
           }
 
-          // MODE B: WITH IMAGES
+          // Photo-Rich Layout (only when item actually has a verified image!)
           if (isGrid) {
             return (
               <div
                 key={item.id}
-                onClick={() => { triggerHaptic(); onSelectItem(itemWithPromo); }}
+                onClick={() => { triggerHaptic(); onSelectItem(item); }}
                 className={`group cursor-pointer w-full flex flex-col rounded-2xl overflow-hidden transition-all duration-200 active:scale-[0.98] ${getCardClasses()}`}
               >
-                <div className={`relative w-full h-32 sm:h-36 flex items-center justify-center overflow-hidden ${isDarkBg ? 'bg-zinc-800' : 'bg-stone-100'}`}>
+                <div className={`relative w-full h-32 sm:h-36 overflow-hidden ${isDarkBg ? 'bg-zinc-800' : 'bg-stone-100'}`}>
                   {item.badge && (
                     <div className="absolute top-2 left-2 z-10">
                       <DishBadgePill badge={item.badge} mode="glass" />
                     </div>
                   )}
-                  {item.img ? (
-                    <img
-                      src={item.img}
-                      alt={item.name}
-                      loading="lazy"
-                      onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
-                      className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-106 pointer-events-none"
-                    />
-                  ) : (
-                    <div className={`relative w-full h-full flex flex-col items-center justify-center p-2 text-center ${isDarkBg ? 'bg-zinc-800' : 'bg-stone-100'}`}>
-                      <div className={`w-9 h-9 rounded-full border flex items-center justify-center mb-1 ${isDarkBg ? 'border-white/10 bg-zinc-900' : 'border-black/[0.06] bg-white'}`}>
-                        <ChefHat size={16} className={isDarkBg ? 'text-zinc-300' : 'text-zinc-500'} strokeWidth={1.5} />
-                      </div>
-                      <span className={`text-[7.5px] font-bold tracking-[0.2em] uppercase ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>Chef&apos;s Pick</span>
-                    </div>
-                  )}
+                  <img
+                    src={item.img}
+                    alt={item.name}
+                    loading="lazy"
+                    className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105 pointer-events-none"
+                  />
+                  <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-black/25 to-transparent pointer-events-none" />
                 </div>
 
                 <div className="p-3 sm:p-3.5 flex flex-col justify-between flex-1">
                   <div>
-                    <div className="flex items-center gap-1.5 mb-1.5">
-                      <VegSymbol isVeg={item.isVeg ?? (item.category === 'BURGERS' || item.category === 'SNACKS')} />
+                    <div className="flex items-center gap-1.5 mb-1">
+                      <VegSymbol isVeg={item.isVeg} />
                       {showCategoryLabel && (
-                        <span className={`text-[9px] font-bold tracking-wider uppercase truncate ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
+                        <span className="text-[9px] font-bold tracking-wider uppercase truncate text-zinc-400">
                           {item.category}
                         </span>
                       )}
                     </div>
-                    <h3 className={`font-black text-xs sm:text-[13px] tracking-tight leading-snug break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
+                    <h3 className={`font-bold text-[13px] tracking-tight leading-snug break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
                       {item.name}
                     </h3>
                   </div>
 
                   <div className={`flex items-center justify-between gap-1 pt-2.5 mt-2 border-t ${isDarkBg ? 'border-white/10' : 'border-black/[0.06]'}`}>
-                    <span className={`font-black text-xs sm:text-sm tracking-tight font-mono ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
+                    <span className={`font-bold text-xs sm:text-sm tracking-tight font-mono tabular-nums ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
                       ₹{effectivePrice.toFixed(0)}
                     </span>
-
-                    {qty === 0 ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); else onSelectItem(itemWithPromo); }}
-                        className="px-2.5 py-1.5 rounded-full text-[10.5px] font-black text-white transition-all duration-150 hover:brightness-110 active:scale-90 flex items-center gap-0.5 cursor-pointer shrink-0"
-                        style={{ backgroundColor: primaryColor || '#E46254' }}
-                      >
-                        <span>ADD</span>
-                        <span className="text-xs font-black leading-none">+</span>
-                      </button>
-                    ) : (
-                      <div className={`flex items-center gap-0.5 p-0.5 rounded-full border shrink-0 ${isDarkBg ? 'bg-zinc-900 border-white/10' : 'bg-white border-black/10'}`}>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, -1); }}
-                          className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black active:scale-90 cursor-pointer ${
-                            isDarkBg ? 'text-zinc-200 bg-zinc-800 hover:bg-zinc-700' : 'text-zinc-800 bg-zinc-100 hover:bg-zinc-200'
-                          }`}
-                        >
-                          -
-                        </button>
-                        <span className={`w-3.5 text-center font-black text-[11px] tabular-nums ${isDarkBg ? 'text-zinc-100' : 'text-zinc-950'}`}>{qty}</span>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); }}
-                          className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-black text-white active:scale-90 cursor-pointer"
-                          style={{ backgroundColor: primaryColor || '#E46254' }}
-                        >
-                          +
-                        </button>
-                      </div>
-                    )}
+                    {renderQtyControl(item, qty, true)}
                   </div>
                 </div>
               </div>
@@ -1017,92 +1158,60 @@ export function MenuTemplate({
           return (
             <div
               key={item.id}
-              onClick={() => { triggerHaptic(); onSelectItem(itemWithPromo); }}
+              onClick={() => { triggerHaptic(); onSelectItem(item); }}
               className={`group cursor-pointer w-full flex items-center p-3 sm:p-3.5 rounded-2xl overflow-hidden transition-all duration-200 active:scale-[0.99] ${getCardClasses()}`}
             >
-              <div className={`relative w-20 h-20 sm:w-24 sm:h-24 rounded-xl overflow-hidden shrink-0 flex items-center justify-center mr-3.5 ${isDarkBg ? 'bg-zinc-800' : 'bg-stone-100'}`}>
+              <div className={`relative w-20 h-20 sm:w-24 sm:h-24 rounded-xl overflow-hidden shrink-0 mr-3.5 ${isDarkBg ? 'bg-zinc-800' : 'bg-stone-100'}`}>
                 {item.badge && (
                   <div className="absolute top-1 left-1 z-10">
                     <DishBadgePill badge={item.badge} mode="glass" />
                   </div>
                 )}
-                {item.img ? (
-                  <img
-                    src={item.img}
-                    alt={item.name}
-                    loading="lazy"
-                    onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
-                    className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-106 pointer-events-none"
-                  />
-                ) : (
-                  <div className={`flex flex-col items-center justify-center w-full h-full p-1 text-center ${isDarkBg ? 'bg-zinc-800' : 'bg-stone-100'}`}>
-                    <div className={`w-8 h-8 rounded-full border flex items-center justify-center ${isDarkBg ? 'border-white/10 bg-zinc-900' : 'border-black/[0.06] bg-white'}`}>
-                      <ChefHat size={14} className={isDarkBg ? 'text-zinc-300' : 'text-zinc-500'} strokeWidth={1.5} />
-                    </div>
-                  </div>
-                )}
+                <img
+                  src={item.img}
+                  alt={item.name}
+                  loading="lazy"
+                  className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105 pointer-events-none"
+                />
               </div>
 
               <div className="flex-1 min-w-0 pr-2.5">
                 <div className="flex items-center gap-1.5 mb-1">
-                  <VegSymbol isVeg={item.isVeg ?? (item.category === 'BURGERS' || item.category === 'SNACKS')} />
+                  <VegSymbol isVeg={item.isVeg} />
                   {showCategoryLabel && (
-                    <span className={`text-[9.5px] font-bold tracking-wider uppercase truncate ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
+                    <span className="text-[9.5px] font-bold tracking-wider uppercase truncate text-zinc-400">
                       {item.category}
                     </span>
                   )}
                 </div>
-                <h3 className={`font-black text-sm sm:text-base tracking-tight leading-snug break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
+                <h3 className={`font-bold text-sm sm:text-base tracking-tight leading-snug break-words ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
                   {item.name}
                 </h3>
                 {!showCategoryLabel && item.desc && (
-                  <p className={`text-[11px] leading-snug line-clamp-1 mt-0.5 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-500'}`}>
+                  <p className={`text-[11.5px] leading-snug line-clamp-1 mt-0.5 ${isDarkBg ? 'text-zinc-400' : 'text-zinc-500'}`}>
                     {item.desc}
                   </p>
                 )}
-                <span className={`font-black text-sm sm:text-base tracking-tight font-mono mt-1 block ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
+                <span className={`font-bold text-sm sm:text-base tracking-tight font-mono tabular-nums mt-1 block ${isDarkBg ? 'text-zinc-50' : 'text-zinc-950'}`}>
                   ₹{effectivePrice.toFixed(0)}
                 </span>
               </div>
 
               <div className="shrink-0 pl-1">
-                {qty === 0 ? (
-                  <button
-                    onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); else onSelectItem(itemWithPromo); }}
-                    className="px-3.5 py-1.5 rounded-full text-xs font-black text-white transition-all duration-150 hover:brightness-110 active:scale-95 shadow-xs flex items-center gap-1 cursor-pointer shrink-0"
-                    style={{ backgroundColor: primaryColor || '#E46254' }}
-                  >
-                    <span>ADD</span>
-                    <span className="text-xs font-black leading-none">+</span>
-                  </button>
-                ) : (
-                  <div className={`flex items-center gap-1 p-0.5 rounded-full border shrink-0 ${isDarkBg ? 'bg-zinc-900 border-white/10' : 'bg-white border-black/10'}`}>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, -1); }}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-black active:scale-90 cursor-pointer ${
-                        isDarkBg ? 'text-zinc-200 bg-zinc-800 hover:bg-zinc-700' : 'text-zinc-800 bg-zinc-100 hover:bg-zinc-200'
-                      }`}
-                    >
-                      -
-                    </button>
-                    <span className={`w-5 text-center font-black text-xs select-none tabular-nums ${isDarkBg ? 'text-zinc-100' : 'text-zinc-950'}`}>{qty}</span>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); triggerHaptic(); if (onUpdateQuantity) onUpdateQuantity(itemWithPromo, 1); }}
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-black text-white active:scale-90 cursor-pointer"
-                      style={{ backgroundColor: primaryColor || '#E46254' }}
-                    >
-                      +
-                    </button>
-                  </div>
-                )}
+                {renderQtyControl(item, qty, false)}
               </div>
             </div>
           );
         };
 
-        const containerClass = layoutMode === 'grid'
-          ? 'grid grid-cols-2 gap-3.5 sm:gap-4'
-          : 'flex flex-col gap-3 sm:gap-3.5';
+        const getSectionContainer = (sectionItems: MenuItem[]) => {
+          const sectionHasPhotos = shouldShowImages && sectionItems.some((i) => Boolean(i.img && i.img.trim().length > 0));
+          const useGrid = layoutMode === 'grid' && sectionHasPhotos;
+          return {
+            containerClass: useGrid ? 'grid grid-cols-2 gap-3.5 sm:gap-4' : 'flex flex-col gap-2.5 sm:gap-3',
+            forceListStyle: !useGrid,
+          };
+        };
 
         const shouldGroupByCategory = activeCategory === 'ALL' && !searchTerm.trim();
 
@@ -1129,28 +1238,32 @@ export function MenuTemplate({
 
           return (
             <div className="relative z-10 pt-4 pb-6 space-y-7">
-              {sections.map((section) => (
-                <section key={section.category} className="space-y-3">
-                  <div className="flex items-center gap-2.5">
-                    <h2 className={`text-[15px] font-black tracking-tight ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
-                      {section.category}
-                    </h2>
-                    <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold tabular-nums ${
-                      isDarkBg ? 'bg-zinc-800 text-zinc-400' : 'bg-black/[0.05] text-zinc-500'
-                    }`}>
-                      {section.items.length}
-                    </span>
-                    <div className={`flex-1 h-px ${isDarkBg ? 'bg-white/10' : 'bg-black/[0.06]'}`} />
-                  </div>
-                  <div className={containerClass}>
-                    {section.items.map((item: MenuItem) => renderDishCard(item, false))}
-                  </div>
-                </section>
-              ))}
+              {sections.map((section) => {
+                const { containerClass, forceListStyle } = getSectionContainer(section.items);
+                return (
+                  <section key={section.category} className="space-y-3">
+                    <div className="flex items-center gap-2.5">
+                      <h2 className={`text-[15px] font-black tracking-tight ${isDarkBg ? 'text-zinc-100' : 'text-zinc-900'}`}>
+                        {section.category}
+                      </h2>
+                      <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold tabular-nums ${
+                        isDarkBg ? 'bg-zinc-800 text-zinc-400' : 'bg-black/[0.05] text-zinc-500'
+                      }`}>
+                        {section.items.length}
+                      </span>
+                      <div className={`flex-1 h-px ${isDarkBg ? 'bg-white/10' : 'bg-black/[0.06]'}`} />
+                    </div>
+                    <div className={containerClass}>
+                      {section.items.map((item: MenuItem) => renderDishCard(item, false, forceListStyle))}
+                    </div>
+                  </section>
+                );
+              })}
             </div>
           );
         }
 
+        const { containerClass, forceListStyle } = getSectionContainer(foodItems);
         return (
           <div className="relative z-10 pt-4 pb-6 space-y-3">
             {foodItems.length > 0 && activeCategory !== 'ALL' && (
@@ -1168,7 +1281,7 @@ export function MenuTemplate({
             )}
             <div className={containerClass}>
               {foodItems.map((item: MenuItem) =>
-                renderDishCard(item, activeCategory === 'HIGHLIGHTS' || Boolean(searchTerm.trim()))
+                renderDishCard(item, activeCategory === 'HIGHLIGHTS' || Boolean(searchTerm.trim()), forceListStyle)
               )}
             </div>
           </div>
@@ -1192,7 +1305,7 @@ export function MenuTemplate({
 // ==========================================
 // SHARED MODALS (Cart & Modifiers)
 // ==========================================
-export function ModifiersSheet({ item, primaryColor, radius = 'rounded', cardStyle = 'solid', onClose, onAddToCart }: any) {
+export function ModifiersSheet({ item, primaryColor, radius = 'rounded', cardStyle = 'solid', zIndexClass = 'z-50', onClose, onAddToCart }: any) {
   if (!item) return null;
 
   // Resolve variants configuration safely
@@ -1267,7 +1380,7 @@ export function ModifiersSheet({ item, primaryColor, radius = 'rounded', cardSty
     : COMMON_PREP_TAGS;
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end animate-in fade-in duration-200 pointer-events-auto">
+    <div className={`fixed inset-0 ${zIndexClass} flex flex-col justify-end animate-in fade-in duration-200 pointer-events-auto`}>
       {/* Soft Background Blur */}
       <div className="absolute inset-0 bg-gray-900/50 backdrop-blur-xs" onClick={onClose} />
       
@@ -1565,20 +1678,6 @@ export function CartSheet({
     (c: any) => c?.isFreeReward || c?.item?.isFreeReward || c?.item?.id === freeRewardCartId
   );
 
-  // Eligible 1-tap upsells not already in cart
-  const availableUpsells = promoCfg.upsellsEnabled
-    ? (promoCfg.upsells || []).filter((u) => {
-        if (!u.active) return false;
-        if (totalTableSpend < (u.minCartSpend || 0)) return false;
-        const alreadyInCart = (cart || []).some(
-          (c: any) =>
-            c?.item?.id === u.menuItemId ||
-            String(c?.item?.name || '').toLowerCase() === u.menuItemName.toLowerCase()
-        );
-        return !alreadyInCart;
-      })
-    : [];
-
   // Optional Promo Code evaluation on this round's subtotal
   const matchedPromoObj =
     promoCfg.couponsEnabled && appliedPromoCode
@@ -1804,62 +1903,6 @@ export function CartSheet({
                   </div>
                 ))}
               </div>
-
-              {/* 1-TAP CART UPSELLS (OWNER-CONFIGURED PAIRINGS) */}
-              {availableUpsells.length > 0 && (
-                <div className="space-y-2">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                    Complete your meal
-                  </p>
-                  <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-1">
-                    {availableUpsells.map((up) => (
-                      <div
-                        key={up.id}
-                        className="shrink-0 w-[205px] p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 flex flex-col justify-between gap-2"
-                      >
-                        <div>
-                          <p className="text-xs font-bold text-zinc-900 line-clamp-1">{up.menuItemName}</p>
-                          {up.tagline && (
-                            <p className="text-[10.5px] text-zinc-500 line-clamp-1 mt-0.5">{up.tagline}</p>
-                          )}
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-baseline gap-1.5">
-                            <span className="text-xs font-mono font-bold text-zinc-950">₹{up.offerPrice}</span>
-                            {up.originalPrice > up.offerPrice && (
-                              <span className="text-[10px] font-mono line-through text-zinc-400">₹{up.originalPrice}</span>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic();
-                              if (onUpdateQuantity) {
-                                const catalogMatch = (menuItems || []).find((m: any) => m.id === up.menuItemId);
-                                onUpdateQuantity(
-                                  {
-                                    ...(catalogMatch || {}),
-                                    id: up.menuItemId || up.id,
-                                    name: up.menuItemName,
-                                    basePrice: up.offerPrice,
-                                    category: catalogMatch?.category || 'Upsell',
-                                    _isUpsell: true,
-                                  },
-                                  1
-                                );
-                              }
-                            }}
-                            className="px-2.5 py-1 rounded-full text-[11px] font-bold text-white cursor-pointer active:scale-95 transition-transform"
-                            style={{ backgroundColor: primaryColor || '#E46254' }}
-                          >
-                            + Add
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
 
               {/* DINE FIRST, PAY LATER BADGE */}
               <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200/70 flex items-center gap-3 text-zinc-900">

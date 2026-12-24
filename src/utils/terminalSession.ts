@@ -10,13 +10,20 @@ export interface TerminalSessionPayload {
   exp: number;
 }
 
+const g = globalThis as unknown as { __ttEphemeralSecret?: string };
+
 function getSigningSecret(): string {
-  return (
+  const configured =
     process.env.TERMINAL_SESSION_SECRET ||
-    process.env.IMAGEKIT_PRIVATE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    "tabletapy-terminal-session-fallback"
-  );
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.IMAGEKIT_PRIVATE_KEY;
+  if (configured) return configured;
+
+  // Never fall back to NEXT_PUBLIC_* keys; use a per-process random server secret if env isn't set
+  if (!g.__ttEphemeralSecret) {
+    g.__ttEphemeralSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return g.__ttEphemeralSecret;
 }
 
 export function signTerminalSession(restaurantId: string, uid: string): string {

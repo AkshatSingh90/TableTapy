@@ -114,8 +114,12 @@ export default function StudioDesignerPage() {
       }
 
       if (!restId) {
-        alert("You need to create a restaurant in the dashboard first!");
-        window.location.href = '/dashboard';
+        showToast("Please complete restaurant onboarding first.");
+        const isStandaloneApp =
+          typeof window !== "undefined" &&
+          (window.location.protocol === "tauri:" ||
+            window.matchMedia?.("(display-mode: standalone)")?.matches);
+        window.location.href = isStandaloneApp ? "/dashboard" : "/admin";
         return;
       }
 

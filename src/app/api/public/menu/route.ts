@@ -107,12 +107,35 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Table or Menu not found" }, { status: 404 });
   }
 
-  const { data: menuItems } = await supabase
-    .from("menu_items_v2")
-    .select(PUBLIC_MENU_ITEM_SELECT)
-    .eq("restaurant_id", rest.id)
-    .eq("is_available", true)
-    .order("created_at", { ascending: true });
+  const [{ data: menuItems }, { data: recentOrders }] = await Promise.all([
+    supabase
+      .from("menu_items_v2")
+      .select(PUBLIC_MENU_ITEM_SELECT)
+      .eq("restaurant_id", rest.id)
+      .eq("is_available", true)
+      .order("created_at", { ascending: true }),
+    supabase
+      .from("orders")
+      .select("items_json")
+      .eq("restaurant_id", rest.id)
+      .neq("status", "CANCELLED")
+      .order("created_at", { ascending: false })
+      .limit(120),
+  ]);
+
+  // Aggregate real non-PII item counts for subtle social proof tags on the menu
+  const itemOrderCounts: Record<string, number> = {};
+  for (const ord of recentOrders || []) {
+    const entries = Array.isArray(ord?.items_json) ? ord.items_json : [];
+    for (const entry of entries) {
+      const rawName = String(entry?.item?.name || entry?.name || "").trim();
+      if (!rawName) continue;
+      const baseName = rawName.replace(/\s*\([^)]*\)\s*$/, "").trim().toLowerCase();
+      if (!baseName) continue;
+      const qty = Math.max(1, Number(entry?.quantity || 1));
+      itemOrderCounts[baseName] = (itemOrderCounts[baseName] || 0) + qty;
+    }
+  }
 
   const safeRestaurant = {
     ...rest,
@@ -124,6 +147,7 @@ export async function GET(req: NextRequest) {
       restaurant: safeRestaurant,
       location: loc,
       menuItems: menuItems || [],
+      itemOrderCounts,
     },
     {
       headers: {

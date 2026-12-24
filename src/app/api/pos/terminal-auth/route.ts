@@ -5,11 +5,72 @@ import { extractPosTerminalCredentials } from "@/utils/adminConfig";
 import { evaluateRestaurantAccount } from "@/utils/accountGate";
 import { signTerminalSession, TERMINAL_COOKIE_NAME } from "@/utils/terminalSession";
 
+const MAX_PIN_ATTEMPTS = 5;
+const MAX_IP_ATTEMPTS = 20;
+const LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+
+interface RateLimitEntry {
+  count: number;
+  resetAt: number;
+}
+
+const pinAttemptStore = new Map<string, RateLimitEntry>();
+
+function getClientIp(req: NextRequest): string {
+  const fwd = req.headers.get("x-forwarded-for") || "";
+  if (fwd) return fwd.split(",")[0].trim();
+  return req.headers.get("x-real-ip") || "unknown";
+}
+
+function checkRateLimit(key: string, maxAttempts: number): { blocked: boolean; retryMins: number } {
+  const now = Date.now();
+  const entry = pinAttemptStore.get(key);
+  if (!entry || entry.resetAt <= now) {
+    return { blocked: false, retryMins: 0 };
+  }
+  if (entry.count >= maxAttempts) {
+    return { blocked: true, retryMins: Math.max(1, Math.ceil((entry.resetAt - now) / 60000)) };
+  }
+  return { blocked: false, retryMins: 0 };
+}
+
+function recordFailedAttempt(key: string): void {
+  const now = Date.now();
+  const entry = pinAttemptStore.get(key);
+  if (!entry || entry.resetAt <= now) {
+    pinAttemptStore.set(key, { count: 1, resetAt: now + LOCKOUT_WINDOW_MS });
+  } else {
+    entry.count += 1;
+    pinAttemptStore.set(key, entry);
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
     const rawId = String(body?.terminalId || "").trim().toUpperCase();
     const rawPin = String(body?.pin || "").trim();
+    const clientIp = getClientIp(req);
+    const ipKey = `ip:${clientIp}`;
+    const terminalKey = `term:${clientIp}:${rawId}`;
+
+    const ipCheck = checkRateLimit(ipKey, MAX_IP_ATTEMPTS);
+    if (ipCheck.blocked) {
+      return NextResponse.json(
+        { error: `Too many failed terminal logins. Try again in ${ipCheck.retryMins} minute(s).` },
+        { status: 429 }
+      );
+    }
+
+    if (rawId) {
+      const termCheck = checkRateLimit(terminalKey, MAX_PIN_ATTEMPTS);
+      if (termCheck.blocked) {
+        return NextResponse.json(
+          { error: `Too many wrong PIN attempts for ${rawId}. Locked for ${termCheck.retryMins} minute(s).` },
+          { status: 429 }
+        );
+      }
+    }
 
     if (!rawId || !/^[A-Z0-9-]{4,20}$/.test(rawId)) {
       return NextResponse.json(
@@ -61,6 +122,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (!matched) {
+      recordFailedAttempt(ipKey);
+      recordFailedAttempt(terminalKey);
       return NextResponse.json(
         { error: "Terminal ID not found. Check your Owner Admin Overview for the exact Terminal ID." },
         { status: 401 }
@@ -78,11 +141,15 @@ export async function POST(req: NextRequest) {
     const providedBuf = Buffer.from(rawPin, "utf-8");
     const expectedBuf = Buffer.from(creds.pin, "utf-8");
     if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      recordFailedAttempt(ipKey);
+      recordFailedAttempt(terminalKey);
       return NextResponse.json(
         { error: "Incorrect 4-digit POS PIN. Check your Owner Admin Overview." },
         { status: 401 }
       );
     }
+
+    pinAttemptStore.delete(terminalKey);
 
     const acctGate = evaluateRestaurantAccount(matched);
     if (acctGate.isLocked) {

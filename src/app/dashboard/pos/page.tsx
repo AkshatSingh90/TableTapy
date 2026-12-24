@@ -24,7 +24,13 @@ import {
   BillTaxCalculation,
 } from "@/utils/tax";
 import { playNewOrderChime, playBillRequestChime } from "@/utils/audioAlerts";
-import { printThermalChit, hasConfiguredKotPrinter } from "@/lib/thermalPrinterBridge";
+import {
+  printThermalChit,
+  hasConfiguredKotPrinter,
+  syncPrinterDevicesFromCloud,
+  getPendingPrintJobs,
+  drainPendingPrintJobs,
+} from "@/lib/thermalPrinterBridge";
 import { LocalSqliteStore, getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { LocalCache } from "@/utils/localCache";
@@ -45,6 +51,18 @@ import {
   readActiveShiftLocal,
   SHIFT_STATE_EVENT,
 } from "@/utils/shiftLedger";
+import { buildByItemSplitPlan } from "@/utils/posSplitCheck";
+import { persistImmutableInvoice } from "@/utils/invoiceLedger";
+import {
+  pullOrdersFromLanRelay,
+  pushOrdersToLanRelay,
+  subscribeLanOrderBroadcast,
+} from "@/lib/lanSyncRelay";
+import {
+  extractCatalogMeta,
+  isItemActiveForDaypart,
+  resolveChannelPrice,
+} from "@/utils/menuCatalogMeta";
 
 function generateUUID(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -179,6 +197,7 @@ export default function PosPage() {
   const [activeOrders, setActiveOrders] = useState<OrderRecord[]>([]);
   const [pastOrdersHistory, setPastOrdersHistory] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [pendingPrintCount, setPendingPrintCount] = useState(0);
 
   // Cash Register Shift & Drawer Lifecycle
   const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
@@ -310,6 +329,8 @@ export default function PosPage() {
   const [splitBillMode, setSplitBillMode] = useState<"EQUAL" | "ITEMS">("EQUAL");
   const [splitBillWays, setSplitBillWays] = useState<number>(2);
   const [splitSelectedItemKeys, setSplitSelectedItemKeys] = useState<Set<string>>(() => new Set());
+  const [splitSettleMethod, setSplitSettleMethod] = useState<"UPI" | "CASH" | "CARD">("UPI");
+  const [isSplittingSubCheck, setIsSplittingSubCheck] = useState(false);
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
   const [transferTargetTable, setTransferTargetTable] = useState<string>("");
   const [transferMode, setTransferMode] = useState<"ALL" | "ITEMS">("ALL");
@@ -485,6 +506,7 @@ export default function PosPage() {
       if (restId) {
         setRestaurantId(restId);
         setActiveShift(readActiveShiftLocal(restId));
+        void syncPrinterDevicesFromCloud(supabase, restId);
       }
 
       // 2. Load cached zones
@@ -780,16 +802,27 @@ export default function PosPage() {
     const isOnline = typeof navigator !== "undefined" && navigator.onLine;
 
     try {
-      // 1. If offline, load active orders directly from local SQLite
+      // 1. If offline, merge local SQLite with LAN peer relay so Counter + KDS + Captain stay synced over Wi-Fi
       if (!isOnline) {
-        const localOrders = await LocalSqliteStore.getLocalOrders(restId);
-        if (localOrders && localOrders.length > 0) {
-          const active = localOrders.filter((o) => {
-            return (
-              o.status !== "CANCELLED" &&
-              (o.status !== "COMPLETED" || o.payment_status === "UNPAID" || o.payment_status === "PENDING")
-            );
-          });
+        const [localOrders, lanOrders] = await Promise.all([
+          LocalSqliteStore.getLocalOrders(restId),
+          pullOrdersFromLanRelay(restId),
+        ]);
+        const mergedOffline = new Map<string, any>();
+        for (const o of [...(localOrders || []), ...(lanOrders || [])]) {
+          if (!o?.id) continue;
+          const prev = mergedOffline.get(o.id);
+          if (!prev || Number(o.updatedAtMs || 0) >= Number(prev.updatedAtMs || 0)) {
+            mergedOffline.set(o.id, o);
+          }
+        }
+        const active = Array.from(mergedOffline.values()).filter((o) => {
+          return (
+            o.status !== "CANCELLED" &&
+            (o.status !== "COMPLETED" || o.payment_status === "UNPAID" || o.payment_status === "PENDING")
+          );
+        });
+        if (active.length > 0 || (lanOrders && lanOrders.length > 0)) {
           setActiveOrders(active as any);
         }
         return;
@@ -835,6 +868,7 @@ export default function PosPage() {
         knownActiveOrderIdsRef.current = new Set(merged.map((o: any) => o.id));
 
         setActiveOrders(merged as OrderRecord[]);
+        void pushOrdersToLanRelay(restId, merged);
 
         // Sync into SQLite in background (preserving unsynced offline records)
         LocalSqliteStore.syncActiveOrders(
@@ -934,13 +968,21 @@ export default function PosPage() {
   useEffect(() => {
     loadInitialData();
 
-    // Listen for hardware print failure and alert cashier immediately
+    // Listen for hardware print failure & retry queue updates
+    setPendingPrintCount(getPendingPrintJobs().length);
     const handlePrintFailed = (e: any) => {
       const chitType = e.detail?.chit?.type === "KOT" ? "Kitchen KOT" : "Customer Bill";
-      showToast(`⚠️ ${chitType} print failed: ${e.detail?.error || "Check printer connection/paper"}`);
+      showToast(`⚠️ ${chitType} print queued for retry: ${e.detail?.error || "Check printer connection/paper"}`);
+    };
+    const handlePrintQueueUpdated = (e: any) => {
+      setPendingPrintCount(typeof e.detail?.count === "number" ? e.detail.count : getPendingPrintJobs().length);
     };
     window.addEventListener("tabletapy_print_failed", handlePrintFailed);
-    return () => window.removeEventListener("tabletapy_print_failed", handlePrintFailed);
+    window.addEventListener("tabletapy_print_queue_updated", handlePrintQueueUpdated);
+    return () => {
+      window.removeEventListener("tabletapy_print_failed", handlePrintFailed);
+      window.removeEventListener("tabletapy_print_queue_updated", handlePrintQueueUpdated);
+    };
   }, []);
 
   // Listen for Header Shift Drawer Button & Live Shift Sync across tabs
@@ -1314,17 +1356,18 @@ export default function PosPage() {
       })
       .subscribe();
 
-    // Lightweight polling safety net (30s when visible & online) in case WebSocket drops
+    // Lightweight polling safety net (30s online, 6s LAN relay when internet is down)
     const pollInterval = setInterval(() => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "visible" &&
-        typeof navigator !== "undefined" &&
-        navigator.onLine
-      ) {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
         fetchActiveOrders(restaurantId);
       }
-    }, 30000);
+    }, typeof navigator !== "undefined" && !navigator.onLine ? 6000 : 30000);
+
+    const unsubscribeLan = subscribeLanOrderBroadcast(restaurantId, () => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        fetchActiveOrders(restaurantId);
+      }
+    });
 
     const configGlobalChannel = supabase
       .channel("restaurant_config_global")
@@ -1346,6 +1389,7 @@ export default function PosPage() {
 
     return () => {
       clearInterval(pollInterval);
+      unsubscribeLan();
       supabase.removeChannel(channel);
       supabase.removeChannel(liveOrdersChannel);
       supabase.removeChannel(configGlobalChannel);
@@ -1763,6 +1807,8 @@ export default function PosPage() {
     const q = query.toLowerCase().trim();
     return menuItems.filter((m) => {
       if (terminalMode !== "TAKEAWAY" && dineInVegOnly && !m.is_veg) return false;
+      const catalogMeta = extractCatalogMeta(m as any).meta;
+      if (!q && !isItemActiveForDaypart(catalogMeta.dayparts)) return false;
       const matchCat =
         selectedDrawerCat === "ALL" ||
         m.category.toLowerCase() === selectedDrawerCat.toLowerCase();
@@ -1794,7 +1840,11 @@ export default function PosPage() {
     const displayName = defaultPortion && defaultPortion.name.toLowerCase() !== "full"
       ? `${dish.name} (${defaultPortion.name})`
       : dish.name;
-    const unitPrice = defaultPortion ? defaultPortion.price : dish.base_price;
+    const catalogMeta = extractCatalogMeta(dish as any).meta;
+    const baseOrPortionPrice = defaultPortion ? defaultPortion.price : dish.base_price;
+    const unitPrice = defaultPortion
+      ? baseOrPortionPrice
+      : resolveChannelPrice(baseOrPortionPrice, catalogMeta.takeawayPrice, targetMode);
 
     const applyUpdate = (prev: NewStaffItem[]) => {
       const idx = prev.findIndex(
@@ -2990,6 +3040,22 @@ export default function PosPage() {
             shouldKeepSeated ? "PAID_SEATED" : "FREE_TABLE",
             { payerName: custNameSnapshot, payerPhone: custPhoneSnapshot, tenderMethod: payMethodSnap }
           );
+
+          if (restIdSnapshot) {
+            void persistImmutableInvoice({
+              supabase,
+              restaurantId: restIdSnapshot,
+              orderId: nonCancelledOrders[0]?.id || localManualOrder?.id || generateUUID(),
+              tableNo: tableSnapshot,
+              channel: "DINE_IN",
+              customerName: custNameSnapshot,
+              customerPhone: custPhoneSnapshot,
+              paymentMethod: payMethodSnap,
+              items: billSnapshotItems,
+              discountAmount: discSnap,
+              settings: effectiveDineInTaxSettings,
+            });
+          }
 
           if (discSnap > 0 && restIdSnapshot) {
             void logOrderAuditEvent(supabase, {
@@ -4476,6 +4542,20 @@ export default function PosPage() {
           await LocalSqliteStore.markOrderSynced(ord.id);
         } else {
           OfflineSyncEngine.triggerSync();
+        }
+        if (restaurantId) {
+          void persistImmutableInvoice({
+            supabase,
+            restaurantId,
+            orderId: ord.id,
+            tableNo: ord.table_no,
+            channel: "TAKEAWAY",
+            customerName: ord.customer_name || "Takeaway Guest",
+            customerPhone: ord.customer_phone || "",
+            paymentMethod: collectQueuePayMode,
+            items: Array.isArray(ord.items_json) ? ord.items_json : [],
+            settings: taxSettings,
+          });
         }
       } else {
         OfflineSyncEngine.triggerSync();
@@ -8330,24 +8410,142 @@ export default function PosPage() {
                       <span className="font-mono text-lg font-black text-zinc-900">₹{chosenCalc.grandTotal}</span>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={chosenItems.length === 0}
-                      onClick={() => {
-                        handlePrintGuestBill({
-                          tableName: `${activeTableModal} (Split)`,
-                          items: chosenItems,
-                          customSubtotal: chosenSub,
-                          customDiscount: 0,
-                          customCalc: chosenCalc,
-                          paymentMode: dineInPaymentMethod,
-                        });
-                      }}
-                      className="w-full py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55345] disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Printer size={13} />
-                      <span>Print Selected Split Slip (₹{chosenCalc.grandTotal})</span>
-                    </button>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(["UPI", "CASH", "CARD"] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setSplitSettleMethod(m)}
+                          className={`py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer transition-colors ${
+                            splitSettleMethod === m
+                              ? "bg-zinc-900 text-white border-zinc-900"
+                              : "bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50"
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={chosenItems.length === 0}
+                        onClick={() => {
+                          handlePrintGuestBill({
+                            tableName: `${activeTableModal} (Split)`,
+                            items: chosenItems,
+                            customSubtotal: chosenSub,
+                            customDiscount: 0,
+                            customCalc: chosenCalc,
+                            paymentMode: splitSettleMethod,
+                          });
+                        }}
+                        className="w-full py-2.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 disabled:opacity-40 text-zinc-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Printer size={13} />
+                        <span>Print Slip Only</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={
+                          chosenItems.length === 0 ||
+                          isSplittingSubCheck ||
+                          chosenItems.some((it) => it.key.startsWith("m_"))
+                        }
+                        title={
+                          chosenItems.some((it) => it.key.startsWith("m_"))
+                            ? "Fire staged items first before splitting sub-check"
+                            : "Settle selected items as an independent GST check"
+                        }
+                        onClick={async () => {
+                          if (!activeTableModal || !restaurantId) return;
+                          const firedSelectedKeys = new Set<string>();
+                          (activeSession?.allItems || []).forEach((it, idx) => {
+                            const uiKey = `f_${it.orderId}_${it.itemIndex}_${idx}`;
+                            if (splitSelectedItemKeys.has(uiKey)) {
+                              firedSelectedKeys.add(`${it.orderId}-${it.itemIndex}`);
+                            }
+                          });
+                          if (firedSelectedKeys.size === 0) return;
+
+                          const splitPlan = buildByItemSplitPlan({
+                            orders: activeSession?.orders || [],
+                            selectedKeys: firedSelectedKeys,
+                            splitLabel: `SPLIT_PAID_${splitSettleMethod}`,
+                          });
+                          if (splitPlan.movedItems.length === 0) return;
+
+                          setIsSplittingSubCheck(true);
+                          try {
+                            const splitOrderId = generateUUID();
+                            const tableLabel = `${activeTableModal} (Split)`;
+                            await supabase.from("orders").insert({
+                              id: splitOrderId,
+                              restaurant_id: restaurantId,
+                              table_no: tableLabel,
+                              total: chosenCalc.grandTotal,
+                              status: "COMPLETED",
+                              payment_status: "PAID",
+                              payment_method: splitSettleMethod,
+                              customer_name: activeSession?.customerName || "Split Check Guest",
+                              customer_phone: activeSession?.customerPhone || null,
+                              items_json: splitPlan.movedItems,
+                              note: `[SPLIT_CHECK from ${activeTableModal}]`,
+                            });
+
+                            for (const c of splitPlan.ordersToCancel) {
+                              await supabase
+                                .from("orders")
+                                .update({ status: "CANCELLED", note: c.nextNote })
+                                .eq("id", c.id);
+                            }
+                            for (const s of splitPlan.ordersToShrink) {
+                              await supabase
+                                .from("orders")
+                                .update({ items_json: s.remainingItems, total: s.nextTotal })
+                                .eq("id", s.id);
+                            }
+
+                            void persistImmutableInvoice({
+                              supabase,
+                              restaurantId,
+                              orderId: splitOrderId,
+                              tableNo: tableLabel,
+                              channel: "DINE_IN",
+                              customerName: activeSession?.customerName || "Split Check Guest",
+                              customerPhone: activeSession?.customerPhone || "",
+                              paymentMethod: splitSettleMethod,
+                              items: chosenItems,
+                              settings: effectiveDineInTaxSettings,
+                            });
+
+                            handlePrintGuestBill({
+                              tableName: tableLabel,
+                              items: chosenItems,
+                              customSubtotal: chosenSub,
+                              customDiscount: 0,
+                              customCalc: chosenCalc,
+                              paymentMode: splitSettleMethod,
+                            });
+
+                            setSplitSelectedItemKeys(new Set());
+                            setIsSplitBillModalOpen(false);
+                            showToast(`Split sub-check ₹${chosenCalc.grandTotal} settled via ${splitSettleMethod}`);
+                            await fetchActiveOrders(restaurantId);
+                          } catch (err: any) {
+                            showToast("Split settlement failed: " + (err?.message || "Error"));
+                          } finally {
+                            setIsSplittingSubCheck(false);
+                          }
+                        }}
+                        className="w-full py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55345] disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 size={13} />
+                        <span>{isSplittingSubCheck ? "Settling..." : `Settle Split (₹${chosenCalc.grandTotal})`}</span>
+                      </button>
+                    </div>
                   </div>
                 );
               })()
@@ -8778,6 +8976,23 @@ export default function PosPage() {
             );
           }}
         />
+      )}
+      {pendingPrintCount > 0 && (
+        <button
+          type="button"
+          onClick={async () => {
+            const res = await drainPendingPrintJobs(true);
+            if (res.printed > 0) {
+              showToast(`Printed ${res.printed} queued ${res.printed === 1 ? "chit" : "chits"}`);
+            } else if (res.remaining > 0) {
+              showToast(`Still waiting on printer (${res.remaining} queued)`);
+            }
+          }}
+          className="fixed bottom-4 left-4 z-50 px-3.5 py-2 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-lg flex items-center gap-2 cursor-pointer transition-colors"
+        >
+          <Printer size={14} />
+          <span>{pendingPrintCount} print {pendingPrintCount === 1 ? "job" : "jobs"} queued · Retry</span>
+        </button>
       )}
     </div>
   );

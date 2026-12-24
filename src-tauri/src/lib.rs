@@ -224,7 +224,25 @@ pub mod commands {
 
         #[cfg(not(target_os = "windows"))]
         {
-            Ok(vec!["Default Printer".into()])
+            tokio::task::spawn_blocking(|| {
+                let output = std::process::Command::new("lpstat")
+                    .arg("-a")
+                    .output()
+                    .map_err(|e| format!("Failed to query CUPS printers via lpstat: {}", e))?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let mut names: Vec<String> = Vec::new();
+                for line in stdout.lines() {
+                    if let Some(first) = line.split_whitespace().next() {
+                        let clean = first.trim();
+                        if !clean.is_empty() && !names.iter().any(|x| x == clean) {
+                            names.push(clean.to_string());
+                        }
+                    }
+                }
+                Ok(names)
+            })
+            .await
+            .map_err(|e| format!("Printer enumeration task failed: {}", e))?
         }
     }
 
@@ -247,8 +265,42 @@ pub mod commands {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (printer_name, data, copies);
-            Ok(true)
+            let payload = repeat_escpos_copies(&data, copies.unwrap_or(1));
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+
+                let mut cmd = Command::new("lp");
+                cmd.arg("-o").arg("raw");
+                let trimmed = printer_name.trim();
+                if !trimmed.is_empty() {
+                    cmd.arg("-d").arg(trimmed);
+                }
+                cmd.arg("-");
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn CUPS lp command: {}", e))?;
+
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(&payload)
+                        .map_err(|e| format!("Failed to write ESC/POS bytes to CUPS lp: {}", e))?;
+                }
+
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("Failed waiting on CUPS lp: {}", e))?;
+
+                if !out.status.success() {
+                    let err_txt = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!("CUPS raw print failed: {}", err_txt.trim()));
+                }
+                Ok(true)
+            })
+            .await
+            .map_err(|e| format!("CUPS print task failed: {}", e))?
         }
     }
 

@@ -12,6 +12,7 @@ import {
   readAdminPinLocal,
   saveAdminPinCloudAndLocal,
   unlockAdminPinSession,
+  verifyAdminPinCloudOrLocal,
 } from "@/utils/roleAccess";
 import { ArrowLeft, Delete, Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
 
@@ -107,15 +108,23 @@ export function AdminPinGate({ restaurantId, pathname }: AdminPinGateProps) {
   const needsUnlock = Boolean(restaurantId && configuredPin && isProtected && !unlocked);
   const waitingCloudPin = Boolean(restaurantId && !cloudChecked && !configuredPin && isProtected && !unlocked);
 
-  const tryVerifyPin = (candidate: string) => {
+  const tryVerifyPin = async (candidate: string) => {
     if (candidate.length !== 4 || !restaurantId) return;
     if (candidate === configuredPin) {
       unlockAdminPinSession(restaurantId);
       setUnlocked(true);
       setEnteredPin("");
       setUnlockError("");
+      return;
+    }
+    const res = await verifyAdminPinCloudOrLocal(restaurantId, candidate);
+    if (res.valid) {
+      unlockAdminPinSession(restaurantId);
+      setUnlocked(true);
+      setEnteredPin("");
+      setUnlockError("");
     } else {
-      setUnlockError("Incorrect Admin PIN. Try again.");
+      setUnlockError(res.error || "Incorrect Admin PIN. Try again.");
       setEnteredPin("");
     }
   };

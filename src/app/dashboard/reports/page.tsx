@@ -50,6 +50,47 @@ import {
   parseConfigFromRestaurant,
   TaxSettings,
 } from "@/utils/tax";
+import { exportStyledWorkbook } from "@/utils/excelExport";
+import { extractB2BInfo } from "@/utils/ownerIntelligence";
+import {
+  CreditNoteRow,
+  fetchAllSettledOrders,
+  fetchInvoicesAndCreditNotes,
+} from "@/utils/invoiceLedger";
+import {
+  AccountingInvoiceRecord,
+  buildOwnerEodDigestText,
+  buildTallyPrimeXml,
+  buildZohoBooksCsv,
+} from "@/utils/accountingExport";
+
+function getIndianFinancialYearCode(dateInput: string | Date): string {
+  const d = new Date(dateInput);
+  const year = d.getFullYear();
+  const month = d.getMonth();
+  const fyStart = month >= 3 ? year : year - 1;
+  return `${String(fyStart).slice(2)}-${String(fyStart + 1).slice(2)}`;
+}
+
+const GST_STATE_CODES: Record<string, string> = {
+  "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh",
+  "05": "Uttarakhand", "06": "Haryana", "07": "Delhi", "08": "Rajasthan", "09": "Uttar Pradesh",
+  "10": "Bihar", "11": "Sikkim", "12": "Arunachal Pradesh", "13": "Nagaland", "14": "Manipur",
+  "15": "Mizoram", "16": "Tripura", "17": "Meghalaya", "18": "Assam", "19": "West Bengal",
+  "20": "Jharkhand", "21": "Odisha", "22": "Chhattisgarh", "23": "Madhya Pradesh",
+  "24": "Gujarat", "26": "Dadra & Nagar Haveli and Daman & Diu", "27": "Maharashtra",
+  "29": "Karnataka", "30": "Goa", "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu",
+  "34": "Puducherry", "35": "Andaman & Nicobar", "36": "Telangana", "37": "Andhra Pradesh",
+  "38": "Ladakh",
+};
+
+function resolvePlaceOfSupplyLabel(gstin?: string | null): string {
+  const code = String(gstin || "").trim().slice(0, 2);
+  if (/^\d{2}$/.test(code) && GST_STATE_CODES[code]) {
+    return `${code}-${GST_STATE_CODES[code]}`;
+  }
+  return /^\d{2}$/.test(code) ? code : "Intra-State (Local)";
+}
 
 /* ─── Interfaces ─────────────────────────────────────────── */
 interface OrderItem {
@@ -114,24 +155,35 @@ interface GroupedInvoiceItem {
 interface Invoice {
   id: string;
   invoiceNumber: string;
+  financialYear: string;
   restaurantId: string;
   tableNo: string;
   customerName: string;
   customerPhone?: string;
+  b2bGstin?: string;
+  b2bCompany?: string;
   createdAt: string;
   settledAt: string;
   diningDurationMinutes: number;
   roundsCount: number;
   items: GroupedInvoiceItem[];
   subtotal: number;
+  serviceCharge: number;
+  taxableValue: number;
+  cgstRate: number;
+  sgstRate: number;
   taxRate: number;
   cgst: number;
   sgst: number;
+  roundOff: number;
+  isInclusive: boolean;
+  isComposition: boolean;
   discountAmount: number;
   grandTotal: number;
   paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT";
   cashSplit?: number;
   upiSplit?: number;
+  cardSplit?: number;
 }
 
 interface PettyCashExpense {
@@ -194,6 +246,7 @@ export default function ReportsPage() {
   const [datePreset, setDatePreset] = useState<DateFilterPreset>("TODAY");
   const [customStartDate, setCustomStartDate] = useState("");
   const [customEndDate, setCustomEndDate] = useState("");
+  const [gstMonth, setGstMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
 
   // Interactive Heatmap Hour Selection
   const [selectedHour, setSelectedHour] = useState<number | null>(null);
@@ -213,6 +266,7 @@ export default function ReportsPage() {
 
   // Integrity Guard Expansion
   const [showAnomalyDetails, setShowAnomalyDetails] = useState(false);
+  const [creditNotes, setCreditNotes] = useState<CreditNoteRow[]>([]);
 
   const showToast = (msg: string) => {
     showDashboardAlert(msg);
@@ -302,17 +356,16 @@ export default function ReportsPage() {
           });
         }
 
-        // 2. Orders History
-        const { data: ordersData, error: ordersErr } = await supabase
-          .from("orders")
-          .select("*")
-          .eq("restaurant_id", restId)
-          .order("created_at", { ascending: false })
-          .limit(1000);
+        // 2. Orders History (paginated up to 10,000 rows so monthly GST filings never truncate) + Credit Notes
+        const [ordersData, ledger] = await Promise.all([
+          fetchAllSettledOrders(supabase, restId, 10000),
+          fetchInvoicesAndCreditNotes(supabase, restId),
+        ]);
 
-        if (!ordersErr && ordersData) {
+        if (ordersData && ordersData.length > 0) {
           setRawOrders(ordersData as OrderRecord[]);
         }
+        setCreditNotes(ledger.creditNotes);
 
         // 3. Menu items (restaurant isolated)
         const { data: scopedMenu } = await supabase
@@ -412,13 +465,26 @@ export default function ReportsPage() {
       tableMap.get(normKey)!.push(o);
     });
 
-    const invoicesList: Invoice[] = [];
-
+    const rawSessions: OrderRecord[][] = [];
     tableMap.forEach((orders) => {
       const batches = groupOrdersIntoSessions(orders);
-      batches.forEach((batch) => {
-        invoicesList.push(createInvoiceFromBatch(batch, restaurant?.id || ""));
-      });
+      batches.forEach((batch) => rawSessions.push(batch));
+    });
+
+    rawSessions.sort((a, b) => {
+      const aEnd = new Date(a[a.length - 1].created_at).getTime();
+      const bEnd = new Date(b[b.length - 1].created_at).getTime();
+      return aEnd - bEnd;
+    });
+
+    const fyCounters = new Map<string, number>();
+    const invoicesList: Invoice[] = rawSessions.map((batch) => {
+      const latest = batch[batch.length - 1];
+      const fy = getIndianFinancialYearCode(latest.created_at);
+      const nextSeq = (fyCounters.get(fy) || 0) + 1;
+      fyCounters.set(fy, nextSeq);
+      const seqNo = `TT/${fy}/${String(nextSeq).padStart(4, "0")}`;
+      return createInvoiceFromBatch(batch, restaurant?.id || "", seqNo, fy);
     });
 
     return invoicesList.sort(
@@ -426,7 +492,12 @@ export default function ReportsPage() {
     );
   }, [rawOrders, restaurant, menuLookup, taxSettings]);
 
-  function createInvoiceFromBatch(batch: OrderRecord[], restId: string): Invoice {
+  function createInvoiceFromBatch(
+    batch: OrderRecord[],
+    restId: string,
+    sequentialInvoiceNo: string,
+    financialYear: string
+  ): Invoice {
     const primary = batch[0];
     const latest = batch[batch.length - 1];
 
@@ -534,12 +605,18 @@ export default function ReportsPage() {
       }
     }
 
-    const dateObj = new Date(latest.created_at);
-    const yearCode = dateObj.getFullYear().toString().slice(2);
-    const monthCode = (dateObj.getMonth() + 1).toString().padStart(2, "0");
-    const idSegment = primary.id.replace(/-/g, "").slice(0, 4).toUpperCase();
-    const invoiceNumber = `INV-${yearCode}${monthCode}-${idSegment}`;
+    let b2bGstin = "";
+    let b2bCompany = "";
+    for (const o of batch) {
+      const b2b = extractB2BInfo(o);
+      if (b2b.gstin) {
+        b2bGstin = b2b.gstin;
+        b2bCompany = b2b.company;
+        break;
+      }
+    }
 
+    const cardSplit = paymentMethod === "CARD" ? grandTotal : 0;
     const customerName =
       batch.slice().reverse().find((o) => o.customer_name?.trim())?.customer_name || "Dine-in Guest";
     const customerPhone = batch.slice().reverse().find((o) => o.customer_phone?.trim())?.customer_phone;
@@ -547,25 +624,36 @@ export default function ReportsPage() {
 
     return {
       id: primary.id,
-      invoiceNumber,
+      invoiceNumber: sequentialInvoiceNo,
+      financialYear,
       restaurantId: restId,
       tableNo: primary.table_no || "Counter",
       customerName,
       customerPhone,
+      b2bGstin,
+      b2bCompany,
       createdAt: primary.created_at,
       settledAt: latest.created_at,
       diningDurationMinutes,
       roundsCount: batch.length,
       items,
       subtotal,
+      serviceCharge: taxCalc.serviceChargeAmount,
+      taxableValue: taxCalc.taxableAmount,
+      cgstRate: taxCalc.effectiveCgstRate,
+      sgstRate: taxCalc.effectiveSgstRate,
       taxRate,
       cgst,
       sgst,
+      roundOff: taxCalc.roundOff,
+      isInclusive: taxCalc.isInclusive,
+      isComposition: taxCalc.isComposition,
       discountAmount,
       grandTotal,
       paymentMethod,
-      cashSplit,
-      upiSplit,
+      cashSplit: paymentMethod === "CASH" ? grandTotal : cashSplit,
+      upiSplit: paymentMethod === "UPI" ? grandTotal : upiSplit,
+      cardSplit,
     };
   }
 
@@ -966,88 +1054,540 @@ export default function ReportsPage() {
     showToast(`Recorded ₹${newSlip.amount} petty cash expense`);
   };
 
-  /* ─── 1-Click Clean CSV Exports ────────────────────────── */
-  const handleExportDailyReport = () => {
+  /* ─── 1-Click Formatted Excel Exports (.xlsx) ────────── */
+  const handleExportDailyReport = async () => {
     if (!filteredInvoices.length) {
       showToast("No sales data available to export in current filter!");
       return;
     }
 
-    const lines: string[] = [];
-    lines.push(`"TableTapy Daily Intelligence & Executive Report"`);
-    lines.push(`"Restaurant","${(restaurant?.name || "TableTapy Restaurant").replace(/"/g, '""')}"`);
-    lines.push(`"Filter Preset","${datePreset}"`);
-    lines.push(`"Generated","${new Date().toLocaleString()}"`);
-    lines.push(``);
-
-    lines.push(`"EXECUTIVE MONEY SUMMARY"`);
-    lines.push(`"Metric","Value"`);
-    lines.push(`"Total Net Collection (INR)","${summaryKPIs.netSales.toFixed(2)}"`);
-    lines.push(`"Bank UPI Settlements (INR)","${summaryKPIs.upiTotal.toFixed(2)} (${summaryKPIs.upiPercent}%)"`);
-    lines.push(`"Cash in Register Drawer (INR)","${summaryKPIs.cashTotal.toFixed(2)} (${summaryKPIs.cashPercent}%)"`);
-    lines.push(`"Total Settled Tables","${summaryKPIs.count}"`);
-    lines.push(`"Average Spend per Table (AOV)","${summaryKPIs.aov.toFixed(2)}"`);
-    lines.push(`"Total Discounts Given (INR)","${summaryKPIs.totalDiscounts.toFixed(2)}"`);
-    lines.push(`"Avg Table Turn Time","${summaryKPIs.avgDuration} minutes"`);
-    lines.push(``);
-
-    lines.push(`"TOP HERO DISHES (CHAMPIONS)"`);
-    lines.push(`"Dish Name","Category","Units Sold","Revenue (INR)"`);
-    menuReality.champions.forEach((c) => {
-      lines.push(`"${c.name.replace(/"/g, '""')}","${c.category}","${c.count}","${c.revenue.toFixed(2)}"`);
+    await exportStyledWorkbook({
+      filename: `TableTapy_Executive_Report_${datePreset}_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      sheets: [
+        {
+          name: "Executive Summary",
+          title: `${restaurant?.name || "TableTapy Restaurant"} — Executive Report`,
+          subtitle: `Period: ${datePreset} · GSTIN: ${restaurant?.gstin || taxSettings.gstin || "Unregistered"} · Generated: ${new Date().toLocaleString("en-IN")}`,
+          columns: [
+            { header: "Metric", key: "metric", minWidth: 32 },
+            { header: "Value", key: "value", minWidth: 22, align: "right" },
+          ],
+          rows: [
+            { metric: "Total Net Collection (INR)", value: Number(summaryKPIs.netSales.toFixed(2)) },
+            { metric: "Bank UPI Settlements (INR)", value: `₹${summaryKPIs.upiTotal.toFixed(2)} (${summaryKPIs.upiPercent}%)` },
+            { metric: "Cash in Register Drawer (INR)", value: `₹${summaryKPIs.cashTotal.toFixed(2)} (${summaryKPIs.cashPercent}%)` },
+            { metric: "Total Settled Bills", value: summaryKPIs.count },
+            { metric: "Average Spend per Table (AOV)", value: Number(summaryKPIs.aov.toFixed(2)) },
+            { metric: "Total Discounts Given (INR)", value: Number(summaryKPIs.totalDiscounts.toFixed(2)) },
+            { metric: "Total GST Collected (INR)", value: Number(summaryKPIs.totalTax.toFixed(2)) },
+            { metric: "Avg Table Turn Time", value: `${summaryKPIs.avgDuration} mins` },
+          ],
+        },
+        {
+          name: "Top Hero Dishes",
+          title: `${restaurant?.name || "TableTapy Restaurant"} — Top Dishes`,
+          subtitle: `Period: ${datePreset}`,
+          columns: [
+            { header: "Dish Name", key: "name", minWidth: 26 },
+            { header: "Category", key: "category", minWidth: 18 },
+            { header: "Units Sold", key: "count", type: "integer", minWidth: 12 },
+            { header: "Revenue", key: "revenue", type: "currency", minWidth: 16 },
+          ],
+          rows: menuReality.champions.map((c) => ({
+            name: c.name,
+            category: c.category,
+            count: c.count,
+            revenue: c.revenue,
+          })),
+          totalsRow: {
+            name: "TOTAL (TOP HEROES)",
+            category: "",
+            count: menuReality.champions.reduce((s, c) => s + c.count, 0),
+            revenue: menuReality.champions.reduce((s, c) => s + c.revenue, 0),
+          },
+        },
+      ],
     });
-
-    downloadCSV(lines.join("\n"), `TableTapy_Daily_Report_${datePreset}_${new Date().toISOString().slice(0, 10)}.csv`);
-    showToast(`✅ Downloaded ${datePreset} Daily Summary!`);
+    showToast(`✅ Downloaded ${datePreset} Executive Excel Report!`);
   };
 
-  const handleExportGSTR1 = () => {
-    if (!filteredInvoices.length) {
-      showToast("No invoices to export for GST filing!");
+  /* ─── Monthly GST / GSTR-1 Summary (B2CS + B2B + SAC 996331 + Table 13 Serials) ─── */
+  const monthlyGstSummary = useMemo(() => {
+    const [yrStr, moStr] = (gstMonth || new Date().toISOString().slice(0, 7)).split("-");
+    const targetYear = Number(yrStr) || new Date().getFullYear();
+    const targetMonthIdx = Math.max(0, Math.min(11, (Number(moStr) || 1) - 1));
+    const monthStart = new Date(targetYear, targetMonthIdx, 1, 0, 0, 0, 0);
+    const monthEnd = new Date(targetYear, targetMonthIdx + 1, 0, 23, 59, 59, 999);
+    const monthLabel = monthStart.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+
+    const supplierGstin = (restaurant?.gstin || taxSettings.gstin || "").trim().toUpperCase();
+    const placeOfSupply = resolvePlaceOfSupplyLabel(supplierGstin);
+
+    const monthInvoices = allInvoices.filter((inv) => {
+      const d = new Date(inv.settledAt);
+      return d >= monthStart && d <= monthEnd;
+    });
+
+    const b2bInvoices = monthInvoices.filter((inv) => Boolean(inv.b2bGstin));
+    const b2cInvoices = monthInvoices.filter((inv) => !inv.b2bGstin);
+
+    const b2csMap = new Map<
+      string,
+      { pos: string; rate: number; taxable: number; cgst: number; sgst: number; grand: number; bills: number }
+    >();
+    b2cInvoices.forEach((inv) => {
+      const rate = inv.isComposition ? 0 : inv.taxRate;
+      const key = `${placeOfSupply}_${rate}`;
+      const cur = b2csMap.get(key) || {
+        pos: placeOfSupply,
+        rate,
+        taxable: 0,
+        cgst: 0,
+        sgst: 0,
+        grand: 0,
+        bills: 0,
+      };
+      cur.taxable += inv.taxableValue;
+      cur.cgst += inv.cgst;
+      cur.sgst += inv.sgst;
+      cur.grand += inv.grandTotal;
+      cur.bills += 1;
+      b2csMap.set(key, cur);
+    });
+    const b2csRows = Array.from(b2csMap.values()).sort((a, b) => a.rate - b.rate);
+
+    const ascInvs = [...monthInvoices].sort((a, b) => a.invoiceNumber.localeCompare(b.invoiceNumber));
+    const fromSerial = ascInvs[0]?.invoiceNumber || "—";
+    const toSerial = ascInvs[ascInvs.length - 1]?.invoiceNumber || "—";
+    const cancelledCount = rawOrders.filter((o) => {
+      if (o.status !== "CANCELLED" && o.status !== "VOID" && !o.note?.includes("[CANCELLED]")) return false;
+      const d = new Date(o.created_at);
+      return d >= monthStart && d <= monthEnd;
+    }).length;
+
+    const dayMap = new Map<
+      string,
+      {
+        date: string;
+        bills: number;
+        gross: number;
+        discount: number;
+        svc: number;
+        taxable: number;
+        cgst: number;
+        sgst: number;
+        roundOff: number;
+        grand: number;
+        upi: number;
+        cash: number;
+        card: number;
+      }
+    >();
+    monthInvoices.forEach((inv) => {
+      const dateKey = new Date(inv.settledAt).toLocaleDateString("en-IN", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      });
+      const cur = dayMap.get(dateKey) || {
+        date: dateKey,
+        bills: 0,
+        gross: 0,
+        discount: 0,
+        svc: 0,
+        taxable: 0,
+        cgst: 0,
+        sgst: 0,
+        roundOff: 0,
+        grand: 0,
+        upi: 0,
+        cash: 0,
+        card: 0,
+      };
+      cur.bills += 1;
+      cur.gross += inv.subtotal;
+      cur.discount += inv.discountAmount;
+      cur.svc += inv.serviceCharge;
+      cur.taxable += inv.taxableValue;
+      cur.cgst += inv.cgst;
+      cur.sgst += inv.sgst;
+      cur.roundOff += inv.roundOff;
+      cur.grand += inv.grandTotal;
+      cur.upi += inv.upiSplit || 0;
+      cur.cash += inv.cashSplit || 0;
+      cur.card += inv.cardSplit || 0;
+      dayMap.set(dateKey, cur);
+    });
+
+    const monthCreditNotes = creditNotes.filter((cn) => {
+      const d = new Date(cn.created_at);
+      return d >= monthStart && d <= monthEnd;
+    });
+    const cnTaxable = monthCreditNotes.reduce((s, c) => s + Number(c.refund_taxable || 0), 0);
+    const cnCgst = monthCreditNotes.reduce((s, c) => s + Number(c.refund_cgst || 0), 0);
+    const cnSgst = monthCreditNotes.reduce((s, c) => s + Number(c.refund_sgst || 0), 0);
+    const cnTotal = monthCreditNotes.reduce((s, c) => s + Number(c.refund_total || 0), 0);
+
+    const totalTaxable = Math.max(0, monthInvoices.reduce((s, i) => s + i.taxableValue, 0) - cnTaxable);
+    const totalCgst = Math.max(0, monthInvoices.reduce((s, i) => s + i.cgst, 0) - cnCgst);
+    const totalSgst = Math.max(0, monthInvoices.reduce((s, i) => s + i.sgst, 0) - cnSgst);
+    const totalGrand = Math.max(0, monthInvoices.reduce((s, i) => s + i.grandTotal, 0) - cnTotal);
+    const b2csTaxable = Math.max(0, b2csRows.reduce((s, r) => s + r.taxable, 0) - cnTaxable);
+
+    return {
+      monthLabel,
+      supplierGstin,
+      placeOfSupply,
+      monthInvoices,
+      monthCreditNotes,
+      b2csRows,
+      b2bInvoices,
+      dayRows: Array.from(dayMap.values()),
+      fromSerial,
+      toSerial,
+      cancelledCount,
+      netIssued: monthInvoices.length,
+      totalIssued: monthInvoices.length + cancelledCount,
+      b2csTaxable,
+      totalTaxable,
+      totalCgst,
+      totalSgst,
+      totalGst: totalCgst + totalSgst,
+      totalGrand,
+      cnTotal,
+    };
+  }, [allInvoices, rawOrders, creditNotes, gstMonth, restaurant, taxSettings]);
+
+  const downloadBlobFile = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const buildMonthlyAccountingRecords = (): AccountingInvoiceRecord[] => {
+    const invRecords: AccountingInvoiceRecord[] = monthlyGstSummary.monthInvoices.map((inv) => ({
+      invoiceNumber: inv.invoiceNumber,
+      dateIso: inv.settledAt,
+      customerName: inv.customerName,
+      buyerGstin: inv.b2bGstin,
+      paymentMethod: inv.paymentMethod,
+      subtotal: inv.subtotal,
+      discountAmount: inv.discountAmount,
+      taxableAmount: inv.taxableValue,
+      cgstAmount: inv.cgst,
+      sgstAmount: inv.sgst,
+      roundOff: inv.roundOff,
+      grandTotal: inv.grandTotal,
+    }));
+    const cnRecords: AccountingInvoiceRecord[] = monthlyGstSummary.monthCreditNotes.map((cn) => ({
+      invoiceNumber: cn.credit_note_number,
+      dateIso: cn.created_at,
+      customerName: "Refund / Credit Note",
+      paymentMethod: cn.refund_method || "UPI",
+      subtotal: cn.refund_total,
+      discountAmount: 0,
+      taxableAmount: cn.refund_taxable,
+      cgstAmount: cn.refund_cgst,
+      sgstAmount: cn.refund_sgst,
+      roundOff: 0,
+      grandTotal: cn.refund_total,
+      isCreditNote: true,
+      reason: cn.reason,
+    }));
+    return [...invRecords, ...cnRecords];
+  };
+
+  const handleExportTallyXml = () => {
+    const records = buildMonthlyAccountingRecords();
+    if (records.length === 0) {
+      showToast(`No invoices found in ${monthlyGstSummary.monthLabel}`);
+      return;
+    }
+    const xml = buildTallyPrimeXml({
+      companyName: restaurant?.name || "TableTapy Restaurant",
+      records,
+    });
+    downloadBlobFile(`TallyPrime-Vouchers-${gstMonth}.xml`, xml, "application/xml;charset=utf-8");
+    showToast(`Exported ${records.length} TallyPrime vouchers!`);
+  };
+
+  const handleExportZohoCsv = () => {
+    const records = buildMonthlyAccountingRecords();
+    if (records.length === 0) {
+      showToast(`No invoices found in ${monthlyGstSummary.monthLabel}`);
+      return;
+    }
+    const csv = buildZohoBooksCsv(records);
+    downloadBlobFile(`ZohoBooks-Invoices-${gstMonth}.csv`, csv, "text/csv;charset=utf-8");
+    showToast(`Exported ${records.length} Zoho Books rows!`);
+  };
+
+  const handleShareEodDigest = async () => {
+    const text = buildOwnerEodDigestText({
+      restaurantName: restaurant?.name || "TableTapy Restaurant",
+      dateLabel: datePreset,
+      grossSales: summaryKPIs.netSales,
+      creditNotesTotal: monthlyGstSummary.cnTotal,
+      netSales: Math.max(0, summaryKPIs.netSales - monthlyGstSummary.cnTotal),
+      ordersCount: summaryKPIs.count,
+      upiTotal: summaryKPIs.upiTotal,
+      cashTotal: summaryKPIs.cashTotal,
+      cardTotal: 0,
+      totalGst: summaryKPIs.totalTax,
+      voidCount: integrityGuard.canceledCount + integrityGuard.highDiscountCount,
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Copied EOD Owner Digest to clipboard (ready for WhatsApp/Slack)");
+    } catch {
+      window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const handleExportGSTR1 = async () => {
+    const {
+      monthLabel,
+      supplierGstin,
+      placeOfSupply,
+      monthInvoices,
+      b2csRows,
+      b2bInvoices,
+      dayRows,
+      fromSerial,
+      toSerial,
+      cancelledCount,
+      netIssued,
+      totalIssued,
+      totalTaxable,
+      totalCgst,
+      totalSgst,
+      totalGrand,
+    } = monthlyGstSummary;
+
+    if (!monthInvoices.length) {
+      showToast(`No settled invoices found for ${monthLabel}!`);
       return;
     }
 
-    const lines: string[] = [];
-    lines.push(`"GSTR-1 B2C Tax Ledger (HSN 996331 Restaurant Services)"`);
-    lines.push(`"Restaurant","${(restaurant?.name || "TableTapy Restaurant").replace(/"/g, '""')}"`);
-    lines.push(`"GSTIN","${restaurant?.gstin || taxSettings.gstin || "Unregistered"}"`);
-    lines.push(`"Period","${datePreset}"`);
-    lines.push(``);
-    lines.push(
-      `"Invoice No","Date","Table","Taxable Base (INR)","CGST Rate","CGST (INR)","SGST Rate","SGST (INR)","Total Tax (INR)","Invoice Value (INR)","Payment Mode"`
-    );
+    const restTitle = restaurant?.name || "TableTapy Restaurant";
 
-    filteredInvoices.forEach((inv) => {
-      const totalTax = inv.cgst + inv.sgst;
-      const taxableBase = taxSettings.pricingType === "INCLUSIVE"
-        ? Math.max(0, inv.grandTotal - totalTax)
-        : Math.max(0, inv.subtotal - inv.discountAmount);
-      const cgstPct = taxableBase > 0 && inv.cgst > 0
-        ? `${((inv.cgst / taxableBase) * 100).toFixed(2).replace(/\.00$/, "")}%`
-        : "0%";
-      const sgstPct = taxableBase > 0 && inv.sgst > 0
-        ? `${((inv.sgst / taxableBase) * 100).toFixed(2).replace(/\.00$/, "")}%`
-        : "0%";
-
-      lines.push(
-        `"${inv.invoiceNumber}","${new Date(inv.settledAt).toLocaleDateString()}","${inv.tableNo}","${taxableBase.toFixed(2)}","${cgstPct}","${inv.cgst.toFixed(2)}","${sgstPct}","${inv.sgst.toFixed(2)}","${totalTax.toFixed(2)}","${inv.grandTotal.toFixed(2)}","${inv.paymentMethod}"`
-      );
+    await exportStyledWorkbook({
+      filename: `TableTapy_GSTR1_${gstMonth}_${restTitle.replace(/[^a-zA-Z0-9]/g, "_")}.xlsx`,
+      sheets: [
+        {
+          name: "B2CS Summary (Table 7)",
+          title: `${restTitle} — GSTR-1 Table 7 (B2C Summary)`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel} · Type these consolidated slab totals directly into GST Portal Table 7`,
+          columns: [
+            { header: "Place of Supply", key: "pos", minWidth: 20 },
+            { header: "GST Rate (%)", key: "rate", type: "percent", minWidth: 13 },
+            { header: "B2C Bills", key: "bills", type: "integer", minWidth: 11 },
+            { header: "Taxable Value", key: "taxable", type: "currency", minWidth: 16 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 14 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 14 },
+            { header: "Total GST", key: "totalGst", type: "currency", minWidth: 14 },
+            { header: "Total B2C Value", key: "grand", type: "currency", minWidth: 17 },
+          ],
+          rows: b2csRows.map((r) => ({
+            pos: r.pos,
+            rate: r.rate,
+            bills: r.bills,
+            taxable: r.taxable,
+            cgst: r.cgst,
+            sgst: r.sgst,
+            totalGst: r.cgst + r.sgst,
+            grand: r.grand,
+          })),
+          totalsRow: {
+            pos: "TOTAL B2CS",
+            bills: b2csRows.reduce((s, r) => s + r.bills, 0),
+            taxable: b2csRows.reduce((s, r) => s + r.taxable, 0),
+            cgst: b2csRows.reduce((s, r) => s + r.cgst, 0),
+            sgst: b2csRows.reduce((s, r) => s + r.sgst, 0),
+            totalGst: b2csRows.reduce((s, r) => s + r.cgst + r.sgst, 0),
+            grand: b2csRows.reduce((s, r) => s + r.grand, 0),
+          },
+        },
+        {
+          name: "B2B Invoices (Table 4A)",
+          title: `${restTitle} — GSTR-1 Table 4A (B2B Corporate Bills)`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel}`,
+          columns: [
+            { header: "Receiver GSTIN", key: "gstin", minWidth: 19 },
+            { header: "Company / Guest", key: "company", minWidth: 22 },
+            { header: "Invoice No", key: "invNo", minWidth: 16 },
+            { header: "Invoice Date", key: "date", minWidth: 13 },
+            { header: "Place of Supply", key: "pos", minWidth: 18 },
+            { header: "Rate (%)", key: "rate", type: "percent", minWidth: 11 },
+            { header: "Taxable Value", key: "taxable", type: "currency", minWidth: 15 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 12 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 12 },
+            { header: "Invoice Value", key: "grand", type: "currency", minWidth: 15 },
+          ],
+          rows:
+            b2bInvoices.length > 0
+              ? b2bInvoices.map((inv) => ({
+                  gstin: inv.b2bGstin || "",
+                  company: inv.b2bCompany || inv.customerName,
+                  invNo: inv.invoiceNumber,
+                  date: new Date(inv.settledAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }),
+                  pos: placeOfSupply,
+                  rate: inv.isComposition ? 0 : inv.taxRate,
+                  taxable: inv.taxableValue,
+                  cgst: inv.cgst,
+                  sgst: inv.sgst,
+                  grand: inv.grandTotal,
+                }))
+              : [
+                  {
+                    gstin: `No B2B GSTIN invoices in ${monthLabel}`,
+                    company: "—",
+                    invNo: "—",
+                    date: "—",
+                    pos: placeOfSupply,
+                    rate: 0,
+                    taxable: 0,
+                    cgst: 0,
+                    sgst: 0,
+                    grand: 0,
+                  },
+                ],
+        },
+        {
+          name: "SAC & Docs (T12-13)",
+          title: `${restTitle} — SAC 996331 & Documents Issued (Tables 12 & 13)`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel}`,
+          columns: [
+            { header: "GSTR-1 Section", key: "section", minWidth: 26 },
+            { header: "Description / Serial Range", key: "desc", minWidth: 38 },
+            { header: "Count / Qty", key: "count", type: "integer", minWidth: 13 },
+            { header: "Taxable / Value", key: "taxable", type: "currency", minWidth: 16 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 13 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 13 },
+          ],
+          rows: [
+            {
+              section: "Table 12 — SAC 996331",
+              desc: "Restaurant & Cafe Food/Beverage Services",
+              count: netIssued,
+              taxable: totalTaxable,
+              cgst: totalCgst,
+              sgst: totalSgst,
+            },
+            {
+              section: "Table 13 — Invoices Issued",
+              desc: `From ${fromSerial} to ${toSerial}`,
+              count: totalIssued,
+              taxable: totalGrand,
+              cgst: 0,
+              sgst: 0,
+            },
+            {
+              section: "Table 13 — Cancelled",
+              desc: `Cancelled / Voided in ${monthLabel}`,
+              count: cancelledCount,
+              taxable: 0,
+              cgst: 0,
+              sgst: 0,
+            },
+            {
+              section: "Table 13 — Net Issued",
+              desc: "Net valid tax invoices for period",
+              count: netIssued,
+              taxable: totalGrand,
+              cgst: totalCgst,
+              sgst: totalSgst,
+            },
+          ],
+        },
+        {
+          name: "Day-Wise Tally Summary",
+          title: `${restTitle} — Day-Wise Sales Voucher Summary (${monthLabel})`,
+          subtitle: `Ready for TallyPrime / Zoho Books daily entry`,
+          columns: [
+            { header: "Date", key: "date", minWidth: 14 },
+            { header: "Bills", key: "bills", type: "integer", minWidth: 9 },
+            { header: "Gross Sales", key: "gross", type: "currency", minWidth: 14 },
+            { header: "Discount", key: "discount", type: "currency", minWidth: 12 },
+            { header: "Service Chg", key: "svc", type: "currency", minWidth: 13 },
+            { header: "Taxable", key: "taxable", type: "currency", minWidth: 14 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 11 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 11 },
+            { header: "Round Off", key: "roundOff", type: "currency", minWidth: 12 },
+            { header: "Grand Total", key: "grand", type: "currency", minWidth: 15 },
+            { header: "UPI", key: "upi", type: "currency", minWidth: 13 },
+            { header: "Cash", key: "cash", type: "currency", minWidth: 13 },
+            { header: "Card", key: "card", type: "currency", minWidth: 13 },
+          ],
+          rows: dayRows,
+          totalsRow: {
+            date: "TOTAL",
+            bills: dayRows.reduce((s, r) => s + r.bills, 0),
+            gross: dayRows.reduce((s, r) => s + r.gross, 0),
+            discount: dayRows.reduce((s, r) => s + r.discount, 0),
+            svc: dayRows.reduce((s, r) => s + r.svc, 0),
+            taxable: dayRows.reduce((s, r) => s + r.taxable, 0),
+            cgst: dayRows.reduce((s, r) => s + r.cgst, 0),
+            sgst: dayRows.reduce((s, r) => s + r.sgst, 0),
+            roundOff: dayRows.reduce((s, r) => s + r.roundOff, 0),
+            grand: dayRows.reduce((s, r) => s + r.grand, 0),
+            upi: dayRows.reduce((s, r) => s + r.upi, 0),
+            cash: dayRows.reduce((s, r) => s + r.cash, 0),
+            card: dayRows.reduce((s, r) => s + r.card, 0),
+          },
+        },
+        {
+          name: "Bill Register",
+          title: `${restTitle} — Audit Bill Register (${monthLabel})`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · SAC: 996331`,
+          columns: [
+            { header: "Invoice No", key: "invNo", minWidth: 16 },
+            { header: "Date", key: "date", minWidth: 13 },
+            { header: "Table", key: "table", minWidth: 12 },
+            { header: "B2B GSTIN", key: "b2b", minWidth: 18 },
+            { header: "Taxable Value", key: "taxable", type: "currency", minWidth: 15 },
+            { header: "CGST %", key: "cgstRate", type: "percent", minWidth: 10 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 12 },
+            { header: "SGST %", key: "sgstRate", type: "percent", minWidth: 10 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 12 },
+            { header: "Round Off", key: "roundOff", type: "currency", minWidth: 12 },
+            { header: "Grand Total", key: "grand", type: "currency", minWidth: 14 },
+            { header: "Payment", key: "pm", minWidth: 11, align: "center" },
+          ],
+          rows: monthInvoices.map((inv) => ({
+            invNo: inv.invoiceNumber,
+            date: new Date(inv.settledAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }),
+            table: inv.tableNo,
+            b2b: inv.b2bGstin || "",
+            taxable: inv.taxableValue,
+            cgstRate: inv.isComposition ? 0 : inv.cgstRate,
+            cgst: inv.cgst,
+            sgstRate: inv.isComposition ? 0 : inv.sgstRate,
+            sgst: inv.sgst,
+            roundOff: inv.roundOff,
+            grand: inv.grandTotal,
+            pm: inv.paymentMethod,
+          })),
+          totalsRow: {
+            invNo: "TOTAL",
+            date: `${monthInvoices.length} bills`,
+            taxable: totalTaxable,
+            cgst: totalCgst,
+            sgst: totalSgst,
+            roundOff: monthInvoices.reduce((s, i) => s + i.roundOff, 0),
+            grand: totalGrand,
+          },
+        },
+      ],
     });
-
-    downloadCSV(lines.join("\n"), `TableTapy_GSTR1_${datePreset}_${new Date().toISOString().slice(0, 10)}.csv`);
-    showToast("✅ Downloaded CA-Ready GSTR-1 Tax File!");
+    showToast(`✅ Downloaded ${monthLabel} GSTR-1 CA Workbook (.xlsx)!`);
   };
-
-  function downloadCSV(content: string, filename: string) {
-    const csvContent = "data:text/csv;charset=utf-8," + content;
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  }
 
   /* ─── Render Loading State ─────────────────────────────── */
   if (loading) {
@@ -1099,7 +1639,7 @@ export default function ReportsPage() {
               className="px-3.5 py-2 rounded-xl bg-white border border-zinc-200 text-zinc-800 text-[12.5px] font-semibold hover:border-zinc-300 hover:bg-zinc-50 active:bg-zinc-100 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer"
             >
               <Download size={14} className="text-[#E46254]" />
-              <span>Export Report</span>
+              <span>Export Excel</span>
             </button>
           </div>
         </div>
@@ -2033,27 +2573,95 @@ export default function ReportsPage() {
         {/* =========================================================================
             SECTION 9: 1-CLICK TAX & ACCOUNTING ROW
            ========================================================================= */}
-        <section className="bg-white rounded-2xl border border-zinc-200/80 p-5 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <FileSpreadsheet size={20} className="text-[#E46254]" />
-            <div>
-              <div className="text-sm font-bold text-zinc-900">
-                Indian Tax Compliance (CA Ready GSTR-1)
+        <section className="bg-white rounded-2xl border border-zinc-200/80 p-5 shadow-xs space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <FileSpreadsheet size={20} className="text-[#E46254] shrink-0" />
+              <div>
+                <div className="text-sm font-bold text-zinc-900">
+                  Monthly GST / GSTR-1 Summary (CA Ready)
+                </div>
+                <p className="text-xs text-zinc-400 font-medium mt-0.5">
+                  B2CS Slab Summary (T7) · B2B List (T4A) · SAC 996331 (T12) · Serial Range (T13)
+                </p>
               </div>
-              <p className="text-xs text-zinc-400 font-medium mt-0.5">
-                Gross Taxable: {formatCurrency(Math.max(0, summaryKPIs.grossSubtotal - summaryKPIs.totalDiscounts))} · 5% GST Collected: {formatCurrency(summaryKPIs.totalTax)}
-              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+              <input
+                type="month"
+                value={gstMonth}
+                onChange={(e) => setGstMonth(e.target.value)}
+                aria-label="GSTR-1 Filing Month"
+                className="px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-800 bg-zinc-50/70 focus:bg-white focus:outline-none focus:border-[#E46254]"
+              />
+              <button
+                onClick={handleExportGSTR1}
+                className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download size={13.5} />
+                <span>Download GSTR-1 (.xlsx)</span>
+              </button>
+              <button
+                onClick={handleExportTallyXml}
+                className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800 text-xs font-semibold transition-all cursor-pointer"
+              >
+                TallyPrime XML
+              </button>
+              <button
+                onClick={handleExportZohoCsv}
+                className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800 text-xs font-semibold transition-all cursor-pointer"
+              >
+                Zoho CSV
+              </button>
+              <button
+                onClick={handleShareEodDigest}
+                className="px-3 py-2 rounded-xl border border-[#E46254]/30 bg-[#E46254]/8 hover:bg-[#E46254]/15 text-[#E46254] text-xs font-semibold transition-all cursor-pointer"
+              >
+                Copy EOD Digest
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 self-start md:self-auto">
-            <button
-              onClick={handleExportGSTR1}
-              className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download size={13.5} />
-              <span>Download CA GSTR-1 (CSV)</span>
-            </button>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+            <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 px-3.5 py-2.5">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                B2CS Taxable ({monthlyGstSummary.monthLabel})
+              </span>
+              <span className="text-sm font-bold text-zinc-900 tabular-nums mt-0.5 block">
+                {formatCurrency(monthlyGstSummary.b2csTaxable)}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 px-3.5 py-2.5">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                Total GST (CGST + SGST)
+              </span>
+              <span className="text-sm font-bold text-zinc-900 tabular-nums mt-0.5 block">
+                {formatCurrency(monthlyGstSummary.totalGst)}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 px-3.5 py-2.5">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                B2B GSTIN Bills (Table 4A)
+              </span>
+              <span className="text-sm font-bold text-zinc-900 tabular-nums mt-0.5 block">
+                {monthlyGstSummary.b2bInvoices.length} {monthlyGstSummary.b2bInvoices.length === 1 ? "bill" : "bills"}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 px-3.5 py-2.5">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                Serial Range (Table 13)
+              </span>
+              <span className="text-xs font-mono font-bold text-zinc-900 mt-0.5 block truncate">
+                {monthlyGstSummary.fromSerial} → {monthlyGstSummary.toSerial}
+              </span>
+              <span className="text-[10.5px] text-zinc-500 block">
+                {monthlyGstSummary.netIssued} net · {monthlyGstSummary.cancelledCount} cancelled
+              </span>
+            </div>
           </div>
         </section>
 

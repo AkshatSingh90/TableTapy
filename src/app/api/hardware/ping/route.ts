@@ -1,7 +1,11 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import net from 'net';
+import { authorizeHardwareRequest } from '@/utils/hardwareAuth';
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  if (!(await authorizeHardwareRequest(req))) {
+    return NextResponse.json({ success: false, message: 'Unauthorized hardware request' }, { status: 401 });
+  }
   try {
     const { ip, port = 9100 } = await req.json();
 

@@ -13,7 +13,7 @@ export async function middleware(request: NextRequest) {
   const isLocalhost = hostname.includes('localhost');
   let subdomain = '';
 
-  const isIpAddress = /^(d{1,3}.){3}d{1,3}$/.test(hostname.split(':')[0]);
+  const isIpAddress = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostname.split(':')[0]);
 
   if (isLocalhost && !isIpAddress) {
     const parts = hostname.split(':');

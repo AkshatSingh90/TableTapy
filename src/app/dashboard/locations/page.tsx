@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { createClient } from "@/utils/supabase/client";
 import { LocalSqliteStore, getCanonicalRestaurantId, generateUUID } from "@/lib/localSqliteStore";
+import { patchRestaurantBgConfig } from "@/utils/adminConfig";
 import { SyncBus } from "@/utils/syncBus";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { Loader2, Plus, Trash2, Edit2, Download, Users, AlertTriangle, Link as LinkIcon, Search, CheckCircle2, QrCode, Layers } from "lucide-react";
@@ -72,16 +73,10 @@ export default function TableManagerPage() {
       } catch {}
     }
     try {
-      const { data: r } = await supabase.from('restaurants').select('bg_image').eq('id', restId).maybeSingle();
-      let cfg: any = {};
-      if (r?.bg_image) {
-        try {
-          cfg = typeof r.bg_image === 'string' ? JSON.parse(r.bg_image) : r.bg_image;
-        } catch {}
-      }
-      cfg.tableZones = updatedTableZones;
-      cfg.zones = updatedZonesList;
-      await supabase.from('restaurants').update({ bg_image: JSON.stringify(cfg) }).eq('id', restId);
+      await patchRestaurantBgConfig(supabase, restId, {
+        tableZones: updatedTableZones,
+        zones: updatedZonesList,
+      });
     } catch (e) {
       console.error('Failed to sync zones to Supabase:', e);
     }

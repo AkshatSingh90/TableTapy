@@ -21,6 +21,8 @@ import {
   FileText,
   Utensils,
   ArrowRight,
+  CreditCard,
+  MessageCircle,
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
@@ -30,6 +32,24 @@ import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteSto
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
 import { showDashboardAlert } from "@/utils/toastAlert";
+import {
+  calculateBillTaxes,
+  calculateMixedBillTaxes,
+  DEFAULT_TAX_SETTINGS,
+  getFinancialYearLabel,
+  parseConfigFromRestaurant,
+  TaxSettings,
+} from "@/utils/tax";
+import { classifyTender, extractB2BInfo, isTakeawayOrder } from "@/utils/ownerIntelligence";
+import { logOrderAuditEvent } from "@/utils/auditLogger";
+import { exportStyledWorkbook } from "@/utils/excelExport";
+import {
+  CreditNoteRow,
+  fetchAllSettledOrders,
+  fetchInvoicesAndCreditNotes,
+  IssuedInvoiceRow,
+  saveLocalCreditNote,
+} from "@/utils/invoiceLedger";
 
 /* ─── Interfaces ─────────────────────────────────────────── */
 interface OrderItem {
@@ -77,22 +97,38 @@ interface GroupedInvoiceItem {
 interface Invoice {
   id: string;
   invoiceNumber: string;
+  financialYear: string;
   restaurantId: string;
+  orderType: "DINE_IN" | "TAKEAWAY";
   tableNo: string;
   customerName: string;
   customerPhone?: string;
+  b2bGstin?: string;
+  b2bCompany?: string;
   createdAt: string;
   settledAt: string;
   diningDurationMinutes: number;
   rounds: OrderRecord[];
   items: GroupedInvoiceItem[];
   subtotal: number;
+  serviceCharge: number;
+  taxableValue: number;
+  cgstRate: number;
+  sgstRate: number;
   taxRate: number;
   cgst: number;
   sgst: number;
+  totalGst: number;
+  roundOff: number;
+  isInclusive: boolean;
+  isComposition: boolean;
   discountAmount: number;
   grandTotal: number;
-  paymentMethod: "UPI" | "CASH";
+  creditNotes?: CreditNoteRow[];
+  paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT";
+  upiAmount: number;
+  cashAmount: number;
+  cardAmount: number;
 }
 
 interface RestaurantProfile {
@@ -105,10 +141,20 @@ interface RestaurantProfile {
   fssai?: string;
   upi_id?: string;
   primary_color?: string;
+  taxSettings?: TaxSettings;
 }
 
 type DateFilterPreset = "TODAY" | "YESTERDAY" | "LAST_7_DAYS" | "THIS_MONTH" | "ALL" | "CUSTOM";
-type PaymentFilter = "ALL" | "UPI" | "CASH";
+type PaymentFilter = "ALL" | "UPI" | "CASH" | "CARD" | "SPLIT";
+
+function getIndianFinancialYearCode(dateInput: string | Date): string {
+  const d = new Date(dateInput);
+  const year = d.getFullYear();
+  const month = d.getMonth(); // 0 = Jan, 3 = Apr
+  const fyStart = month >= 3 ? year : year - 1;
+  const fyEnd = fyStart + 1;
+  return `${String(fyStart).slice(2)}-${String(fyEnd).slice(2)}`;
+}
 
 export default function InvoicesPage() {
   const supabase = createClient();
@@ -119,6 +165,15 @@ export default function InvoicesPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [restaurant, setRestaurant] = useState<RestaurantProfile | null>(null);
   const [rawOrders, setRawOrders] = useState<OrderRecord[]>([]);
+  const [serverInvoices, setServerInvoices] = useState<IssuedInvoiceRow[]>([]);
+  const [creditNotes, setCreditNotes] = useState<CreditNoteRow[]>([]);
+
+  // Credit Note Modal State
+  const [creditNoteTarget, setCreditNoteTarget] = useState<Invoice | null>(null);
+  const [creditNoteAmount, setCreditNoteAmount] = useState("");
+  const [creditNoteReason, setCreditNoteReason] = useState("Customer refund / order adjustment");
+  const [creditNoteMethod, setCreditNoteMethod] = useState<"UPI" | "CASH" | "CARD">("UPI");
+  const [issuingCreditNote, setIssuingCreditNote] = useState(false);
 
   // Expanded Invoice IDs for horizontal cards dropdown
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
@@ -188,32 +243,41 @@ export default function InvoicesPage() {
         try {
           const { data: restData } = await supabase.from("restaurants").select("*").eq("id", restId).maybeSingle();
           if (restData) {
+            const parsedCfg = parseConfigFromRestaurant(restData);
+            const mergedTax: TaxSettings = {
+              ...DEFAULT_TAX_SETTINGS,
+              ...parsedCfg.taxSettings,
+              gstin: restData.gstin || parsedCfg.taxSettings.gstin || "",
+              fssai: restData.fssai || parsedCfg.taxSettings.fssai || "",
+              receiptAddress: restData.address || parsedCfg.taxSettings.receiptAddress || "",
+            };
             setRestaurant({
               id: restData.id,
               name: restData.name || "My Restaurant",
               slug: restData.slug,
-              address: restData.address || "",
+              address: mergedTax.receiptAddress || restData.address || "",
               phone: restData.phone || "",
-              gstin: restData.gstin || "",
-              fssai: restData.fssai || "",
+              gstin: mergedTax.gstin,
+              fssai: mergedTax.fssai,
               upi_id: restData.upi_id || "",
               primary_color: restData.primary_color || "#E46254",
+              taxSettings: mergedTax,
             });
           }
         } catch {}
 
         try {
-          const { data: ordersData, error: ordersErr } = await supabase
-            .from("orders")
-            .select("*")
-            .eq("restaurant_id", restId)
-            .order("created_at", { ascending: false })
-            .limit(600);
+          const [ordersData, ledger] = await Promise.all([
+            fetchAllSettledOrders(supabase, restId, 10000),
+            fetchInvoicesAndCreditNotes(supabase, restId),
+          ]);
 
-          if (!ordersErr && ordersData) {
+          if (ordersData && ordersData.length > 0) {
             setRawOrders(ordersData as OrderRecord[]);
             LocalSqliteStore.syncActiveOrders(restId, ordersData as any, true).catch(() => {});
           }
+          setServerInvoices(ledger.serverInvoices);
+          setCreditNotes(ledger.creditNotes);
         } catch (fetchErr) {
           console.warn("[Invoices] Cloud fetch deferred, running from local SQLite:", fetchErr);
         }
@@ -280,21 +344,70 @@ export default function InvoicesPage() {
       tableMap.get(normKey)!.push(o);
     });
 
-    const invoicesList: Invoice[] = [];
-
+    const rawSessions: OrderRecord[][] = [];
     tableMap.forEach((orders) => {
       const batches = groupOrdersIntoSessions(orders);
-      batches.forEach((batch) => {
-        invoicesList.push(createInvoiceFromBatch(batch, restaurant?.id || ""));
-      });
+      batches.forEach((batch) => rawSessions.push(batch));
+    });
+
+    // Sort chronologically ascending so sequential FY invoice numbers (TT/26-27/0001...) never shift or duplicate
+    rawSessions.sort((a, b) => {
+      const aEnd = new Date(a[a.length - 1].created_at).getTime();
+      const bEnd = new Date(b[b.length - 1].created_at).getTime();
+      return aEnd - bEnd;
+    });
+
+    const serverInvByOrderId = new Map<string, IssuedInvoiceRow>();
+    for (const si of serverInvoices) {
+      if (si.order_id) serverInvByOrderId.set(si.order_id, si);
+    }
+
+    const cnByOrderId = new Map<string, CreditNoteRow[]>();
+    const cnByInvNo = new Map<string, CreditNoteRow[]>();
+    for (const cn of creditNotes) {
+      if (cn.order_id) {
+        const list = cnByOrderId.get(cn.order_id) || [];
+        list.push(cn);
+        cnByOrderId.set(cn.order_id, list);
+      }
+      if (cn.original_invoice_number) {
+        const list = cnByInvNo.get(cn.original_invoice_number) || [];
+        list.push(cn);
+        cnByInvNo.set(cn.original_invoice_number, list);
+      }
+    }
+
+    const fyCounters = new Map<string, number>();
+    const invoicesList: Invoice[] = rawSessions.map((batch) => {
+      const latest = batch[batch.length - 1];
+      const serverRow = batch.map((o) => serverInvByOrderId.get(o.id)).find(Boolean);
+      const fy = serverRow?.financial_year || getIndianFinancialYearCode(latest.created_at);
+      const nextSeq = serverRow?.sequence_number || (fyCounters.get(fy) || 0) + 1;
+      fyCounters.set(fy, Math.max(fyCounters.get(fy) || 0, nextSeq));
+      const seqNo = serverRow?.invoice_number || `TT/${fy}/${String(nextSeq).padStart(4, "0")}`;
+      const inv = createInvoiceFromBatch(batch, restaurant?.id || "", seqNo, fy);
+      const matchedCns = new Map<string, CreditNoteRow>();
+      for (const o of batch) {
+        for (const c of cnByOrderId.get(o.id) || []) matchedCns.set(c.credit_note_number, c);
+      }
+      for (const c of cnByInvNo.get(inv.invoiceNumber) || []) matchedCns.set(c.credit_note_number, c);
+      return {
+        ...inv,
+        creditNotes: Array.from(matchedCns.values()),
+      };
     });
 
     return invoicesList.sort(
       (a, b) => new Date(b.settledAt).getTime() - new Date(a.settledAt).getTime()
     );
-  }, [rawOrders, restaurant]);
+  }, [rawOrders, restaurant, serverInvoices, creditNotes]);
 
-  function createInvoiceFromBatch(batch: OrderRecord[], restId: string): Invoice {
+  function createInvoiceFromBatch(
+    batch: OrderRecord[],
+    restId: string,
+    sequentialInvoiceNo: string,
+    financialYear: string
+  ): Invoice {
     const primary = batch[0];
     const latest = batch[batch.length - 1];
 
@@ -336,39 +449,99 @@ export default function InvoicesPage() {
 
     let discountAmount = 0;
     batch.forEach((o) => {
-      if (o.note && o.note.includes("Discount: ₹")) {
-        const match = o.note.match(/Discount:\s*₹([0-9.]+)/);
+      if (o.note) {
+        const match = o.note.match(/Discount:\s*₹([0-9.]+)/i);
         if (match && match[1]) {
           discountAmount += parseFloat(match[1]);
         }
       }
     });
 
-    const taxRate = 5;
-    const effectiveBase = Math.max(0, subtotal - discountAmount);
-    const taxTotal = (effectiveBase * taxRate) / 100;
-    const cgst = taxTotal / 2;
-    const sgst = taxTotal / 2;
-
-    const grandTotal = Math.max(0, orderSum > 0 ? orderSum : effectiveBase + taxTotal);
-
-    let paymentMethod: "UPI" | "CASH" = "CASH";
-    const hasUpi = batch.some(
-      (o) =>
-        o.payment_method?.toUpperCase() === "UPI" ||
-        o.payment_status === "UPI_VERIFICATION_PENDING" ||
-        (o.note && o.note.toLowerCase().includes("upi"))
+    const isTakeaway = batch.some((o) => isTakeawayOrder(o));
+    const effectiveSettings = restaurant?.taxSettings || DEFAULT_TAX_SETTINGS;
+    const rawTaxItems = batch.flatMap((o) =>
+      (Array.isArray(o.items_json) ? o.items_json : []).map((entry: any) => {
+        const raw = entry?.item || entry;
+        return {
+          name: String(raw?.name || entry?.name || "Menu Item"),
+          quantity: Math.max(1, Number(entry?.quantity || 1)),
+          unitPrice: Number(entry?.price ?? raw?.price ?? raw?.basePrice ?? 0),
+          gstRate: raw?.gstRate ?? entry?.gstRate ?? null,
+          hsnCode: raw?.hsnCode ?? entry?.hsnCode ?? "996331",
+        };
+      })
     );
+    const hasCustomSlabs = rawTaxItems.some((it) => it.gstRate !== null && it.gstRate !== undefined);
+    const taxCalc = hasCustomSlabs && rawTaxItems.length > 0
+      ? calculateMixedBillTaxes({
+          items: rawTaxItems,
+          discountAmount,
+          isDineIn: !isTakeaway,
+          settings: effectiveSettings,
+        })
+      : calculateBillTaxes({
+          subtotal,
+          discountAmount,
+          isDineIn: !isTakeaway,
+          settings: effectiveSettings,
+        });
 
-    if (hasUpi) {
-      paymentMethod = "UPI";
+    const grandTotal = taxCalc.grandTotal > 0 ? taxCalc.grandTotal : Math.max(0, orderSum);
+    const roundOff =
+      taxCalc.grandTotal > 0
+        ? taxCalc.roundOff
+        : Math.round((grandTotal - taxCalc.exactTotal) * 100) / 100;
+
+    // Resolve full tender breakdown (UPI | CASH | CARD | SPLIT)
+    let upiAmount = 0;
+    let cashAmount = 0;
+    let cardAmount = 0;
+    let paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT" = "CASH";
+
+    const splitNote = batch.map((o) => o.note || "").find((n) => /\[Split:/i.test(n));
+    const hasSplitPm = batch.some((o) => String(o.payment_method || "").toUpperCase().includes("SPLIT"));
+    if (splitNote || hasSplitPm) {
+      paymentMethod = "SPLIT";
+      const cashM = splitNote?.match(/Cash\s*₹([0-9.]+)/i);
+      const upiM = splitNote?.match(/UPI\s*₹([0-9.]+)/i);
+      const cardM = splitNote?.match(/Card\s*₹([0-9.]+)/i);
+      cashAmount = cashM ? parseFloat(cashM[1]) : 0;
+      upiAmount = upiM ? parseFloat(upiM[1]) : 0;
+      cardAmount = cardM ? parseFloat(cardM[1]) : 0;
+      if (cashAmount + upiAmount + cardAmount === 0) {
+        cashAmount = Math.round((grandTotal / 2) * 100) / 100;
+        upiAmount = Math.round((grandTotal - cashAmount) * 100) / 100;
+      }
+    } else {
+      const tenders = Array.from(new Set(batch.map((o) => classifyTender(o.payment_method))));
+      if (tenders.length > 1) {
+        paymentMethod = "SPLIT";
+        batch.forEach((o) => {
+          const t = classifyTender(o.payment_method);
+          const amt = Number(o.total || 0);
+          if (t === "UPI") upiAmount += amt;
+          else if (t === "CARD") cardAmount += amt;
+          else cashAmount += amt;
+        });
+      } else {
+        const single = tenders[0] || "CASH";
+        paymentMethod = single;
+        if (single === "UPI") upiAmount = grandTotal;
+        else if (single === "CARD") cardAmount = grandTotal;
+        else cashAmount = grandTotal;
+      }
     }
 
-    const dateObj = new Date(latest.created_at);
-    const yearCode = dateObj.getFullYear().toString().slice(2);
-    const monthCode = (dateObj.getMonth() + 1).toString().padStart(2, "0");
-    const idSegment = primary.id.replace(/-/g, "").slice(0, 4).toUpperCase();
-    const invoiceNumber = `INV-${yearCode}${monthCode}-${idSegment}`;
+    let b2bGstin = "";
+    let b2bCompany = "";
+    for (const o of batch) {
+      const b2b = extractB2BInfo(o);
+      if (b2b.gstin) {
+        b2bGstin = b2b.gstin;
+        b2bCompany = b2b.company;
+        break;
+      }
+    }
 
     const customerName =
       batch.slice().reverse().find((o) => o.customer_name?.trim())?.customer_name || "Dine-in Guest";
@@ -378,23 +551,38 @@ export default function InvoicesPage() {
 
     return {
       id: primary.id,
-      invoiceNumber,
+      invoiceNumber: sequentialInvoiceNo,
+      financialYear,
       restaurantId: restId,
+      orderType: isTakeaway ? "TAKEAWAY" : "DINE_IN",
       tableNo: primary.table_no || "Counter",
       customerName,
       customerPhone,
+      b2bGstin,
+      b2bCompany,
       createdAt: primary.created_at,
       settledAt: latest.created_at,
       diningDurationMinutes,
       rounds: batch,
       items,
       subtotal,
-      taxRate,
-      cgst,
-      sgst,
+      serviceCharge: taxCalc.serviceChargeAmount,
+      taxableValue: taxCalc.taxableAmount,
+      cgstRate: taxCalc.effectiveCgstRate,
+      sgstRate: taxCalc.effectiveSgstRate,
+      taxRate: taxCalc.effectiveCgstRate + taxCalc.effectiveSgstRate,
+      cgst: taxCalc.cgstAmount,
+      sgst: taxCalc.sgstAmount,
+      totalGst: taxCalc.totalGst,
+      roundOff,
+      isInclusive: taxCalc.isInclusive,
+      isComposition: taxCalc.isComposition,
       discountAmount,
       grandTotal,
       paymentMethod,
+      upiAmount,
+      cashAmount,
+      cardAmount,
     };
   }
 
@@ -440,9 +628,10 @@ export default function InvoicesPage() {
         const matchesTable = inv.tableNo.toLowerCase().includes(q);
         const matchesCustomer = inv.customerName.toLowerCase().includes(q);
         const matchesPhone = inv.customerPhone?.toLowerCase().includes(q);
+        const matchesGstin = inv.b2bGstin?.toLowerCase().includes(q);
         const matchesItem = inv.items.some((it) => it.name.toLowerCase().includes(q));
 
-        if (!matchesInvoiceNo && !matchesTable && !matchesCustomer && !matchesPhone && !matchesItem) {
+        if (!matchesInvoiceNo && !matchesTable && !matchesCustomer && !matchesPhone && !matchesGstin && !matchesItem) {
           return false;
         }
       }
@@ -456,17 +645,17 @@ export default function InvoicesPage() {
     let totalRevenue = 0;
     let upiRevenue = 0;
     let cashRevenue = 0;
+    let cardRevenue = 0;
+    let totalGstCollected = 0;
     let totalDiscounts = 0;
 
     filteredInvoices.forEach((inv) => {
       totalRevenue += inv.grandTotal;
       totalDiscounts += inv.discountAmount;
-
-      if (inv.paymentMethod === "UPI") {
-        upiRevenue += inv.grandTotal;
-      } else {
-        cashRevenue += inv.grandTotal;
-      }
+      totalGstCollected += inv.isComposition ? 0 : inv.totalGst;
+      upiRevenue += inv.upiAmount || (inv.paymentMethod === "UPI" ? inv.grandTotal : 0);
+      cashRevenue += inv.cashAmount || (inv.paymentMethod === "CASH" ? inv.grandTotal : 0);
+      cardRevenue += inv.cardAmount || (inv.paymentMethod === "CARD" ? inv.grandTotal : 0);
     });
 
     const count = filteredInvoices.length;
@@ -478,6 +667,8 @@ export default function InvoicesPage() {
       totalRevenue,
       upiRevenue,
       cashRevenue,
+      cardRevenue,
+      totalGstCollected,
       totalDiscounts,
       invoiceCount: count,
       aov,
@@ -498,18 +689,41 @@ export default function InvoicesPage() {
     }));
 
     printThermalChit({
+      restaurantName: restaurant?.name || 'TableTapy',
+      restaurantAddress: restaurant?.address,
+      restaurantPhone: restaurant?.phone,
+      gstin: restaurant?.gstin,
+      fssai: restaurant?.fssai,
+      sacCode: '996331',
       type: 'BILL',
+      orderNumber: inv.invoiceNumber,
       tableName: inv.tableNo,
-      orderType: 'DINE_IN',
-      timestamp: new Date(inv.settledAt || inv.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      orderType: inv.orderType,
+      customerName: inv.customerName !== 'Dine-in Guest' ? inv.customerName : undefined,
+      b2bGstin: inv.b2bGstin || undefined,
+      b2bCompany: inv.b2bCompany || undefined,
+      timestamp: new Date(inv.settledAt || inv.createdAt).toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
       items,
       subtotal: inv.subtotal,
+      discount: inv.discountAmount,
+      serviceCharge: inv.serviceCharge,
+      taxableValue: inv.taxableValue,
+      cgstRate: inv.cgstRate,
+      sgstRate: inv.sgstRate,
       cgst: inv.cgst,
       sgst: inv.sgst,
-      totalGst: (inv.cgst || 0) + (inv.sgst || 0),
+      totalGst: inv.totalGst,
+      isComposition: inv.isComposition,
+      isInclusive: inv.isInclusive,
+      roundOff: inv.roundOff,
       grandTotal: inv.grandTotal,
       paymentMode: inv.paymentMethod,
-      footerMessage: 'Thank you! Visit again.'
+      footerMessage: restaurant?.taxSettings?.receiptFooter || 'Thank you! Visit again.',
     }, {
       fallbackCallback: () => {
         setTimeout(() => {
@@ -519,22 +733,41 @@ export default function InvoicesPage() {
     });
   };
 
-  /* ─── Manager Payment Switcher (UPI <-> CASH Only) ─────── */
-  const handleUpdatePaymentMethod = async (newMethod: "UPI" | "CASH") => {
-    if (!editingPaymentInvoice) return;
+  /* ─── 1-Tap WhatsApp Digital Receipt Dispatch ────────────── */
+  const handleSendWhatsApp = (inv: Invoice) => {
+    if (typeof window === "undefined") return;
+    const cleanPhone = (inv.customerPhone || "").replace(/\D/g, "");
+    const targetPhone =
+      cleanPhone.length === 10
+        ? `91${cleanPhone}`
+        : cleanPhone.length > 10
+        ? cleanPhone
+        : "";
+    const billUrl = `${window.location.origin}/bill/${inv.id}`;
+    const restTitle = restaurant?.name || "Restaurant";
+    const text = `Thank you for dining at ${restTitle}!\nInvoice: ${inv.invoiceNumber}\nTotal Paid: ₹${inv.grandTotal.toFixed(0)}\nView / Download GST Bill: ${billUrl}`;
+    const waUrl = targetPhone
+      ? `https://wa.me/${targetPhone}?text=${encodeURIComponent(text)}`
+      : `https://wa.me/?text=${encodeURIComponent(text)}`;
+    window.open(waUrl, "_blank", "noopener,noreferrer");
+  };
+
+  /* ─── Manager Payment Switcher (UPI / CASH / CARD) ──────── */
+  const handleUpdatePaymentMethod = async (newMethod: "UPI" | "CASH" | "CARD", targetInv?: Invoice) => {
+    const activeInv = targetInv || editingPaymentInvoice;
+    if (!activeInv) return;
     setUpdatingPayment(true);
 
     try {
-      const orderIds = editingPaymentInvoice.rounds.map((r) => r.id);
+      const orderIds = activeInv.rounds.map((r) => r.id);
       const restId = restaurant?.id || (typeof window !== "undefined" ? localStorage.getItem("tabletapy_restaurant_id") : null);
 
-      // 1. Instant 0ms local state and SQLite update
       setRawOrders((prev) =>
         prev.map((o) => (orderIds.includes(o.id) ? { ...o, payment_method: newMethod, payment_status: "PAID" } : o))
       );
 
       if (restId) {
-        for (const r of editingPaymentInvoice.rounds) {
+        for (const r of activeInv.rounds) {
           await LocalSqliteStore.saveOrderLocally({
             ...r,
             restaurant_id: restId,
@@ -544,9 +777,19 @@ export default function InvoicesPage() {
           }).catch(() => {});
         }
         SyncBus.emit("ORDERS_UPDATED", restId, { orderIds, payment_method: newMethod });
+        void logOrderAuditEvent(supabase, {
+          restaurantId: restId,
+          orderId: activeInv.id,
+          tableNo: activeInv.tableNo,
+          eventType: "DISCOUNT_APPLIED",
+          amount: activeInv.grandTotal,
+          actorName: localStorage.getItem("tabletapy_staff_name") || "Manager",
+          actorRole: "MANAGER",
+          reason: `Payment mode switched from ${activeInv.paymentMethod} to ${newMethod} on ${activeInv.invoiceNumber}`,
+        });
       }
 
-      showToast(`✅ Invoice ${editingPaymentInvoice.invoiceNumber} switched to ${newMethod}`);
+      showToast(`✅ Invoice ${activeInv.invoiceNumber} switched to ${newMethod}`);
       setEditingPaymentInvoice(null);
 
       // 2. Cloud Sync with offline fallback
@@ -577,66 +820,118 @@ export default function InvoicesPage() {
     }
   };
 
-  /* ─── Export Invoices to CSV ───────────────────────────── */
-  const handleExportCSV = () => {
+  /* ─── Export Formatted Excel Workbook (.xlsx) ────────── */
+  const handleExportCSV = async () => {
     if (!filteredInvoices.length) {
       showToast("No invoices to export in current filter!");
       return;
     }
 
-    const headers = [
-      "Invoice Number",
-      "Date",
-      "Time",
-      "Table",
-      "Dining Duration (Mins)",
-      "Customer Name",
-      "Phone",
-      "Items Count",
-      "Items Summary",
-      "Payment Mode",
-      "Subtotal (INR)",
-      "CGST (INR)",
-      "SGST (INR)",
-      "Discount (INR)",
-      "Grand Total (INR)",
-    ];
+    const totalSub = filteredInvoices.reduce((s, i) => s + i.subtotal, 0);
+    const totalDisc = filteredInvoices.reduce((s, i) => s + i.discountAmount, 0);
+    const totalSvc = filteredInvoices.reduce((s, i) => s + i.serviceCharge, 0);
+    const totalTaxable = filteredInvoices.reduce((s, i) => s + i.taxableValue, 0);
+    const totalCgst = filteredInvoices.reduce((s, i) => s + i.cgst, 0);
+    const totalSgst = filteredInvoices.reduce((s, i) => s + i.sgst, 0);
+    const totalRound = filteredInvoices.reduce((s, i) => s + i.roundOff, 0);
+    const totalGrand = filteredInvoices.reduce((s, i) => s + i.grandTotal, 0);
 
-    const rows = filteredInvoices.map((inv) => {
-      const d = new Date(inv.settledAt);
-      const dateStr = d.toISOString().slice(0, 10);
-      const timeStr = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      const itemsSummary = inv.items.map((it) => `${it.count}x ${it.name}`).join(" | ");
-
-      return [
-        `"${inv.invoiceNumber}"`,
-        `"${dateStr}"`,
-        `"${timeStr}"`,
-        `"${inv.tableNo}"`,
-        inv.diningDurationMinutes,
-        `"${inv.customerName.replace(/"/g, '""')}"`,
-        `"${inv.customerPhone || ""}"`,
-        inv.items.reduce((s, it) => s + it.count, 0),
-        `"${itemsSummary.replace(/"/g, '""')}"`,
-        `"${inv.paymentMethod}"`,
-        inv.subtotal.toFixed(2),
-        inv.cgst.toFixed(2),
-        inv.sgst.toFixed(2),
-        inv.discountAmount.toFixed(2),
-        inv.grandTotal.toFixed(2),
-      ].join(",");
+    await exportStyledWorkbook({
+      filename: `TableTapy_Invoices_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      sheets: [
+        {
+          name: "Invoices Register",
+          title: `${restaurant?.name || "TableTapy Restaurant"} — Invoices Register`,
+          subtitle: `Filter: ${datePreset} · Payment: ${paymentFilter} · GSTIN: ${restaurant?.gstin || "Not Set"} · Generated: ${new Date().toLocaleString("en-IN")}`,
+          columns: [
+            { header: "Invoice No", key: "invoiceNumber", minWidth: 16 },
+            { header: "FY", key: "fy", minWidth: 8, align: "center" },
+            { header: "Date", key: "date", minWidth: 13 },
+            { header: "Time", key: "time", minWidth: 11 },
+            { header: "Type", key: "orderType", minWidth: 11 },
+            { header: "Table", key: "tableNo", minWidth: 12 },
+            { header: "Stay (m)", key: "duration", type: "integer", minWidth: 10 },
+            { header: "Guest Name", key: "customerName", minWidth: 16 },
+            { header: "Phone", key: "phone", minWidth: 14 },
+            { header: "B2B GSTIN", key: "b2bGstin", minWidth: 18 },
+            { header: "Items", key: "itemsSummary", minWidth: 26, maxWidth: 48, wrapText: true },
+            { header: "Payment", key: "paymentMethod", minWidth: 11, align: "center" },
+            { header: "Subtotal", key: "subtotal", type: "currency", minWidth: 13 },
+            { header: "Discount", key: "discount", type: "currency", minWidth: 12 },
+            { header: "Service Chg", key: "serviceCharge", type: "currency", minWidth: 13 },
+            { header: "Taxable", key: "taxable", type: "currency", minWidth: 13 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 11 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 11 },
+            { header: "Round Off", key: "roundOff", type: "currency", minWidth: 12 },
+            { header: "Grand Total", key: "grandTotal", type: "currency", minWidth: 14 },
+          ],
+          rows: filteredInvoices.map((inv) => {
+            const d = new Date(inv.settledAt);
+            return {
+              invoiceNumber: inv.invoiceNumber,
+              fy: inv.financialYear,
+              date: d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }),
+              time: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+              orderType: inv.orderType,
+              tableNo: inv.tableNo,
+              duration: inv.diningDurationMinutes,
+              customerName: inv.customerName,
+              phone: inv.customerPhone || "",
+              b2bGstin: inv.b2bGstin || "",
+              itemsSummary: inv.items.map((it) => `${it.count}x ${it.name}`).join(", "),
+              paymentMethod: inv.paymentMethod,
+              subtotal: inv.subtotal,
+              discount: inv.discountAmount,
+              serviceCharge: inv.serviceCharge,
+              taxable: inv.taxableValue,
+              cgst: inv.cgst,
+              sgst: inv.sgst,
+              roundOff: inv.roundOff,
+              grandTotal: inv.grandTotal,
+            };
+          }),
+          totalsRow: {
+            invoiceNumber: "TOTAL",
+            fy: `${filteredInvoices.length} bills`,
+            subtotal: totalSub,
+            discount: totalDisc,
+            serviceCharge: totalSvc,
+            taxable: totalTaxable,
+            cgst: totalCgst,
+            sgst: totalSgst,
+            roundOff: totalRound,
+            grandTotal: totalGrand,
+          },
+        },
+        {
+          name: "Tender & Tax Summary",
+          title: `${restaurant?.name || "TableTapy Restaurant"} — Collection Summary`,
+          subtitle: `Filter: ${datePreset} · ${filteredInvoices.length} settled bills`,
+          columns: [
+            { header: "Summary Head", key: "label", minWidth: 28 },
+            { header: "Amount / Value", key: "amount", type: "currency", minWidth: 18 },
+          ],
+          rows: [
+            { label: "Total Settled Invoices", amount: filteredInvoices.length },
+            { label: "UPI Collections", amount: summaryMetrics.upiRevenue },
+            { label: "Cash in Drawer", amount: summaryMetrics.cashRevenue },
+            { label: "Card / EDC Collections", amount: summaryMetrics.cardRevenue },
+            { label: "Gross Subtotal", amount: totalSub },
+            { label: "Discounts Given", amount: totalDisc },
+            { label: "Service Charge", amount: totalSvc },
+            { label: "Total CGST", amount: totalCgst },
+            { label: "Total SGST", amount: totalSgst },
+            { label: "Net Round Off", amount: totalRound },
+          ],
+          totalsRow: {
+            label: "TOTAL COLLECTED (GRAND TOTAL)",
+            amount: totalGrand,
+          },
+        },
+      ],
     });
 
-    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows].join("\n");
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `Tabletapy_Invoices_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    showToast(`✅ Exported ${filteredInvoices.length} invoices to CSV!`);
+    showToast(`✅ Exported ${filteredInvoices.length} invoices to Excel!`);
   };
 
   /* ─── Render Loading State ─────────────────────────────── */
@@ -691,7 +986,7 @@ export default function InvoicesPage() {
               className="px-3.5 py-2 rounded-xl bg-white border border-zinc-200 text-zinc-800 text-[12.5px] font-semibold hover:border-zinc-300 hover:bg-zinc-50 active:bg-zinc-100 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer"
             >
               <Download size={14} className="text-[#E46254]" />
-              <span>Export CSV</span>
+              <span>Export Excel</span>
             </button>
           </div>
         </div>
@@ -788,13 +1083,13 @@ export default function InvoicesPage() {
 
           {/* Date & Payment Filter Pills */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {/* Payment Filter: All, UPI, Cash Only */}
+            {/* Payment Filter: All, UPI, Cash, Card, Split */}
             <div className="flex items-center gap-1 bg-white border border-zinc-200 p-1 rounded-xl">
-              {(["ALL", "UPI", "CASH"] as PaymentFilter[]).map((pf) => (
+              {(["ALL", "UPI", "CASH", "CARD", "SPLIT"] as PaymentFilter[]).map((pf) => (
                 <button
                   key={pf}
                   onClick={() => setPaymentFilter(pf)}
-                  className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium transition-all cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium transition-all cursor-pointer ${
                     paymentFilter === pf
                       ? "bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/25 font-bold"
                       : "text-zinc-500 hover:text-zinc-900"
@@ -882,6 +1177,16 @@ export default function InvoicesPage() {
                     <span className="font-mono text-xs font-semibold shrink-0 text-zinc-900">
                       {inv.invoiceNumber}
                     </span>
+                    {inv.b2bGstin && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold shrink-0">
+                        B2B
+                      </span>
+                    )}
+                    {inv.creditNotes && inv.creditNotes.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200/80 text-[10px] font-bold shrink-0">
+                        {inv.creditNotes[0].credit_note_number}
+                      </span>
+                    )}
 
                     {/* Time & Dining Stay Duration */}
                     <div className="flex items-center gap-2 text-[12px] text-zinc-400 font-medium">
@@ -924,6 +1229,8 @@ export default function InvoicesPage() {
                     >
                       {inv.paymentMethod === "UPI" ? (
                         <QrCode size={12} className="text-[#E46254]" />
+                      ) : inv.paymentMethod === "CARD" ? (
+                        <CreditCard size={12} className="text-[#E46254]" />
                       ) : (
                         <Banknote size={12} className="text-[#E46254]" />
                       )}
@@ -1019,9 +1326,9 @@ export default function InvoicesPage() {
                     </div>
 
                     {/* Tax & Discount Calculations + Actions Footer */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                      {/* Left: Customer & Meta Info with Pure SVG Icons */}
-                      <div className="flex items-center gap-3 text-zinc-500 text-[12px]">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pt-1">
+                      {/* Left: Customer & Meta Info */}
+                      <div className="flex flex-wrap items-center gap-2.5 text-zinc-500 text-[12px]">
                         <span className="flex items-center gap-1">
                           <User size={12} className="text-[#E46254]" />
                           <span>Guest: <strong className="text-zinc-800 font-medium">{inv.customerName}</strong></span>
@@ -1034,40 +1341,99 @@ export default function InvoicesPage() {
                         )}
                         <span>•</span>
                         <span>{inv.rounds.length} {inv.rounds.length === 1 ? "round" : "rounds"}</span>
+                        {inv.b2bGstin && (
+                          <>
+                            <span>•</span>
+                            <span className="font-mono text-zinc-700 font-medium">
+                              GSTIN: {inv.b2bGstin}
+                            </span>
+                          </>
+                        )}
                       </div>
 
-                      {/* Right: Tax Breakdown Summary */}
-                      <div className="flex items-center gap-4 text-xs tabular-nums text-zinc-600">
-                        <span>Subtotal: <strong className="text-zinc-900 font-semibold">₹{inv.subtotal.toFixed(0)}</strong></span>
-                        <span>CGST (2.5%): <strong className="text-zinc-900 font-semibold">₹{inv.cgst.toFixed(0)}</strong></span>
-                        <span>SGST (2.5%): <strong className="text-zinc-900 font-semibold">₹{inv.sgst.toFixed(0)}</strong></span>
+                      {/* Right: Clean Vertical Receipt-Style Totals */}
+                      <div className="w-full sm:w-64 space-y-1 text-xs tabular-nums text-zinc-600">
+                        <div className="flex justify-between">
+                          <span>Subtotal</span>
+                          <span className="font-medium text-zinc-900">₹{inv.subtotal.toFixed(2)}</span>
+                        </div>
                         {inv.discountAmount > 0 && (
-                          <span className="text-[#E46254] font-semibold bg-[#E46254]/8 px-2 py-0.5 rounded-lg border border-[#E46254]/20">
-                            Saved ₹{inv.discountAmount.toFixed(0)}
-                          </span>
+                          <div className="flex justify-between text-[#E46254]">
+                            <span>Discount</span>
+                            <span className="font-medium">-₹{inv.discountAmount.toFixed(2)}</span>
+                          </div>
                         )}
+                        {inv.serviceCharge > 0 && (
+                          <div className="flex justify-between">
+                            <span>Service Charge</span>
+                            <span className="font-medium text-zinc-900">₹{inv.serviceCharge.toFixed(2)}</span>
+                          </div>
+                        )}
+                        {inv.isComposition ? (
+                          <div className="flex justify-between text-zinc-400">
+                            <span>Tax</span>
+                            <span>Composition (0%)</span>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex justify-between text-zinc-500">
+                              <span>CGST ({inv.cgstRate}%{inv.isInclusive ? " incl." : ""})</span>
+                              <span>₹{inv.cgst.toFixed(2)}</span>
+                            </div>
+                            <div className="flex justify-between text-zinc-500">
+                              <span>SGST ({inv.sgstRate}%{inv.isInclusive ? " incl." : ""})</span>
+                              <span>₹{inv.sgst.toFixed(2)}</span>
+                            </div>
+                          </>
+                        )}
+                        {Math.abs(inv.roundOff) >= 0.005 && (
+                          <div className="flex justify-between text-zinc-500">
+                            <span>Round Off</span>
+                            <span>{inv.roundOff >= 0 ? "+" : "-"}₹{Math.abs(inv.roundOff).toFixed(2)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between pt-1 border-t border-zinc-200/80 text-zinc-950 font-semibold">
+                          <span>Total</span>
+                          <span>₹{inv.grandTotal.toFixed(0)}</span>
+                        </div>
                       </div>
                     </div>
 
                     {/* Action Bar inside dropdown */}
-                    <div className="pt-2.5 border-t border-zinc-100 flex items-center justify-between gap-3">
+                    <div className="pt-2.5 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-2.5">
                       <div className="flex items-center gap-2">
-                        {/* Switch Payment Mode (Toggle between UPI and Cash) */}
+                        <button
+                          type="button"
+                          onClick={() => setEditingPaymentInvoice(inv)}
+                          className="px-3 py-1.5 rounded-xl border border-zinc-200 hover:border-zinc-300 text-zinc-700 bg-white hover:bg-zinc-50 text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
+                        >
+                          <Banknote size={13} className="text-[#E46254]" />
+                          <span>Switch Payment Mode</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleSendWhatsApp(inv)}
+                          className="px-3 py-1.5 rounded-xl border border-zinc-200 hover:border-zinc-300 text-zinc-700 bg-white hover:bg-zinc-50 text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
+                          title="Send digital bill link via WhatsApp"
+                        >
+                          <MessageCircle size={13} className="text-[#E46254]" />
+                          <span>WhatsApp Bill</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => {
-                            const newMethod = inv.paymentMethod === "UPI" ? "CASH" : "UPI";
-                            setEditingPaymentInvoice(inv);
-                            handleUpdatePaymentMethod(newMethod);
+                            setCreditNoteTarget(inv);
+                            setCreditNoteAmount(String(inv.grandTotal.toFixed(0)));
+                            setCreditNoteMethod(inv.paymentMethod === "CASH" ? "CASH" : inv.paymentMethod === "CARD" ? "CARD" : "UPI");
+                            setCreditNoteReason("Customer refund / GST adjustment");
                           }}
-                          className="px-3 py-1.5 rounded-xl border border-zinc-200 hover:border-zinc-300 text-zinc-700 bg-white hover:bg-zinc-50 text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
+                          className="px-3 py-1.5 rounded-xl border border-rose-200 hover:border-rose-300 text-rose-700 bg-rose-50/70 hover:bg-rose-50 text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
+                          title="Issue GST Credit Note instead of deleting tax invoice"
                         >
-                          {inv.paymentMethod === "UPI" ? (
-                            <Banknote size={13} className="text-[#E46254]" />
-                          ) : (
-                            <QrCode size={13} className="text-[#E46254]" />
-                          )}
-                          <span>Switch to {inv.paymentMethod === "UPI" ? "Cash" : "UPI"}</span>
+                          <FileText size={13} className="text-rose-600" />
+                          <span>Credit Note</span>
                         </button>
                       </div>
 
@@ -1132,7 +1498,7 @@ export default function InvoicesPage() {
                   )}
                   {restaurant?.gstin && (
                     <p className="text-[9.5px] text-zinc-600 font-medium mt-0.5">
-                      GSTIN: {restaurant.gstin}
+                      GSTIN: {restaurant.gstin} · SAC: 996331
                     </p>
                   )}
                   {restaurant?.fssai && (
@@ -1167,6 +1533,20 @@ export default function InvoicesPage() {
                       <span className="text-zinc-500">Guest:</span>
                       <span>{selectedInvoice.customerName}</span>
                     </div>
+                  )}
+                  {selectedInvoice.b2bGstin && (
+                    <>
+                      <div className="flex justify-between text-emerald-700 font-semibold">
+                        <span>Buyer GSTIN:</span>
+                        <span>{selectedInvoice.b2bGstin}</span>
+                      </div>
+                      {selectedInvoice.b2bCompany && (
+                        <div className="flex justify-between text-zinc-600">
+                          <span>Company:</span>
+                          <span>{selectedInvoice.b2bCompany}</span>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
 
@@ -1214,15 +1594,40 @@ export default function InvoicesPage() {
                     </div>
                   )}
 
-                  <div className="flex justify-between text-zinc-500 text-[10px]">
-                    <span>CGST (2.5%)</span>
-                    <span className="tabular-nums">₹{selectedInvoice.cgst.toFixed(2)}</span>
-                  </div>
+                  {selectedInvoice.serviceCharge > 0 && (
+                    <div className="flex justify-between text-zinc-600">
+                      <span>Service Charge</span>
+                      <span className="tabular-nums">₹{selectedInvoice.serviceCharge.toFixed(2)}</span>
+                    </div>
+                  )}
 
-                  <div className="flex justify-between text-zinc-500 text-[10px]">
-                    <span>SGST (2.5%)</span>
-                    <span className="tabular-nums">₹{selectedInvoice.sgst.toFixed(2)}</span>
-                  </div>
+                  {selectedInvoice.isComposition ? (
+                    <div className="flex justify-between text-zinc-500 text-[10px]">
+                      <span>Composition Scheme</span>
+                      <span>Tax Not Collected</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between text-zinc-500 text-[10px]">
+                        <span>CGST ({selectedInvoice.cgstRate}%{selectedInvoice.isInclusive ? " incl." : ""})</span>
+                        <span className="tabular-nums">₹{selectedInvoice.cgst.toFixed(2)}</span>
+                      </div>
+
+                      <div className="flex justify-between text-zinc-500 text-[10px]">
+                        <span>SGST ({selectedInvoice.sgstRate}%{selectedInvoice.isInclusive ? " incl." : ""})</span>
+                        <span className="tabular-nums">₹{selectedInvoice.sgst.toFixed(2)}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {Math.abs(selectedInvoice.roundOff) >= 0.005 && (
+                    <div className="flex justify-between text-zinc-500 text-[10px]">
+                      <span>Round Off</span>
+                      <span className="tabular-nums">
+                        {selectedInvoice.roundOff >= 0 ? "+" : "-"}₹{Math.abs(selectedInvoice.roundOff).toFixed(2)}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="flex justify-between items-baseline pt-1.5 border-t border-zinc-200 text-xs font-semibold text-zinc-900">
                     <span>GRAND TOTAL</span>
@@ -1242,7 +1647,16 @@ export default function InvoicesPage() {
             </div>
 
             {/* Modal Actions Footer */}
-            <div className="p-3.5 border-t border-zinc-100 bg-white flex items-center justify-end">
+            <div className="p-3.5 border-t border-zinc-100 bg-white flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleSendWhatsApp(selectedInvoice)}
+                className="py-2.5 px-3 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-zinc-800 font-semibold text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
+                title="Share bill via WhatsApp"
+              >
+                <MessageCircle size={14} className="text-[#E46254]" />
+                <span>WhatsApp</span>
+              </button>
               <button
                 onClick={() => {
                   if (selectedInvoice) {
@@ -1251,7 +1665,7 @@ export default function InvoicesPage() {
                     window.print();
                   }
                 }}
-                className="w-full py-2.5 px-3 rounded-xl bg-zinc-900 hover:bg-black text-white font-semibold text-xs shadow-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
+                className="flex-1 py-2.5 px-3 rounded-xl bg-zinc-900 hover:bg-black text-white font-semibold text-xs shadow-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
               >
                 <Printer size={14} className="text-[#E46254]" />
                 <span>Print Thermal Slip</span>
@@ -1278,7 +1692,7 @@ export default function InvoicesPage() {
             </p>
 
             <div className="mt-4 space-y-2">
-              {(["UPI", "CASH"] as const).map((method) => (
+              {(["UPI", "CASH", "CARD"] as const).map((method) => (
                 <button
                   key={method}
                   disabled={updatingPayment}
@@ -1292,10 +1706,18 @@ export default function InvoicesPage() {
                   <div className="flex items-center gap-2">
                     {method === "UPI" ? (
                       <QrCode size={15} className="text-[#E46254]" />
+                    ) : method === "CARD" ? (
+                      <CreditCard size={15} className="text-[#E46254]" />
                     ) : (
                       <Banknote size={15} className="text-[#E46254]" />
                     )}
-                    <span>{method === "UPI" ? "UPI Payment" : "Cash in Drawer"}</span>
+                    <span>
+                      {method === "UPI"
+                        ? "UPI Payment"
+                        : method === "CARD"
+                        ? "Card / EDC Machine"
+                        : "Cash in Drawer"}
+                    </span>
                   </div>
                   {editingPaymentInvoice.paymentMethod === method && <Check size={14} className="text-[#E46254]" />}
                 </button>
@@ -1309,6 +1731,167 @@ export default function InvoicesPage() {
                 className="w-full py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-semibold rounded-xl text-xs transition-colors cursor-pointer"
               >
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ─── GST CREDIT NOTE (REFUND) MODAL ─── */}
+      {creditNoteTarget && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-[130] p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl w-full max-w-sm p-6 shadow-2xl border border-zinc-200 space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h4 className="text-[16px] font-bold text-zinc-900 tracking-tight">
+                  Issue GST Credit Note
+                </h4>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Against <strong>{creditNoteTarget.invoiceNumber}</strong> (₹{creditNoteTarget.grandTotal.toFixed(0)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreditNoteTarget(null)}
+                className="p-1 rounded-lg hover:bg-zinc-100 text-zinc-400"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                  Refund Amount (₹)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={creditNoteTarget.grandTotal}
+                  value={creditNoteAmount}
+                  onChange={(e) => setCreditNoteAmount(e.target.value)}
+                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono font-bold text-zinc-900 outline-none focus:bg-white focus:border-zinc-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                  Refund Method
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(["UPI", "CASH", "CARD"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setCreditNoteMethod(m)}
+                      className={`py-1.5 rounded-xl text-xs font-semibold border cursor-pointer ${
+                        creditNoteMethod === m
+                          ? "bg-zinc-900 text-white border-zinc-900"
+                          : "bg-white text-zinc-700 border-zinc-200"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                  Reason (for CA / GST Audit)
+                </label>
+                <input
+                  type="text"
+                  value={creditNoteReason}
+                  onChange={(e) => setCreditNoteReason(e.target.value)}
+                  className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-zinc-900 outline-none focus:bg-white focus:border-zinc-900"
+                />
+              </div>
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setCreditNoteTarget(null)}
+                className="flex-1 py-2.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-semibold rounded-xl text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={issuingCreditNote}
+                onClick={async () => {
+                  if (!creditNoteTarget || !restaurant?.id) return;
+                  const amt = Math.min(
+                    creditNoteTarget.grandTotal,
+                    Math.max(1, Number(creditNoteAmount) || 0)
+                  );
+                  const ratio = creditNoteTarget.grandTotal > 0 ? amt / creditNoteTarget.grandTotal : 1;
+                  const refTaxable = Math.round(creditNoteTarget.taxableValue * ratio * 100) / 100;
+                  const refCgst = Math.round(creditNoteTarget.cgst * ratio * 100) / 100;
+                  const refSgst = Math.round(creditNoteTarget.sgst * ratio * 100) / 100;
+                  const fy = getFinancialYearLabel(new Date());
+                  const existingCount = creditNotes.filter((c) => c.financial_year === fy).length;
+                  const cnNo = `CN/${fy}/${String(existingCount + 1).padStart(4, "0")}`;
+
+                  setIssuingCreditNote(true);
+                  const row: CreditNoteRow = {
+                    id: `cn_${Date.now()}`,
+                    restaurant_id: restaurant.id,
+                    order_id: creditNoteTarget.id,
+                    original_invoice_number: creditNoteTarget.invoiceNumber,
+                    credit_note_number: cnNo,
+                    financial_year: fy,
+                    reason: creditNoteReason.trim() || "Customer refund",
+                    refund_method: creditNoteMethod,
+                    refund_taxable: refTaxable,
+                    refund_cgst: refCgst,
+                    refund_sgst: refSgst,
+                    refund_total: amt,
+                    issued_by: "POS Counter",
+                    created_at: new Date().toISOString(),
+                  };
+
+                  saveLocalCreditNote(restaurant.id, row);
+                  try {
+                    const { data } = await supabase.from("credit_notes").insert({
+                      restaurant_id: row.restaurant_id,
+                      order_id: row.order_id,
+                      original_invoice_number: row.original_invoice_number,
+                      credit_note_number: row.credit_note_number,
+                      financial_year: row.financial_year,
+                      reason: row.reason,
+                      refund_method: row.refund_method,
+                      refund_taxable: row.refund_taxable,
+                      refund_cgst: row.refund_cgst,
+                      refund_sgst: row.refund_sgst,
+                      refund_total: row.refund_total,
+                      issued_by: row.issued_by,
+                    }).select().single();
+                    if (data) row.id = data.id;
+                  } catch {}
+
+                  void logOrderAuditEvent(supabase, {
+                    restaurantId: restaurant.id,
+                    orderId: creditNoteTarget.id,
+                    tableNo: creditNoteTarget.tableNo,
+                    eventType: "ORDER_CANCELLED",
+                    itemName: `Credit Note ${cnNo}`,
+                    quantity: 1,
+                    amount: amt,
+                    actorName: "POS Counter",
+                    actorRole: "CASHIER",
+                    reason: `${row.reason} (Original: ${creditNoteTarget.invoiceNumber})`,
+                  });
+
+                  setCreditNotes((prev) => [row, ...prev]);
+                  setIssuingCreditNote(false);
+                  setCreditNoteTarget(null);
+                  showToast(`Issued GST Credit Note ${cnNo} (-₹${amt})`);
+                }}
+                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold rounded-xl text-xs cursor-pointer"
+              >
+                {issuingCreditNote ? "Issuing..." : "Issue Credit Note"}
               </button>
             </div>
           </div>

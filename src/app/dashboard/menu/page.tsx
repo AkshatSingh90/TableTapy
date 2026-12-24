@@ -24,6 +24,7 @@ import {
   formatRecipeQty,
 } from "@/utils/inventoryFormat";
 import { showDashboardAlert } from "@/utils/toastAlert";
+import { appendCatalogMetaTag, extractCatalogMeta, ItemCatalogMeta } from "@/utils/menuCatalogMeta";
 
 interface InventoryItem {
   id: string;
@@ -71,6 +72,7 @@ export default function MenuManagerPage() {
   const [selectedItem, setSelectedItem] = useState<MenuItem | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
+  const [editingCatalogMeta, setEditingCatalogMeta] = useState<ItemCatalogMeta>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [photoError, setPhotoError] = useState('');
@@ -153,6 +155,7 @@ export default function MenuManagerPage() {
   const handleOpenCreateModal = () => {
     setEditingItemId(null);
     setEditingOriginalName(null);
+    setEditingCatalogMeta({});
     setForm(defaultForm);
     setPhotoError('');
     setFormError('');
@@ -760,7 +763,8 @@ export default function MenuManagerPage() {
     // Guaranteed standard RFC4122 UUID so Supabase Postgres uuid column accepts it 100%
     const dishId = editingItemId || generateUUID();
     const cleanImageUrl = form.image_url.trim();
-    const taggedDesc = buildTaggedDescription(form.description, variantsConfig, effectiveRestId, cleanImageUrl || null);
+    const baseTaggedDesc = buildTaggedDescription(form.description, variantsConfig, effectiveRestId, cleanImageUrl || null);
+    const taggedDesc = appendCatalogMetaTag(baseTaggedDesc, editingCatalogMeta);
 
     const savedIngredients = [...recipeIngredients];
     const validIngredients = savedIngredients.filter((r) => (parseFloat(r.amount) || 0) > 0);
@@ -835,6 +839,7 @@ export default function MenuManagerPage() {
     setVariantsConfig(getDefaultVariantsConfig(0));
     setEditingItemId(null);
     setEditingOriginalName(null);
+    setEditingCatalogMeta({});
     setRecipeIngredients([]);
     setIsAddingMode(false);
     setIsSubmitting(false);
@@ -1075,6 +1080,8 @@ export default function MenuManagerPage() {
     setFormError('');
     setIsCustomCategory(false);
     setCustomCategoryInput('');
+    const { meta: existingCatalogMeta } = extractCatalogMeta(item as any);
+    setEditingCatalogMeta(existingCatalogMeta);
     setForm({
       name: item.name,
       category: item.category,

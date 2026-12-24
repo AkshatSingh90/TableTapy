@@ -58,10 +58,16 @@ import {
   discoverLanPrinters,
   getStoredPrinterDevices,
   saveStoredPrinterDevices,
+  savePrinterDevicesToCloud,
+  syncPrinterDevicesFromCloud,
   testPrintSpecificDevice,
   testPingSpecificDevice,
-  isVirtualWindowsPrinter
+  isVirtualWindowsPrinter,
+  pairBluetoothThermalPrinter,
+  getLocalPrintBridgeUrl,
+  setLocalPrintBridgeUrl
 } from "@/lib/thermalPrinterBridge";
+import { getLanHubUrl, setLanHubUrl } from "@/lib/lanSyncRelay";
 import { 
   TaxSettings, 
   DEFAULT_TAX_SETTINGS, 
@@ -141,10 +147,11 @@ export default function SettingsPage() {
   const [modalForm, setModalForm] = useState<{
     id: string;
     name: string;
-    type: 'USB' | 'NETWORK';
+    type: 'USB' | 'NETWORK' | 'BLUETOOTH';
     windowsPrinterName: string;
     ip: string;
     port: number;
+    bluetoothName?: string;
     roles: Array<'BILL' | 'KOT' | 'TOKEN'>;
     routeAllCategories: boolean;
     categories: string[];
@@ -152,6 +159,7 @@ export default function SettingsPage() {
     enabled: boolean;
     isDefaultBill: boolean;
     isDefaultKot: boolean;
+    gdiMode?: boolean;
   }>({
     id: '',
     name: '',
@@ -159,6 +167,7 @@ export default function SettingsPage() {
     windowsPrinterName: '',
     ip: '127.0.0.1',
     port: 9100,
+    bluetoothName: '',
     roles: ['KOT'],
     routeAllCategories: true,
     categories: [],
@@ -167,6 +176,9 @@ export default function SettingsPage() {
     isDefaultBill: false,
     isDefaultKot: true,
   });
+  const [localBridgeInput, setLocalBridgeInput] = useState('');
+  const [lanHubInput, setLanHubInput] = useState('');
+  const [pairingBt, setPairingBt] = useState(false);
 
   // Tax & Receipt Settings
   const [taxSettings, setTaxSettings] = useState<TaxSettings>(DEFAULT_TAX_SETTINGS);
@@ -262,11 +274,16 @@ export default function SettingsPage() {
                   if (typeof ps.autoPrintTakeawayKot === 'boolean') setAutoPrintTakeawayKot(ps.autoPrintTakeawayKot);
                   if (
                     typeof window !== 'undefined' &&
-                    !localStorage.getItem('tabletapy_printer_devices') &&
                     Array.isArray(ps.printerDevices) &&
                     ps.printerDevices.length > 0
                   ) {
-                    saveStoredPrinterDevices(ps.printerDevices);
+                    const localRaw = localStorage.getItem('tabletapy_printer_devices');
+                    const localTs = localStorage.getItem('tabletapy_printer_devices_updated_at') || '';
+                    const cloudTs = String(ps.printerDevicesUpdatedAt || '');
+                    if (!localRaw || (cloudTs && (!localTs || cloudTs > localTs))) {
+                      saveStoredPrinterDevices(ps.printerDevices, cloudTs || new Date().toISOString());
+                      setPrinterDevices(ps.printerDevices);
+                    }
                   }
                 }
               }
@@ -336,20 +353,27 @@ export default function SettingsPage() {
           // Multi-printer stations
           const devices = getStoredPrinterDevices();
           setPrinterDevices(devices);
+          setLocalBridgeInput(getLocalPrintBridgeUrl());
+          setLanHubInput(getLanHubUrl());
         }
 
-        // Fetch menu categories for KOT station routing
+        // Fetch scoped menu categories from live menu_items_v2 for KOT station routing
         try {
-          const { data: menuCats } = await supabase.from('menu_items').select('category');
-          if (menuCats && menuCats.length > 0) {
-            const set = new Set<string>();
-            menuCats.forEach((m: any) => {
-              if (m.category && typeof m.category === 'string' && m.category.trim()) {
-                set.add(m.category.trim());
+          if (restId) {
+            const { data: menuCats } = await supabase
+              .from('menu_items_v2')
+              .select('category')
+              .eq('restaurant_id', restId);
+            if (menuCats && menuCats.length > 0) {
+              const set = new Set<string>();
+              menuCats.forEach((m: any) => {
+                if (m.category && typeof m.category === 'string' && m.category.trim()) {
+                  set.add(m.category.trim());
+                }
+              });
+              if (set.size > 0) {
+                setAvailableCategories(prev => Array.from(new Set([...prev, ...Array.from(set)])));
               }
-            });
-            if (set.size > 0) {
-              setAvailableCategories(prev => Array.from(new Set([...prev, ...Array.from(set)])));
             }
           }
         } catch {}
@@ -629,6 +653,7 @@ export default function SettingsPage() {
       windowsPrinterName: dev.windowsPrinterName || pickFirstPhysicalPrinter(),
       ip: dev.ip || '127.0.0.1',
       port: dev.port || 9100,
+      bluetoothName: dev.bluetoothName || '',
       roles: dev.roles.length > 0 ? dev.roles : ['KOT'],
       routeAllCategories: isAll,
       categories: isAll ? [] : (dev.categories || []),
@@ -636,6 +661,7 @@ export default function SettingsPage() {
       enabled: dev.enabled !== false,
       isDefaultBill: !!dev.isDefaultBill,
       isDefaultKot: !!dev.isDefaultKot,
+      gdiMode: !!dev.gdiMode,
     });
     setCustomCategoryInput('');
     setIsPrinterModalOpen(true);
@@ -662,12 +688,14 @@ export default function SettingsPage() {
       windowsPrinterName: modalForm.type === 'USB' ? modalForm.windowsPrinterName : undefined,
       ip: modalForm.type === 'NETWORK' ? modalForm.ip.trim() : undefined,
       port: modalForm.type === 'NETWORK' ? (modalForm.port || 9100) : undefined,
+      bluetoothName: modalForm.type === 'BLUETOOTH' ? (modalForm.bluetoothName || modalForm.name.trim()) : undefined,
       roles: modalForm.roles,
       categories: modalForm.routeAllCategories || modalForm.categories.length === 0 ? ['ALL'] : modalForm.categories,
       paperWidth: modalForm.paperWidth,
       enabled: modalForm.enabled,
       isDefaultBill: modalForm.isDefaultBill,
       isDefaultKot: modalForm.isDefaultKot,
+      gdiMode: modalForm.type === 'USB' ? Boolean(modalForm.gdiMode) : undefined,
     };
 
     let updated: PrinterDevice[];
@@ -685,7 +713,11 @@ export default function SettingsPage() {
     }
 
     setPrinterDevices(updated);
-    saveStoredPrinterDevices(updated);
+    if (restaurantId) {
+      void savePrinterDevicesToCloud(supabase, restaurantId, updated);
+    } else {
+      saveStoredPrinterDevices(updated);
+    }
     setIsPrinterModalOpen(false);
     setPrinterFeedback({
       type: 'success',
@@ -710,7 +742,11 @@ export default function SettingsPage() {
   const handleToggleDeviceEnabled = (id: string) => {
     const updated = printerDevices.map(d => d.id === id ? { ...d, enabled: !d.enabled } : d);
     setPrinterDevices(updated);
-    saveStoredPrinterDevices(updated);
+    if (restaurantId) {
+      void savePrinterDevicesToCloud(supabase, restaurantId, updated);
+    } else {
+      saveStoredPrinterDevices(updated);
+    }
   };
 
   const handleTestDevicePrint = async (device: PrinterDevice) => {
@@ -872,7 +908,8 @@ export default function SettingsPage() {
             paperWidth,
             printCopies,
             autoPrintOnSettle,
-            printerDevices
+            printerDevices,
+            printerDevicesUpdatedAt: new Date().toISOString(),
           },
           taxSettings: {
             ...DEFAULT_TAX_SETTINGS,
@@ -1965,7 +2002,12 @@ export default function SettingsPage() {
                                 {dev.type === 'USB' ? (
                                   <>
                                     <Cable size={13} className="text-zinc-400" />
-                                    <span>USB (WinSpool)</span>
+                                    <span>USB (OS Spooler)</span>
+                                  </>
+                                ) : dev.type === 'BLUETOOTH' ? (
+                                  <>
+                                    <Radio size={13} className="text-blue-500" />
+                                    <span>Bluetooth BLE</span>
                                   </>
                                 ) : (
                                   <>
@@ -1982,7 +2024,9 @@ export default function SettingsPage() {
                                 <span className="font-mono text-xs text-zinc-800">
                                   {dev.type === 'NETWORK'
                                     ? `${dev.ip || '127.0.0.1'}:${dev.port || 9100}`
-                                    : (dev.windowsPrinterName || 'Default Windows Printer')}
+                                    : dev.type === 'BLUETOOTH'
+                                      ? (dev.bluetoothName || dev.name || 'Paired BLE Device')
+                                      : (dev.windowsPrinterName || 'Default System Printer')}
                                 </span>
                                 {dev.type === 'NETWORK' && (
                                   <button
@@ -2060,6 +2104,46 @@ export default function SettingsPage() {
                     )}
                   </tbody>
                 </table>
+              </div>
+            </section>
+
+            {/* 1B. Cloud-to-Local Print Bridge & Multi-Terminal LAN Relay */}
+            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 shadow-xs space-y-4">
+              <div>
+                <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                  Local Print Bridge &amp; Offline LAN Sync
+                </h2>
+                <p className="text-zinc-500 text-xs mt-0.5">
+                  Optional: point cloud browser tablets to your counter POS PC IP so USB/LAN printing and Counter-KDS-Captain order sync keep running even if internet drops.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                    Local Print Bridge URL
+                  </label>
+                  <input
+                    type="url"
+                    value={localBridgeInput}
+                    onChange={(e) => setLocalBridgeInput(e.target.value)}
+                    onBlur={() => setLocalPrintBridgeUrl(localBridgeInput)}
+                    placeholder="e.g. http://192.168.1.50:3000"
+                    className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:bg-white focus:border-zinc-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                    LAN Order Sync Host URL
+                  </label>
+                  <input
+                    type="url"
+                    value={lanHubInput}
+                    onChange={(e) => setLanHubInput(e.target.value)}
+                    onBlur={() => setLanHubUrl(lanHubInput)}
+                    placeholder="e.g. http://192.168.1.50:3000"
+                    className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:bg-white focus:border-zinc-900"
+                  />
+                </div>
               </div>
             </section>
 
@@ -2763,7 +2847,7 @@ export default function SettingsPage() {
               <label className="block text-xs font-semibold text-zinc-800 mb-1.5">
                 Connection Type
               </label>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-2.5">
                 <button
                   type="button"
                   onClick={() => setModalForm(prev => ({ ...prev, type: 'USB' }))}
@@ -2775,7 +2859,7 @@ export default function SettingsPage() {
                 >
                   <div>
                     <span className="text-xs font-bold block text-zinc-900">USB Cable</span>
-                    <span className="text-[11px] text-zinc-500">Windows driver</span>
+                    <span className="text-[11px] text-zinc-500">Win / Mac / Linux</span>
                   </div>
                   {modalForm.type === 'USB' && (
                     <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
@@ -2794,10 +2878,30 @@ export default function SettingsPage() {
                   }`}
                 >
                   <div>
-                    <span className="text-xs font-bold block text-zinc-900">Network IP (LAN)</span>
+                    <span className="text-xs font-bold block text-zinc-900">Network LAN</span>
                     <span className="text-[11px] text-zinc-500">Ethernet / Wi-Fi</span>
                   </div>
                   {modalForm.type === 'NETWORK' && (
+                    <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
+                      <Check size={10} className="text-white" strokeWidth={3} />
+                    </div>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setModalForm(prev => ({ ...prev, type: 'BLUETOOTH' }))}
+                  className={`p-3 rounded-xl border-2 transition-all flex items-center justify-between text-left cursor-pointer ${
+                    modalForm.type === 'BLUETOOTH'
+                      ? 'border-[#E46254] bg-[#E46254]/5 text-zinc-900'
+                      : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                  }`}
+                >
+                  <div>
+                    <span className="text-xs font-bold block text-zinc-900">Bluetooth BLE</span>
+                    <span className="text-[11px] text-zinc-500">Tablet / Pocket</span>
+                  </div>
+                  {modalForm.type === 'BLUETOOTH' && (
                     <div className="w-4 h-4 rounded-full bg-[#E46254] flex items-center justify-center shrink-0">
                       <Check size={10} className="text-white" strokeWidth={3} />
                     </div>
@@ -2807,7 +2911,39 @@ export default function SettingsPage() {
             </div>
 
             {/* 3. Driver or IP & Port */}
-            {modalForm.type === 'NETWORK' ? (
+            {modalForm.type === 'BLUETOOTH' ? (
+              <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-semibold text-zinc-800 block">Bluetooth Thermal Pairing</span>
+                    <span className="text-[11px] text-zinc-500">Works on Chrome / Edge / Android tablets directly over BLE.</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={pairingBt}
+                    onClick={async () => {
+                      setPairingBt(true);
+                      const res = await pairBluetoothThermalPrinter();
+                      setPairingBt(false);
+                      if (res.success && res.deviceName) {
+                        setModalForm((prev) => ({ ...prev, bluetoothName: res.deviceName }));
+                        setModalPingResult({ type: 'success', message: `Paired with ${res.deviceName}` });
+                      } else {
+                        setModalPingResult({ type: 'error', message: res.error || 'Bluetooth pairing failed' });
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-black text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {pairingBt ? 'Pairing...' : 'Pair BLE Printer'}
+                  </button>
+                </div>
+                {modalForm.bluetoothName && (
+                  <p className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
+                    Paired Device: {modalForm.bluetoothName}
+                  </p>
+                )}
+              </div>
+            ) : modalForm.type === 'NETWORK' ? (
               <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-zinc-800">Network Address</span>
@@ -2951,6 +3087,22 @@ export default function SettingsPage() {
                     <span>Virtual PDF/XPS printers cannot print thermal ESC/POS receipts. Pick your USB POS printer driver instead.</span>
                   </p>
                 )}
+                <label className="flex items-start gap-2.5 pt-2 border-t border-zinc-200/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(modalForm.gdiMode)}
+                    onChange={(e) => setModalForm(prev => ({ ...prev, gdiMode: e.target.checked }))}
+                    className="mt-0.5 w-3.5 h-3.5 rounded border-zinc-300 accent-[#E46254] cursor-pointer"
+                  />
+                  <span>
+                    <span className="text-[11.5px] font-semibold text-zinc-800 block">
+                      Budget GDI USB Mode (Non-RAW Fallback)
+                    </span>
+                    <span className="text-[10.5px] text-zinc-500 block leading-snug">
+                      Enable for low-cost USB printers that reject RAW ESC/POS jobs. (TableTapy also auto-falls back if RAW fails.)
+                    </span>
+                  </span>
+                </label>
               </div>
             )}
 

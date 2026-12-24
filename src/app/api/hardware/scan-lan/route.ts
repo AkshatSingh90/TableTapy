@@ -1,6 +1,7 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import net from 'net';
 import os from 'os';
+import { authorizeHardwareRequest } from '@/utils/hardwareAuth';
 
 export interface LanPrinterCandidate {
   ip: string;
@@ -102,7 +103,10 @@ async function scanSubnetHosts(
   return found;
 }
 
-export async function GET(req: Request) {
+export async function GET(req: NextRequest) {
+  if (!(await authorizeHardwareRequest(req))) {
+    return NextResponse.json({ success: false, printers: [], subnets: [], error: 'Unauthorized hardware scan request' }, { status: 401 });
+  }
   try {
     const url = new URL(req.url);
     const portParam = Number(url.searchParams.get('port')) || 9100;

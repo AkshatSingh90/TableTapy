@@ -5,16 +5,22 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import { evaluateRestaurantAccount, isFounderEmail, AccountGateInfo } from "@/utils/accountGate";
-import { resolveOwnerSessionAndRestaurant } from "@/utils/adminConfig";
+import { resolveOwnerSessionAndRestaurant, loadOwnerRestaurants, switchActiveOutlet, createBranchOutlet } from "@/utils/adminConfig";
 import { AccountLockedScreen } from "@/components/AccountLockedScreen";
 import {
   BarChart3,
+  Boxes,
+  Building2,
+  Check,
   ChevronDown,
+  Copy,
   ExternalLink,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu as MenuIcon,
   MonitorDown,
+  Plus,
   QrCode,
   Settings,
   ShieldCheck,
@@ -25,6 +31,7 @@ import {
 } from "lucide-react";
 
 const PAGE_TITLES: Array<{ prefix: string; title: string; subtitle: string }> = [
+  { prefix: "/admin/inventory", title: "Supply Chain & Stock", subtitle: "Vendors, Purchase Orders, Central Kitchen Transfers & Stock Valuation" },
   { prefix: "/admin/menu", title: "Menu & Pricing", subtitle: "Manage dishes, veg/non-veg tags, and availability" },
   { prefix: "/admin/tables", title: "Tables & QR Codes", subtitle: "Floor tables, zones, and downloadable table QRs" },
   { prefix: "/admin/staff", title: "Staff & Floor PINs", subtitle: "Captain terminal ID, shared PIN, and floor roster" },
@@ -41,16 +48,37 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [outletMenuOpen, setOutletMenuOpen] = useState(false);
   const profileRef = useRef<HTMLDivElement>(null);
+  const outletMenuRef = useRef<HTMLDivElement>(null);
 
   const [userEmail, setUserEmail] = useState<string>("");
   const [restaurant, setRestaurant] = useState<any>(null);
+  const [outlets, setOutlets] = useState<any[]>([]);
+  const [switchingOutletId, setSwitchingOutletId] = useState<string | null>(null);
   const [hasRestaurant, setHasRestaurant] = useState<boolean | null>(null);
   const [accountGate, setAccountGate] = useState<AccountGateInfo | null>(null);
+
+  // Add Branch Modal State
+  const [isAddBranchOpen, setIsAddBranchOpen] = useState(false);
+  const [branchName, setBranchName] = useState("");
+  const [branchSlug, setBranchSlug] = useState("");
+  const [branchSlugEdited, setBranchSlugEdited] = useState(false);
+  const [branchAddress, setBranchAddress] = useState("");
+  const [cloneMenuOnCreate, setCloneMenuOnCreate] = useState(true);
+  const [creatingBranch, setCreatingBranch] = useState(false);
+  const [branchError, setBranchError] = useState("");
+  const [createdBranchResult, setCreatedBranchResult] = useState<{
+    restaurant: any;
+    posUid: string;
+    posPin: string;
+    clonedDishesCount: number;
+  } | null>(null);
 
   useEffect(() => {
     setMobileNavOpen(false);
     setProfileOpen(false);
+    setOutletMenuOpen(false);
   }, [pathname]);
 
   useEffect(() => {
@@ -58,9 +86,26 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       if (profileRef.current && !profileRef.current.contains(e.target as Node)) {
         setProfileOpen(false);
       }
+      if (outletMenuRef.current && !outletMenuRef.current.contains(e.target as Node)) {
+        setOutletMenuOpen(false);
+      }
+    };
+    const handleOpenAddBranch = () => {
+      setBranchError("");
+      setCreatedBranchResult(null);
+      setBranchName("");
+      setBranchSlug("");
+      setBranchSlugEdited(false);
+      setBranchAddress("");
+      setCloneMenuOnCreate(true);
+      setIsAddBranchOpen(true);
     };
     document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    window.addEventListener("tabletapy_open_add_branch", handleOpenAddBranch);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("tabletapy_open_add_branch", handleOpenAddBranch);
+    };
   }, []);
 
   useEffect(() => {
@@ -77,6 +122,11 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       }
 
       setUserEmail(user.email || "");
+
+      const { outlets: ownerOutlets } = await loadOwnerRestaurants(supabase, user);
+      if (mounted && ownerOutlets.length > 0) {
+        setOutlets(ownerOutlets);
+      }
 
       if (!restaurantId || !restRow) {
         setHasRestaurant(false);
@@ -145,6 +195,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       title: "OPERATIONS",
       items: [
         { name: "Menu & Pricing", href: "/admin/menu", icon: UtensilsCrossed },
+        { name: "Supply Chain", href: "/admin/inventory", icon: Boxes },
         { name: "Menu Designer", href: "/designer_app", icon: Sparkles },
         { name: "Tables & QRs", href: "/admin/tables", icon: QrCode },
         { name: "Staff & PINs", href: "/admin/staff", icon: Users },
@@ -309,8 +360,93 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             </div>
           </div>
 
-          {/* Right: Plan Pill & Profile Dropdown */}
+          {/* Right: Multi-Outlet Switcher, Plan Pill & Profile Dropdown */}
           <div className="flex items-center gap-2.5 shrink-0">
+            {hasRestaurant && restaurant && (
+              <div className="relative" ref={outletMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setOutletMenuOpen((v) => !v)}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-zinc-200/90 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-800 transition-colors cursor-pointer"
+                  title="Switch branch or add a new outlet"
+                >
+                  <Building2 size={14} className="text-[#E46254] shrink-0" />
+                  <span className="max-w-[110px] sm:max-w-[150px] truncate">{restaurant.name}</span>
+                  {outlets.length > 1 && (
+                    <span className="px-1.5 py-0.2 rounded-md bg-zinc-100 text-zinc-600 text-[10px] font-bold">
+                      {outlets.length}
+                    </span>
+                  )}
+                  <ChevronDown size={13} className="text-zinc-400 shrink-0" />
+                </button>
+
+                {outletMenuOpen && (
+                  <div className="absolute right-0 top-[calc(100%+8px)] w-68 bg-white border border-zinc-200 rounded-2xl shadow-xl z-50 overflow-hidden">
+                    <div className="px-3.5 py-2.5 bg-[#FCFBFA] border-b border-zinc-100 flex items-center justify-between">
+                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400">
+                        Your Outlets ({Math.max(1, outlets.length)})
+                      </span>
+                      <span className="text-[10.5px] text-zinc-400">1 Admin → N POS</span>
+                    </div>
+
+                    <div className="p-1.5 max-h-60 overflow-y-auto space-y-0.5">
+                      {(outlets.length > 0 ? outlets : [restaurant]).map((out: any) => {
+                        const isActive = out.id === restaurant.id;
+                        const isSwitching = switchingOutletId === out.id;
+                        return (
+                          <button
+                            key={out.id}
+                            type="button"
+                            disabled={Boolean(switchingOutletId)}
+                            onClick={async () => {
+                              if (isActive) {
+                                setOutletMenuOpen(false);
+                                return;
+                              }
+                              setSwitchingOutletId(out.id);
+                              await switchActiveOutlet(supabase, out);
+                              window.location.reload();
+                            }}
+                            className={`w-full px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                              isActive
+                                ? "bg-[#E46254]/10 text-[#C85346] font-bold"
+                                : "hover:bg-zinc-50 text-zinc-700 font-medium"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="text-[12.5px] truncate">{out.name}</p>
+                              <p className="text-[10.5px] font-mono text-zinc-400 truncate">
+                                {out.slug}.tabletapy.online
+                              </p>
+                            </div>
+                            {isSwitching ? (
+                              <Loader2 size={13} className="animate-spin shrink-0" />
+                            ) : isActive ? (
+                              <Check size={14} className="text-[#E46254] shrink-0" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="p-2 border-t border-zinc-100 bg-[#FCFBFA]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOutletMenuOpen(false);
+                          window.dispatchEvent(new CustomEvent("tabletapy_open_add_branch"));
+                        }}
+                        className="w-full px-2.5 py-2 rounded-xl bg-zinc-900 hover:bg-black text-white text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Plus size={13.5} />
+                        <span>Add New Branch</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {accountGate && (
               <span
                 className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
@@ -426,6 +562,235 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
         <main className="flex-1">{children}</main>
       </div>
+
+      {/* Add New Branch Modal */}
+      {isAddBranchOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !creatingBranch && setIsAddBranchOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl border border-zinc-200 shadow-2xl w-full max-w-md p-6 space-y-4"
+          >
+            {createdBranchResult ? (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                      <Check size={16} strokeWidth={2.5} />
+                    </span>
+                    <div>
+                      <h3 className="text-[16px] font-bold text-zinc-950">Branch Created</h3>
+                      <p className="text-[11.5px] text-zinc-500">{createdBranchResult.restaurant.name}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-xs text-zinc-600 leading-relaxed">
+                  Use these unique branch credentials on the new branch&apos;s POS terminal (no owner email needed):
+                </p>
+
+                <div className="grid grid-cols-2 gap-3 p-3.5 rounded-2xl bg-[#FCFBFA] border border-zinc-200">
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 block">
+                      Branch Terminal ID
+                    </span>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <span className="font-mono font-black text-sm text-zinc-950">
+                        {createdBranchResult.posUid}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard?.writeText(createdBranchResult.posUid)}
+                        className="p-1 rounded hover:bg-zinc-200/70 text-zinc-500 cursor-pointer"
+                        title="Copy Terminal ID"
+                      >
+                        <Copy size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 block">
+                      Branch POS PIN
+                    </span>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <span className="font-mono font-black text-sm text-zinc-950 tracking-widest">
+                        {createdBranchResult.posPin}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard?.writeText(createdBranchResult.posPin)}
+                        className="p-1 rounded hover:bg-zinc-200/70 text-zinc-500 cursor-pointer"
+                        title="Copy PIN"
+                      >
+                        <Copy size={12} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {createdBranchResult.clonedDishesCount > 0 && (
+                  <p className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded-xl px-3 py-2">
+                    Cloned {createdBranchResult.clonedDishesCount} dishes from {restaurant?.name} into this branch.
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddBranchOpen(false);
+                    window.location.href = "/admin";
+                  }}
+                  className="w-full py-3 rounded-xl bg-zinc-900 hover:bg-black text-white text-xs font-bold cursor-pointer"
+                >
+                  Open {createdBranchResult.restaurant.name} Dashboard →
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-[16px] font-bold text-zinc-950">Add New Branch / Outlet</h3>
+                    <p className="text-[11.5px] text-zinc-500 mt-0.5">
+                      Gets its own QR menu, tables, and unique POS Terminal ID + PIN.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddBranchOpen(false)}
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setBranchError("");
+                    setCreatingBranch(true);
+                    try {
+                      const res = await createBranchOutlet(supabase, {
+                        branchName,
+                        slug: branchSlug,
+                        address: branchAddress,
+                        cloneFromRestaurantId: cloneMenuOnCreate ? restaurant?.id : undefined,
+                        primaryRestaurant: restaurant,
+                      });
+                      setCreatedBranchResult(res);
+                    } catch (err: any) {
+                      setBranchError(err?.message || "Could not create branch. Try another URL slug.");
+                    } finally {
+                      setCreatingBranch(false);
+                    }
+                  }}
+                  className="space-y-3.5"
+                >
+                  <div>
+                    <label className="block text-xs font-semibold text-zinc-700 mb-1">
+                      Branch Name
+                    </label>
+                    <input
+                      required
+                      type="text"
+                      value={branchName}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setBranchName(val);
+                        if (!branchSlugEdited) {
+                          setBranchSlug(
+                            val.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")
+                          );
+                        }
+                      }}
+                      placeholder="e.g. Kuch Bhi - Indiranagar"
+                      className="w-full px-3 py-2.5 text-sm rounded-xl border border-zinc-200 bg-zinc-50 focus:bg-white outline-none focus:border-[#E46254]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-zinc-700 mb-1">
+                      Branch Menu URL
+                    </label>
+                    <div className="flex">
+                      <input
+                        required
+                        type="text"
+                        value={branchSlug}
+                        onChange={(e) => {
+                          setBranchSlugEdited(true);
+                          setBranchSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "-"));
+                        }}
+                        placeholder="kuch-bhi-indiranagar"
+                        className="flex-1 px-3 py-2 text-xs font-mono text-right rounded-l-xl border border-r-0 border-zinc-200 bg-zinc-50 focus:bg-white outline-none focus:border-[#E46254]"
+                      />
+                      <span className="px-2.5 py-2 bg-zinc-100 border border-zinc-200 rounded-r-xl text-[11px] font-mono text-zinc-600 flex items-center">
+                        .tabletapy.online
+                      </span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-zinc-700 mb-1">
+                      Branch Address / City (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={branchAddress}
+                      onChange={(e) => setBranchAddress(e.target.value)}
+                      placeholder="e.g. 100 Feet Rd, Indiranagar"
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-zinc-200 bg-zinc-50 focus:bg-white outline-none focus:border-[#E46254]"
+                    />
+                  </div>
+
+                  {restaurant?.id && (
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#FCFBFA] border border-zinc-200/80 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cloneMenuOnCreate}
+                        onChange={(e) => setCloneMenuOnCreate(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded accent-[#E46254] cursor-pointer"
+                      />
+                      <span className="text-xs text-zinc-700">
+                        <strong className="block font-semibold text-zinc-900">
+                          Copy menu from {restaurant.name}
+                        </strong>
+                        <span className="text-[11px] text-zinc-500">
+                          Clones all dishes &amp; prices so the new branch is ready immediately.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+
+                  {branchError && (
+                    <p className="text-xs font-semibold text-rose-600">{branchError}</p>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setIsAddBranchOpen(false)}
+                      disabled={creatingBranch}
+                      className="px-4 py-2.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={creatingBranch}
+                      className="flex-1 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#c84d40] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {creatingBranch ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
+                      <span>{creatingBranch ? "Creating Branch..." : "Create Branch & Generate PIN"}</span>
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

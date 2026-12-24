@@ -411,3 +411,197 @@ export function calculateBillTaxes(params: {
     isComposition,
   };
 }
+
+export interface TaxableLineItem {
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  gstRate?: number | null; // e.g. 5, 12, 18, 0. If null/undefined uses store default
+  hsnCode?: string | null;
+  isAlcohol?: boolean;
+}
+
+export interface TaxSlabBreakdown {
+  gstRate: number;
+  hsnCode: string;
+  taxableAmount: number;
+  cgstRate: number;
+  sgstRate: number;
+  cgstAmount: number;
+  sgstAmount: number;
+  totalTax: number;
+}
+
+export interface MixedBillTaxCalculation extends BillTaxCalculation {
+  slabs: TaxSlabBreakdown[];
+}
+
+export function getFinancialYearLabel(dateInput: Date | string = new Date()): string {
+  const d = typeof dateInput === "string" ? new Date(dateInput) : dateInput;
+  const safe = Number.isNaN(d.getTime()) ? new Date() : d;
+  // Evaluate in IST (+05:30) so FY boundaries at midnight April 1 India time stay exact on UTC servers
+  const ist = new Date(safe.getTime() + 330 * 60 * 1000);
+  const yr = ist.getUTCFullYear();
+  const mon = ist.getUTCMonth() + 1;
+  const startYr = mon >= 4 ? yr : yr - 1;
+  const endShort = String((startYr + 1) % 100).padStart(2, "0");
+  return `${String(startYr % 100).padStart(2, "0")}-${endShort}`;
+}
+
+/**
+ * Computes GST across mixed per-item GST slabs (e.g. 5% food + 18% bottled drinks on the same check).
+ * Automatically collapses cleanly into a single slab when all items share the restaurant default rate.
+ */
+export function calculateMixedBillTaxes(params: {
+  items: TaxableLineItem[];
+  discountAmount?: number;
+  packagingAmount?: number;
+  isDineIn: boolean;
+  settings: TaxSettings;
+}): MixedBillTaxCalculation {
+  const { items, discountAmount = 0, packagingAmount = 0, isDineIn, settings } = params;
+  const isComposition = settings.gstType === "COMPOSITION";
+  const isInclusive = settings.pricingType === "INCLUSIVE" && !isComposition;
+
+  const defaultCombinedRate =
+    settings.gstType === "COMPOSITION"
+      ? 0
+      : settings.gstType === "CUSTOM"
+        ? Number(settings.customGstRate || 0)
+        : Number(settings.cgstRate || 0) + Number(settings.sgstRate || 0);
+
+  const nonAlcoholItems = items.filter((it) => !it.isAlcohol);
+  const alcoholItems = items.filter((it) => Boolean(it.isAlcohol));
+
+  const subtotal = Math.round(
+    items.reduce((s, it) => s + Math.max(0, Number(it.unitPrice || 0)) * Math.max(0, Number(it.quantity || 0)), 0) * 100
+  ) / 100;
+  const alcoholSubtotal = Math.round(
+    alcoholItems.reduce((s, it) => s + Math.max(0, Number(it.unitPrice || 0)) * Math.max(0, Number(it.quantity || 0)), 0) * 100
+  ) / 100;
+  const foodGross = Math.max(0, subtotal - alcoholSubtotal);
+  const appliedDiscount = Math.min(Math.max(0, discountAmount), subtotal);
+  const netFoodSubtotal = Math.max(0, foodGross - appliedDiscount);
+  const discountRatio = foodGross > 0 ? netFoodSubtotal / foodGross : 0;
+
+  const serviceChargeAmount =
+    isDineIn && settings.serviceChargeEnabled
+      ? Math.round((netFoodSubtotal + alcoholSubtotal) * (settings.serviceChargeRate / 100))
+      : 0;
+
+  const alcoholVatAmount =
+    alcoholItems.length > 0 && settings.alcoholVatEnabled
+      ? Math.round(alcoholSubtotal * (settings.alcoholVatRate / 100))
+      : 0;
+
+  // Group non-alcohol items by (gstRate, hsnCode)
+  const slabBuckets = new Map<string, { gstRate: number; hsnCode: string; gross: number }>();
+  for (const item of nonAlcoholItems) {
+    const lineGross = Math.max(0, Number(item.unitPrice || 0)) * Math.max(0, Number(item.quantity || 0)) * discountRatio;
+    const rate = isComposition
+      ? 0
+      : item.gstRate !== undefined && item.gstRate !== null && !Number.isNaN(Number(item.gstRate))
+        ? Math.max(0, Number(item.gstRate))
+        : defaultCombinedRate;
+    const hsn = (item.hsnCode || "996331").trim() || "996331";
+    const key = `${rate}::${hsn}`;
+    const prev = slabBuckets.get(key) || { gstRate: rate, hsnCode: hsn, gross: 0 };
+    prev.gross += lineGross;
+    slabBuckets.set(key, prev);
+  }
+
+  // Proportionally distribute service charge onto non-alcohol taxable slabs when applicable
+  const slabs: TaxSlabBreakdown[] = [];
+  let totalTaxable = 0;
+  let totalCgst = 0;
+  let totalSgst = 0;
+
+  if (slabBuckets.size === 0 && serviceChargeAmount > 0) {
+    slabBuckets.set(`${defaultCombinedRate}::996331`, {
+      gstRate: isComposition ? 0 : defaultCombinedRate,
+      hsnCode: "996331",
+      gross: 0,
+    });
+  }
+
+  const totalBucketGross = Array.from(slabBuckets.values()).reduce((s, b) => s + b.gross, 0);
+
+  for (const bucket of slabBuckets.values()) {
+    const scShare =
+      totalBucketGross > 0
+        ? serviceChargeAmount * (bucket.gross / totalBucketGross)
+        : serviceChargeAmount / Math.max(1, slabBuckets.size);
+
+    let slabTaxable = 0;
+    let cgst = 0;
+    let sgst = 0;
+    const halfRate = bucket.gstRate / 2;
+
+    if (isComposition || bucket.gstRate <= 0) {
+      slabTaxable = bucket.gross + scShare;
+    } else if (isInclusive) {
+      const base = bucket.gross / (1 + bucket.gstRate / 100);
+      const itemTax = bucket.gross - base;
+      const scTax = scShare * (bucket.gstRate / 100);
+      const totalSlabTax = itemTax + scTax;
+      cgst = Math.round((totalSlabTax / 2) * 100) / 100;
+      sgst = Math.round((totalSlabTax / 2) * 100) / 100;
+      slabTaxable = base + scShare;
+    } else {
+      slabTaxable = bucket.gross + scShare;
+      cgst = Math.round((slabTaxable * (halfRate / 100)) * 100) / 100;
+      sgst = Math.round((slabTaxable * (halfRate / 100)) * 100) / 100;
+    }
+
+    slabTaxable = Math.round(slabTaxable * 100) / 100;
+    totalTaxable += slabTaxable;
+    totalCgst += cgst;
+    totalSgst += sgst;
+
+    slabs.push({
+      gstRate: bucket.gstRate,
+      hsnCode: bucket.hsnCode,
+      taxableAmount: slabTaxable,
+      cgstRate: halfRate,
+      sgstRate: halfRate,
+      cgstAmount: cgst,
+      sgstAmount: sgst,
+      totalTax: Math.round((cgst + sgst) * 100) / 100,
+    });
+  }
+
+  totalTaxable = Math.round(totalTaxable * 100) / 100;
+  totalCgst = Math.round(totalCgst * 100) / 100;
+  totalSgst = Math.round(totalSgst * 100) / 100;
+  const totalGst = Math.round((totalCgst + totalSgst) * 100) / 100;
+
+  const exactTotal = isInclusive
+    ? netFoodSubtotal + alcoholSubtotal + serviceChargeAmount + (serviceChargeAmount > 0 && defaultCombinedRate > 0 ? Math.round((serviceChargeAmount * (defaultCombinedRate / 100)) * 100) / 100 : 0) + alcoholVatAmount + packagingAmount
+    : totalTaxable + alcoholSubtotal + totalGst + alcoholVatAmount + packagingAmount;
+
+  const grandTotal = Math.round(exactTotal);
+  const roundOff = Math.round((grandTotal - exactTotal) * 100) / 100;
+
+  const weightedRate = totalTaxable > 0 ? (totalGst / totalTaxable) * 100 : defaultCombinedRate;
+
+  return {
+    subtotal,
+    discountAmount: appliedDiscount,
+    netFoodSubtotal,
+    serviceChargeAmount,
+    taxableAmount: totalTaxable,
+    cgstAmount: totalCgst,
+    sgstAmount: totalSgst,
+    totalGst,
+    effectiveCgstRate: Math.round((weightedRate / 2) * 100) / 100,
+    effectiveSgstRate: Math.round((weightedRate / 2) * 100) / 100,
+    alcoholVatAmount,
+    packagingAmount,
+    exactTotal: Math.round(exactTotal * 100) / 100,
+    grandTotal,
+    roundOff,
+    isInclusive,
+    isComposition,
+    slabs: slabs.sort((a, b) => a.gstRate - b.gstRate),
+  };
+}

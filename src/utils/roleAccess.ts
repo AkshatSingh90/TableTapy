@@ -42,6 +42,26 @@ export function isAdminPinProtectedPath(pathname: string): boolean {
   );
 }
 
+export function isOwnerLockPinConfigured(restaurantRecord?: any): boolean {
+  if (restaurantRecord?.bg_image) {
+    try {
+      const parsed =
+        typeof restaurantRecord.bg_image === "string"
+          ? JSON.parse(restaurantRecord.bg_image)
+          : restaurantRecord.bg_image;
+      const ra = parsed?.roleAccess;
+      if (ra?.ownerLockPinConfigured || ra?.ownerLockPinHash || (ra?.ownerLockPin && /^\d{4}$/.test(String(ra.ownerLockPin)))) {
+        return true;
+      }
+    } catch {}
+  }
+  if (typeof window !== "undefined" && restaurantRecord?.id) {
+    const saved = localStorage.getItem(`${PIN_KEY_PREFIX}${restaurantRecord.id}`);
+    if (saved && (/^\d{4}$/.test(saved) || saved === "__HASHED__")) return true;
+  }
+  return false;
+}
+
 export function extractOwnerLockPin(restaurantRecord?: any): string {
   if (restaurantRecord?.bg_image) {
     try {
@@ -49,7 +69,11 @@ export function extractOwnerLockPin(restaurantRecord?: any): string {
         typeof restaurantRecord.bg_image === "string"
           ? JSON.parse(restaurantRecord.bg_image)
           : restaurantRecord.bg_image;
-      const pin = parsed?.roleAccess?.ownerLockPin;
+      const ra = parsed?.roleAccess;
+      if (ra?.ownerLockPinHash && ra?.ownerLockPinConfigured) {
+        return "__HASHED__";
+      }
+      const pin = ra?.ownerLockPin;
       if (pin && /^\d{4}$/.test(String(pin))) {
         return String(pin);
       }
@@ -57,7 +81,7 @@ export function extractOwnerLockPin(restaurantRecord?: any): string {
   }
   if (typeof window !== "undefined" && restaurantRecord?.id) {
     const saved = localStorage.getItem(`${PIN_KEY_PREFIX}${restaurantRecord.id}`);
-    if (saved && /^\d{4}$/.test(saved)) return saved;
+    if (saved && (/^\d{4}$/.test(saved) || saved === "__HASHED__")) return saved;
   }
   return "";
 }
@@ -66,7 +90,7 @@ export function readAdminPinLocal(restId?: string | null): string {
   if (typeof window === "undefined" || !restId) return "";
   try {
     const saved = localStorage.getItem(`${PIN_KEY_PREFIX}${restId}`) || "";
-    return /^\d{4}$/.test(saved) ? saved : "";
+    return /^\d{4}$/.test(saved) || saved === "__HASHED__" ? saved : "";
   } catch {
     return "";
   }
@@ -76,13 +100,44 @@ export function saveAdminPinLocal(restId: string, pin: string): void {
   if (typeof window === "undefined" || !restId) return;
   try {
     const clean = pin.trim();
-    if (/^\d{4}$/.test(clean)) {
+    if (/^\d{4}$/.test(clean) || clean === "__HASHED__") {
       localStorage.setItem(`${PIN_KEY_PREFIX}${restId}`, clean);
     } else {
       localStorage.removeItem(`${PIN_KEY_PREFIX}${restId}`);
     }
     window.dispatchEvent(new CustomEvent(ADMIN_PIN_UPDATED_EVENT, { detail: { restaurantId: restId, pin: clean } }));
   } catch {}
+}
+
+export async function verifyAdminPinCloudOrLocal(
+  restId: string,
+  candidatePin: string
+): Promise<{ valid: boolean; error?: string }> {
+  const clean = candidatePin.trim();
+  if (!/^\d{4}$/.test(clean)) return { valid: false, error: "Enter a 4-digit PIN." };
+
+  if (typeof navigator === "undefined" || navigator.onLine) {
+    try {
+      const res = await fetch("/api/pos/admin-pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restaurantId: restId, pin: clean }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.valid) {
+        return { valid: true };
+      }
+      if (res.status === 401 || res.status === 429) {
+        return { valid: false, error: json?.error || "Incorrect Admin PIN." };
+      }
+    } catch {}
+  }
+
+  const local = readAdminPinLocal(restId);
+  if (/^\d{4}$/.test(local) && local === clean) {
+    return { valid: true };
+  }
+  return { valid: false, error: "Incorrect Admin PIN. Try again." };
 }
 
 export async function fetchAdminPinFromCloud(supabase: any, restId: string): Promise<string> {
@@ -96,7 +151,9 @@ export async function fetchAdminPinFromCloud(supabase: any, restId: string): Pro
       .maybeSingle();
     const cloudPin = extractOwnerLockPin(data || { id: restId });
     if (cloudPin) {
-      saveAdminPinLocal(restId, cloudPin);
+      if (cloudPin !== "__HASHED__" || !local) {
+        saveAdminPinLocal(restId, cloudPin);
+      }
       return cloudPin;
     }
   } catch {}
@@ -112,8 +169,18 @@ export async function saveAdminPinCloudAndLocal(
   if (!/^\d{4}$/.test(clean)) {
     return { error: new Error("Admin PIN must be exactly 4 digits.") };
   }
+  // Cache locally for offline unlock fallback; store ONLY hashed PIN in Supabase cloud
   saveAdminPinLocal(restId, clean);
   unlockAdminPinSession(restId);
+  try {
+    const res = await fetch("/api/pos/admin-pin", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ restaurantId: restId, pin: clean }),
+    });
+    if (res.ok) return { error: null };
+  } catch {}
+
   const { error } = await patchRestaurantBgConfig(supabase, restId, {
     roleAccess: { ownerLockPin: clean, updatedAt: new Date().toISOString() },
   });

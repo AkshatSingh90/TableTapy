@@ -9,14 +9,17 @@ import { parseConfigFromRestaurant, calculateBillTaxes, DEFAULT_RESTAURANT_CONFI
 import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
 import {
   ensureRestaurantPosCredentials,
+  extractPosTerminalCredentials,
   formatInr,
   generateRandomFourDigitPin,
   generateRestaurantPosUid,
   isWeakPosPin,
+  loadOwnerRestaurants,
   loadRestaurantStaffRoster,
   loadRestaurantTables,
   resolveOwnerSessionAndRestaurant,
   saveRestaurantPosPin,
+  switchActiveOutlet,
 } from "@/utils/adminConfig";
 import { OrderAuditLogRow, readLocalAuditLogs } from "@/utils/auditLogger";
 import { extractOrderDiscount } from "@/utils/ownerIntelligence";
@@ -55,6 +58,7 @@ import {
   MessageCircle,
   Monitor,
   Package,
+  Plus,
   RefreshCw,
   Share2,
   ShieldAlert,
@@ -62,7 +66,7 @@ import {
   X,
 } from "lucide-react";
 
-type DetailTab = "FLOOR" | "AUDIT" | "ROI";
+type DetailTab = "FLOOR" | "AUDIT" | "ROI" | "OUTLETS";
 
 interface OrderItem {
   item?: { id?: string; name?: string; basePrice?: number };
@@ -144,6 +148,23 @@ export function OwnerAdminDashboard() {
   const [isShiftCloseOpen, setIsShiftCloseOpen] = useState(false);
   const [isDigestOpen, setIsDigestOpen] = useState(false);
   const [copiedDigest, setCopiedDigest] = useState(false);
+
+  // Multi-Outlet Summary State
+  const [ownerOutlets, setOwnerOutlets] = useState<any[]>([]);
+  const [allOutletsView, setAllOutletsView] = useState(false);
+  const [allOutletsStats, setAllOutletsStats] = useState<
+    Array<{
+      outlet: any;
+      uid: string;
+      pin: string;
+      settledSales: number;
+      settledCount: number;
+      openOrdersCount: number;
+      tablesCount: number;
+    }>
+  >([]);
+  const [loadingOutletsStats, setLoadingOutletsStats] = useState(false);
+  const [revealedBranchPins, setRevealedBranchPins] = useState<Record<string, boolean>>({});
 
   // Counter POS Terminal UID & 4-Digit Random PIN
   const [posTerminalUid, setPosTerminalUid] = useState("");
@@ -312,6 +333,11 @@ export function OwnerAdminDashboard() {
 
       setEmail(user.email || "");
 
+      const { outlets } = await loadOwnerRestaurants(supabase, user);
+      if (mounted) {
+        setOwnerOutlets(outlets);
+      }
+
       if (restaurantId) {
         await loadOperationalData(restaurantId, dateRange, true);
         if (!mounted) return;
@@ -395,7 +421,7 @@ export function OwnerAdminDashboard() {
       }
 
       const { error: updateError } = await supabase.auth.updateUser({
-        data: { restaurant_id: createdRow.id, slug: createdRow.slug },
+        data: { restaurant_id: createdRow.id, slug: createdRow.slug, restaurant_ids: [createdRow.id] },
       });
       if (updateError) throw new Error(updateError.message);
 
@@ -793,8 +819,259 @@ export function OwnerAdminDashboard() {
     `• Top Dish: ${topDishText}`,
   ].join("\n");
 
+  const loadAllOutletsOverview = async (outletsList: any[], selectedRange: DateRangeSelection) => {
+    if (!outletsList.length) return;
+    setLoadingOutletsStats(true);
+    try {
+      const ids = outletsList.map((o) => o.id);
+      const { start, end } = selectedRange;
+      const [{ data: multiOrders }, { data: multiOpen }, { data: multiTables }] = await Promise.all([
+        supabase
+          .from("orders")
+          .select("restaurant_id, total, status, payment_status, created_at")
+          .in("restaurant_id", ids)
+          .gte("created_at", start.toISOString())
+          .lte("created_at", end.toISOString()),
+        supabase
+          .from("orders")
+          .select("restaurant_id, table_no, status, payment_status")
+          .in("restaurant_id", ids)
+          .neq("payment_status", "PAID")
+          .neq("status", "CANCELLED"),
+        supabase.from("locations").select("id, restaurant_id").in("restaurant_id", ids),
+      ]);
+
+      const enriched = await Promise.all(
+        outletsList.map(async (out) => {
+          const creds = await ensureRestaurantPosCredentials(supabase, out);
+          const settled = ((multiOrders as any[]) || []).filter(
+            (o) => o.restaurant_id === out.id && o.status !== "CANCELLED" && o.payment_status === "PAID"
+          );
+          const settledSales = settled.reduce((s, o) => s + Number(o.total || 0), 0);
+          const openRows = ((multiOpen as any[]) || []).filter((o) => o.restaurant_id === out.id);
+          const tablesCount = ((multiTables as any[]) || []).filter((t) => t.restaurant_id === out.id).length;
+
+          return {
+            outlet: out,
+            uid: creds.uid,
+            pin: creds.pin,
+            settledSales,
+            settledCount: settled.length,
+            openOrdersCount: openRows.length,
+            tablesCount,
+          };
+        })
+      );
+      setAllOutletsStats(enriched);
+    } catch (err) {
+      console.warn("All-outlets overview load warning:", err);
+    } finally {
+      setLoadingOutletsStats(false);
+    }
+  };
+
   return (
     <div className="px-4 sm:px-7 py-6 max-w-7xl mx-auto space-y-5 pb-16">
+      {/* ── Multi-Outlet Command Toggle (Shown cleanly when owner has 2+ branches) ── */}
+      {ownerOutlets.length > 1 && (
+        <div className="bg-white border border-zinc-200/90 rounded-2xl p-3 px-4 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+            <button
+              type="button"
+              onClick={() => setAllOutletsView(false)}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                !allOutletsView ? "bg-white text-zinc-950 shadow-2xs" : "text-zinc-500 hover:text-zinc-900"
+              }`}
+            >
+              This Branch ({restaurantData?.name || "Active"})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAllOutletsView(true);
+                void loadAllOutletsOverview(ownerOutlets, dateRange);
+              }}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                allOutletsView ? "bg-white text-[#E46254] shadow-2xs" : "text-zinc-500 hover:text-zinc-900"
+              }`}
+            >
+              <Building size={13} />
+              <span>All {ownerOutlets.length} Outlets</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent("tabletapy_open_add_branch"))}
+            className="px-3 py-1.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-800 flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus size={13} className="text-[#E46254]" />
+            <span>Add Branch</span>
+          </button>
+        </div>
+      )}
+
+      {/* ── ALL-OUTLETS CONSOLIDATED OVERVIEW ── */}
+      {allOutletsView && ownerOutlets.length > 1 ? (
+        <div className="space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <DateRangePicker
+              value={dateRange}
+              onChange={(next) => {
+                setDateRange(next);
+                void loadAllOutletsOverview(ownerOutlets, next);
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => void loadAllOutletsOverview(ownerOutlets, dateRange)}
+              disabled={loadingOutletsStats}
+              className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-700 flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+            >
+              <RefreshCw size={13.5} className={loadingOutletsStats ? "animate-spin" : ""} />
+              <span>Refresh All Branches</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="bg-white rounded-2xl border border-zinc-200/80 p-4 shadow-2xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                Combined Sales ({dateRange.label})
+              </span>
+              <p className="text-2xl font-black text-zinc-950 mt-1 tabular-nums">
+                {formatInr(allOutletsStats.reduce((s, r) => s + r.settledSales, 0))}
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-zinc-200/80 p-4 shadow-2xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                Settled Bills
+              </span>
+              <p className="text-2xl font-black text-zinc-950 mt-1 tabular-nums">
+                {allOutletsStats.reduce((s, r) => s + r.settledCount, 0)}
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-zinc-200/80 p-4 shadow-2xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                Live Open Orders
+              </span>
+              <p className="text-2xl font-black text-zinc-950 mt-1 tabular-nums">
+                {allOutletsStats.reduce((s, r) => s + r.openOrdersCount, 0)}
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-zinc-200/80 p-4 shadow-2xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                Active Branches
+              </span>
+              <p className="text-2xl font-black text-zinc-950 mt-1 tabular-nums">
+                {ownerOutlets.length}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {allOutletsStats.map((row) => {
+              const showPin = Boolean(revealedBranchPins[row.outlet.id]);
+              const isCurrent = row.outlet.id === restaurantData?.id;
+              return (
+                <div
+                  key={row.outlet.id}
+                  className={`bg-white rounded-2xl border p-5 space-y-4 shadow-2xs ${
+                    isCurrent ? "border-[#E46254]/45" : "border-zinc-200/90"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-[15px] font-bold text-zinc-950 truncate">
+                          {row.outlet.name}
+                        </h3>
+                        {isCurrent && (
+                          <span className="px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#C85346] text-[10px] font-bold">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11.5px] font-mono text-zinc-400 truncate mt-0.5">
+                        {row.outlet.slug}.tabletapy.online · {row.tablesCount} tables
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-[17px] font-black text-zinc-950 tabular-nums">
+                        {formatInr(row.settledSales)}
+                      </p>
+                      <p className="text-[11px] text-zinc-500">
+                        {row.settledCount} bills · {row.openOrdersCount} live
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Branch POS Credentials */}
+                  <div className="grid grid-cols-2 gap-2.5 p-3 rounded-xl bg-[#FCFBFA] border border-zinc-200/80">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 block">
+                        POS Terminal ID
+                      </span>
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="font-mono font-black text-xs text-zinc-900">
+                          {row.uid}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => navigator.clipboard?.writeText(row.uid)}
+                          className="p-1 rounded hover:bg-zinc-200/70 text-zinc-500 cursor-pointer"
+                          title="Copy Terminal ID"
+                        >
+                          <Copy size={11.5} />
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 block">
+                        Branch POS PIN
+                      </span>
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="font-mono font-black text-xs text-zinc-900 tracking-widest">
+                          {showPin ? row.pin : "••••"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedBranchPins((p) => ({ ...p, [row.outlet.id]: !p[row.outlet.id] }))
+                          }
+                          className="p-1 rounded hover:bg-zinc-200/70 text-zinc-500 cursor-pointer"
+                          title={showPin ? "Hide PIN" : "Show PIN"}
+                        >
+                          {showPin ? <EyeOff size={11.5} /> : <Eye size={11.5} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => navigator.clipboard?.writeText(row.pin)}
+                          className="p-1 rounded hover:bg-zinc-200/70 text-zinc-500 cursor-pointer"
+                          title="Copy PIN"
+                        >
+                          <Copy size={11.5} />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await switchActiveOutlet(supabase, row.outlet);
+                      window.location.reload();
+                    }}
+                    className="w-full py-2.5 rounded-xl bg-zinc-900 hover:bg-black text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Manage {row.outlet.name} →
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <>
       {/* ── Top Date & Action Controls ─────────────────────────────── */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -1843,6 +2120,8 @@ export function OwnerAdminDashboard() {
             loadShiftHistory(supabase, restaurantData.id, 7).then((h) => setShiftHistory(h)).catch(() => {});
           }}
         />
+      )}
+        </>
       )}
     </div>
   );

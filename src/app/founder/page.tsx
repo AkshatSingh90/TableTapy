@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import { evaluateRestaurantAccount, isFounderEmail } from "@/utils/accountGate";
+import { patchRestaurantBgConfig } from "@/utils/adminConfig";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -132,17 +133,12 @@ export default function FounderConsolePage() {
           ? "14-Day Free Trial"
           : rest.subscription_plan || existingBg?.saasAccount?.plan || "Paused";
 
-      const nextBg = {
-        ...existingBg,
-        saasAccount: {
-          status: nextStatus,
-          plan,
-          trialEndsAt: nextTrialEndsAt,
-          reason,
-        },
+      const nextSaasAccount = {
+        status: nextStatus,
+        plan,
+        trialEndsAt: nextTrialEndsAt,
+        reason,
       };
-
-      // First try updating top-level columns + bg_image together
       const { error: colErr } = await supabase
         .from("restaurants")
         .update({
@@ -150,18 +146,14 @@ export default function FounderConsolePage() {
           trial_ends_at: nextTrialEndsAt,
           blocked_reason: reason || null,
           subscription_plan: plan,
-          bg_image: JSON.stringify(nextBg),
         })
         .eq("id", rest.id);
 
-      if (colErr) {
-        // Fallback if optional SaaS columns haven't been added via SQL yet
-        const { error: fallbackErr } = await supabase
-          .from("restaurants")
-          .update({ bg_image: JSON.stringify(nextBg) })
-          .eq("id", rest.id);
-        if (fallbackErr) throw fallbackErr;
-      }
+      const { error: bgErr, mergedConfig } = await patchRestaurantBgConfig(supabase, rest.id, {
+        saasAccount: nextSaasAccount,
+      });
+      if (colErr && bgErr) throw bgErr;
+      const nextBg = mergedConfig;
 
       setRestaurants((prev) =>
         prev.map((r) =>

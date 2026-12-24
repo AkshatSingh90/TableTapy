@@ -99,6 +99,7 @@ export function extractVariantsFromDescription(
 
   // Clean description of system tags
   const cleanDescription = rawDescription
+    .replace(/\[META_B64:[^\]]+\]\s*/gi, "")
     .replace(/\[VARIANTS_B64:[^\]]+\]\s*/gi, "")
     .replace(/\[VARIANTS:[^\]]+\]\s*/gi, "")
     .replace(/\[IMG:[^\]]+\]\s*/gi, "")

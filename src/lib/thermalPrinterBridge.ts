@@ -7,6 +7,9 @@
  * 3. Multi-Station Printing: Intelligently routes Customer Bills, Takeaway Tokens, and Category-specific Kitchen KOTs (e.g. Bar, Hot Kitchen, Dessert) to multiple printers in parallel!
  */
 
+import { buildEscposByteArray, buildPlainTextSlip } from './escposBuilder';
+import { patchRestaurantBgConfig } from '@/utils/adminConfig';
+
 export interface ThermalPrintChitData {
   restaurantName?: string;
   restaurantAddress?: string;
@@ -39,6 +42,15 @@ export interface ThermalPrintChitData {
   cgst?: number;
   sgst?: number;
   totalGst?: number;
+  roundOff?: number;
+  taxableValue?: number;
+  cgstRate?: number;
+  sgstRate?: number;
+  isComposition?: boolean;
+  isInclusive?: boolean;
+  sacCode?: string;
+  b2bGstin?: string;
+  b2bCompany?: string;
   grandTotal?: number;
   paymentMode?: string;
   amountReceived?: number;
@@ -50,16 +62,115 @@ export interface ThermalPrintChitData {
 export interface PrinterDevice {
   id: string;
   name: string; // e.g. "Counter Billing", "Main Kitchen KOT", "Bar Counter"
-  type: 'USB' | 'NETWORK';
+  type: 'USB' | 'NETWORK' | 'BLUETOOTH';
   windowsPrinterName?: string;
   ip?: string;
   port?: number;
+  bluetoothName?: string;
   roles: Array<'BILL' | 'KOT' | 'TOKEN'>;
   categories?: string[]; // e.g. ['Drinks', 'Beverages']. Empty or ['ALL'] means all items.
   paperWidth?: '80MM' | '58MM';
   enabled: boolean;
   isDefaultBill?: boolean;
   isDefaultKot?: boolean;
+  gdiMode?: boolean; // Forces Windows GDI text printing for budget non-RAW USB printers
+}
+
+const PRINT_BRIDGE_URL_KEY = 'tabletapy_local_print_bridge_url';
+
+export function getLocalPrintBridgeUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (localStorage.getItem(PRINT_BRIDGE_URL_KEY) || '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function setLocalPrintBridgeUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = (url || '').trim().replace(/\/+$/, '');
+    if (!clean) localStorage.removeItem(PRINT_BRIDGE_URL_KEY);
+    else localStorage.setItem(PRINT_BRIDGE_URL_KEY, clean);
+  } catch {}
+}
+
+// Active Web Bluetooth GATT characteristic cache for Chrome / Android mobile thermal printing
+const bluetoothCharCache = new Map<string, any>();
+
+export async function pairBluetoothThermalPrinter(): Promise<{
+  success: boolean;
+  deviceName?: string;
+  error?: string;
+}> {
+  if (typeof navigator === 'undefined' || !(navigator as any).bluetooth) {
+    return {
+      success: false,
+      error: 'Web Bluetooth requires Chrome/Edge on HTTPS or localhost (not supported in Safari/iOS).',
+    };
+  }
+  try {
+    const bt = (navigator as any).bluetooth;
+    const commonServices = [
+      '000018f0-0000-1000-8000-00805f9b34fb',
+      '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+      'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+      '0000ff00-0000-1000-8000-00805f9b34fb',
+    ];
+    const device = await bt.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: commonServices,
+    });
+    const server = await device.gatt.connect();
+    const services = await server.getPrimaryServices();
+    for (const svc of services) {
+      const chars = await svc.getCharacteristics();
+      const writable = chars.find(
+        (c: any) => c.properties?.write || c.properties?.writeWithoutResponse
+      );
+      if (writable) {
+        const label = device.name || 'Bluetooth Thermal Printer';
+        bluetoothCharCache.set(label.toLowerCase(), writable);
+        return { success: true, deviceName: label };
+      }
+    }
+    return { success: false, error: 'Paired Bluetooth device has no writable thermal print channel.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Bluetooth pairing cancelled.' };
+  }
+}
+
+async function printEscposViaBluetooth(
+  deviceLabel: string,
+  bytes: number[],
+  copies: number
+): Promise<{ success: boolean; error?: string }> {
+  const key = (deviceLabel || 'bluetooth').toLowerCase();
+  const char = bluetoothCharCache.get(key) || Array.from(bluetoothCharCache.values())[0];
+  if (!char) {
+    return {
+      success: false,
+      error: `Bluetooth printer "${deviceLabel}" needs pairing in Settings -> Re-Pair Bluetooth before printing.`,
+    };
+  }
+  try {
+    const chunkSize = 180;
+    for (let c = 0; c < Math.max(1, copies); c++) {
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        const chunk = new Uint8Array(bytes.slice(i, i + chunkSize));
+        if (char.properties?.writeWithoutResponse && typeof char.writeValueWithoutResponse === 'function') {
+          await char.writeValueWithoutResponse(chunk);
+        } else {
+          await char.writeValue(chunk);
+        }
+      }
+    }
+    return { success: true };
+  } catch (err: any) {
+    bluetoothCharCache.delete(key);
+    return { success: false, error: err?.message || 'Bluetooth print write failed.' };
+  }
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs: number = 4000): Promise<Response> {
@@ -158,10 +269,14 @@ export async function getInstalledPrinters(): Promise<string[]> {
     }
   }
 
-  // 2. Query local Next.js hardware host API
+  // 2. Query local Next.js hardware host API (or configured Local Print Bridge URL on LAN)
   if (typeof window !== 'undefined') {
+    const bridgeBase = getLocalPrintBridgeUrl();
+    const printersUrl = bridgeBase
+      ? `${bridgeBase}/api/hardware/printers?_t=${Date.now()}`
+      : `/api/hardware/printers?_t=${Date.now()}`;
     try {
-      const res = await fetchWithTimeout(`/api/hardware/printers?_t=${Date.now()}`, {
+      const res = await fetchWithTimeout(printersUrl, {
         cache: 'no-store',
         headers: { 'Cache-Control': 'no-cache' }
       }, 3000);
@@ -250,10 +365,11 @@ export function getStoredPrinterDevices(): PrinterDevice[] {
 /**
  * Save the complete list of configured printer devices to local storage and dispatch events.
  */
-export function saveStoredPrinterDevices(devices: PrinterDevice[]): void {
+export function saveStoredPrinterDevices(devices: PrinterDevice[], updatedAtIso?: string): void {
   if (typeof window === 'undefined') return;
   try {
     localStorage.setItem('tabletapy_printer_devices', JSON.stringify(devices));
+    localStorage.setItem('tabletapy_printer_devices_updated_at', updatedAtIso || new Date().toISOString());
 
     // Also sync backwards to legacy storage keys so older components stay 100% functional
     const billDev = devices.find(d => d.roles.includes('BILL') && d.enabled) || devices[0];
@@ -273,6 +389,78 @@ export function saveStoredPrinterDevices(devices: PrinterDevice[]): void {
   } catch (err) {
     console.error('[Thermal Bridge] Failed to save printer devices:', err);
   }
+}
+
+export async function savePrinterDevicesToCloud(
+  supabase: any,
+  restaurantId: string,
+  devices: PrinterDevice[]
+): Promise<string> {
+  const updatedAt = new Date().toISOString();
+  saveStoredPrinterDevices(devices, updatedAt);
+  if (!supabase || !restaurantId) return updatedAt;
+  try {
+    await patchRestaurantBgConfig(supabase, restaurantId, {
+      printerSettings: {
+        printerDevices: devices,
+        printerDevicesUpdatedAt: updatedAt,
+      },
+    });
+  } catch (err) {
+    console.warn('[Thermal Bridge] Cloud printer sync save warning:', err);
+  }
+  return updatedAt;
+}
+
+export async function syncPrinterDevicesFromCloud(
+  supabase: any,
+  restaurantId: string
+): Promise<PrinterDevice[]> {
+  if (typeof window === 'undefined') return [];
+  const localRaw = localStorage.getItem('tabletapy_printer_devices');
+  const localDevices: PrinterDevice[] = (() => {
+    try {
+      const parsed = localRaw ? JSON.parse(localRaw) : null;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  if (!supabase || !restaurantId) return localDevices;
+
+  try {
+    const { data } = await supabase
+      .from('restaurants')
+      .select('bg_image')
+      .eq('id', restaurantId)
+      .maybeSingle();
+
+    if (data?.bg_image) {
+      const parsedBg = typeof data.bg_image === 'string' ? JSON.parse(data.bg_image) : data.bg_image;
+      const cloudDevices = parsedBg?.printerSettings?.printerDevices;
+      const cloudUpdatedAt = String(parsedBg?.printerSettings?.printerDevicesUpdatedAt || '');
+      const localUpdatedAt = localStorage.getItem('tabletapy_printer_devices_updated_at') || '';
+
+      if (Array.isArray(cloudDevices) && cloudDevices.length > 0) {
+        const cloudIsNewer =
+          !localRaw ||
+          localDevices.length === 0 ||
+          (cloudUpdatedAt && (!localUpdatedAt || cloudUpdatedAt > localUpdatedAt));
+
+        if (cloudIsNewer) {
+          saveStoredPrinterDevices(cloudDevices, cloudUpdatedAt || new Date().toISOString());
+          return cloudDevices;
+        }
+      } else if (localDevices.length > 0) {
+        await savePrinterDevicesToCloud(supabase, restaurantId, localDevices);
+      }
+    }
+  } catch (err) {
+    console.warn('[Thermal Bridge] Could not hydrate printer devices from Supabase:', err);
+  }
+
+  return localDevices.length > 0 ? localDevices : getStoredPrinterDevices();
 }
 
 /**
@@ -435,7 +623,119 @@ export function hasConfiguredKotPrinter(): boolean {
 }
 
 /**
- * Low-level single device print execution (automatically serialized per physical endpoint).
+ * Low-level single device print attempt (uses unified escposBuilder.ts for both Tauri & Web API).
+ */
+async function attemptPrintOnce(
+  payloadChit: ThermalPrintChitData,
+  device: PrinterDevice,
+  totalCopies: number
+): Promise<{ success: boolean; error?: string; transient?: boolean }> {
+  const plainText = buildPlainTextSlip(payloadChit);
+
+  // 0. Direct Web Bluetooth Mobile / Tablet Printing
+  if (device.type === 'BLUETOOTH') {
+    const rawBytes = buildEscposByteArray(payloadChit);
+    const btRes = await printEscposViaBluetooth(
+      device.bluetoothName || device.name || 'Bluetooth Printer',
+      rawBytes,
+      totalCopies
+    );
+    return { ...btRes, transient: false };
+  }
+
+  // 1. Native Desktop Tauri Engine (unless device explicitly forces GDI budget printer mode)
+  if (isTauriEnvironment() && !(device.type === 'USB' && device.gdiMode)) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const rawBytes = buildEscposByteArray(payloadChit);
+
+      if (device.type === 'NETWORK') {
+        const ip = (device.ip || '127.0.0.1').trim();
+        const port = device.port || 9100;
+        await invoke('print_network_escpos', {
+          ip,
+          port,
+          data: rawBytes,
+          copies: totalCopies,
+        });
+        return { success: true };
+      } else {
+        await invoke('print_raw_escpos', {
+          printerName: device.windowsPrinterName || '',
+          data: rawBytes,
+          copies: totalCopies,
+        });
+        return { success: true };
+      }
+    } catch (err: any) {
+      const msg = typeof err === 'string' ? err : err?.message || '';
+      console.warn(`[Thermal Bridge] Tauri print error for "${device.name}":`, msg || err);
+
+      // If USB RAW spooler rejected (budget GDI printer), fall through to local API GDI fallback
+      const isSpoolerRawReject =
+        device.type === 'USB' &&
+        (msg.includes('WritePrinter') || msg.includes('StartDocPrinter') || msg.includes('rejected RAW'));
+
+      if (
+        !isSpoolerRawReject &&
+        msg &&
+        (msg.includes('printer') ||
+          msg.includes('winspool') ||
+          msg.includes('resolve') ||
+          msg.includes('reach') ||
+          msg.includes('timed out'))
+      ) {
+        return { success: false, error: msg, transient: true };
+      }
+    }
+  }
+
+  // 2. Next.js Localhost Hardware API (or configured Local Print Bridge URL from cloud browser)
+  try {
+    const bridgeBase = getLocalPrintBridgeUrl();
+    const printEndpoint = bridgeBase ? `${bridgeBase}/api/hardware/print` : '/api/hardware/print';
+    const networkConfig =
+      device.type === 'NETWORK'
+        ? { ip: (device.ip || '127.0.0.1').trim(), port: device.port || 9100 }
+        : undefined;
+
+    const res = await fetchWithTimeout(
+      printEndpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chit: payloadChit,
+          plainText,
+          gdiMode: Boolean(device.type === 'USB' && device.gdiMode),
+          printerName: device.windowsPrinterName || '',
+          network: networkConfig,
+          copies: totalCopies,
+        }),
+      },
+      5500
+    );
+
+    const data = await res.json();
+    if (data.success) {
+      return { success: true };
+    }
+    return {
+      success: false,
+      error: data.error || `Failed printing to ${device.name}`,
+      transient: res.status >= 500,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || `Print dispatch failed for ${device.name}`,
+      transient: true,
+    };
+  }
+}
+
+/**
+ * Low-level single device print execution (serialized per physical endpoint, with 1x transient retry).
  */
 export async function executePrintToDevice(
   chit: ThermalPrintChitData,
@@ -462,72 +762,180 @@ export async function executePrintToDevice(
       };
     }
 
-    // 1. Native Desktop Tauri Engine
-    if (isTauriEnvironment()) {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        if (device.type === 'NETWORK') {
-          const ip = (device.ip || '127.0.0.1').trim();
-          const port = device.port || 9100;
-          await invoke('print_network_receipt', {
-            ip,
-            port,
-            chitJson: JSON.stringify(payloadChit),
-            copies: totalCopies
-          });
-          return { success: true };
-        } else {
-          await invoke('print_receipt', {
-            printerName: device.windowsPrinterName || '',
-            chitJson: JSON.stringify(payloadChit),
-            copies: totalCopies
-          });
-          return { success: true };
-        }
-      } catch (err: any) {
-        const msg = typeof err === 'string' ? err : err?.message || '';
-        console.warn(`[Thermal Bridge] Tauri print error for "${device.name}":`, msg || err);
-        // If Rust actually ran and reported a hardware/network error, return immediately instead of double-waiting on API
-        if (
-          msg &&
-          (msg.includes('printer') ||
-            msg.includes('winspool') ||
-            msg.includes('WritePrinter') ||
-            msg.includes('StartDocPrinter') ||
-            msg.includes('resolve') ||
-            msg.includes('reach'))
-        ) {
-          return { success: false, error: msg };
-        }
-      }
+    const first = await attemptPrintOnce(payloadChit, device, totalCopies);
+    if (first.success) return { success: true };
+
+    // Immediate 1x retry after 300ms for Wi-Fi/LAN packet blips or brief spooler contention
+    if (first.transient !== false) {
+      await new Promise((r) => setTimeout(r, 300));
+      const second = await attemptPrintOnce(payloadChit, device, totalCopies);
+      if (second.success) return { success: true };
+      return { success: false, error: second.error || first.error };
     }
 
-    // 2. Next.js Localhost Hardware API (Browser mode or Tauri IPC fallback)
-    try {
-      const networkConfig = device.type === 'NETWORK'
-        ? { ip: (device.ip || '127.0.0.1').trim(), port: device.port || 9100 }
-        : undefined;
-
-      const res = await fetchWithTimeout('/api/hardware/print', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chit: payloadChit,
-          printerName: device.windowsPrinterName || '',
-          network: networkConfig,
-          copies: totalCopies
-        })
-      }, 4500);
-
-      const data = await res.json();
-      if (data.success) {
-        return { success: true };
-      }
-      return { success: false, error: data.error || `Failed printing to ${device.name}` };
-    } catch (err: any) {
-      return { success: false, error: err?.message || `Print dispatch failed for ${device.name}` };
-    }
+    return { success: false, error: first.error };
   });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PERSISTENT PRINT-RETRY QUEUE (Survives Page Reloads & Wi-Fi Printer Reboots)
+// ─────────────────────────────────────────────────────────────────────────────
+const PENDING_PRINT_QUEUE_KEY = 'tabletapy_pending_print_jobs';
+const MAX_PENDING_PRINT_JOBS = 25;
+const MAX_PRINT_JOB_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+export interface PendingPrintJob {
+  id: string;
+  chit: ThermalPrintChitData;
+  device: PrinterDevice;
+  copies: number;
+  attempts: number;
+  maxAttempts: number;
+  lastError: string;
+  createdAt: number;
+  nextRetryAt: number;
+}
+
+function writePendingPrintJobs(jobs: PendingPrintJob[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(PENDING_PRINT_QUEUE_KEY, JSON.stringify(jobs.slice(0, MAX_PENDING_PRINT_JOBS)));
+    window.dispatchEvent(
+      new CustomEvent('tabletapy_print_queue_updated', {
+        detail: { count: jobs.length, jobs },
+      })
+    );
+  } catch {}
+}
+
+export function getPendingPrintJobs(): PendingPrintJob[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(PENDING_PRINT_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter(
+      (j: any) => j && j.chit && j.device && now - Number(j.createdAt || 0) < MAX_PRINT_JOB_AGE_MS
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function removePendingPrintJob(jobId: string): void {
+  const remaining = getPendingPrintJobs().filter((j) => j.id !== jobId);
+  writePendingPrintJobs(remaining);
+}
+
+export function clearPendingPrintJobs(): void {
+  writePendingPrintJobs([]);
+}
+
+export function enqueuePendingPrintJob(
+  chit: ThermalPrintChitData,
+  device: PrinterDevice,
+  copies: number,
+  lastError: string
+): void {
+  if (typeof window === 'undefined') return;
+  if (device.type === 'USB' && isVirtualWindowsPrinter(device.windowsPrinterName)) return;
+
+  const current = getPendingPrintJobs();
+  const signature = `${device.id}|${chit.type}|${chit.tableName || ''}|${chit.orderNumber || ''}|${(chit.items || []).length}`;
+  const duplicate = current.some(
+    (j) =>
+      `${j.device.id}|${j.chit.type}|${j.chit.tableName || ''}|${j.chit.orderNumber || ''}|${(j.chit.items || []).length}` === signature &&
+      Date.now() - j.createdAt < 5000
+  );
+  if (duplicate) return;
+
+  const job: PendingPrintJob = {
+    id: `pq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    chit,
+    device,
+    copies: Math.min(5, Math.max(1, copies || 1)),
+    attempts: 1,
+    maxAttempts: 6,
+    lastError,
+    createdAt: Date.now(),
+    nextRetryAt: Date.now() + 12000,
+  };
+  writePendingPrintJobs([job, ...current]);
+}
+
+let isDrainingPrintQueue = false;
+let printQueueListenersAttached = false;
+let printQueueInterval: any = null;
+
+export async function drainPendingPrintJobs(forceAll: boolean = false): Promise<{ printed: number; remaining: number }> {
+  if (typeof window === 'undefined' || isDrainingPrintQueue) {
+    return { printed: 0, remaining: getPendingPrintJobs().length };
+  }
+  const jobs = getPendingPrintJobs();
+  if (jobs.length === 0) return { printed: 0, remaining: 0 };
+
+  isDrainingPrintQueue = true;
+  let printed = 0;
+  const nextJobs: PendingPrintJob[] = [];
+  const now = Date.now();
+
+  try {
+    for (const job of jobs) {
+      if (!forceAll && job.nextRetryAt > now) {
+        nextJobs.push(job);
+        continue;
+      }
+
+      const res = await executePrintToDevice(job.chit, job.device, job.copies);
+      if (res.success) {
+        printed++;
+        continue;
+      }
+
+      const nextAttempts = (job.attempts || 1) + 1;
+      if (nextAttempts < (job.maxAttempts || 6)) {
+        nextJobs.push({
+          ...job,
+          attempts: nextAttempts,
+          lastError: res.error || job.lastError,
+          nextRetryAt: Date.now() + nextAttempts * 15000,
+        });
+      }
+    }
+    writePendingPrintJobs(nextJobs);
+    return { printed, remaining: nextJobs.length };
+  } finally {
+    isDrainingPrintQueue = false;
+  }
+}
+
+export function startPrintQueueAutoDrain(): () => void {
+  if (typeof window === 'undefined') return () => {};
+  if (printQueueListenersAttached) return () => {};
+  printQueueListenersAttached = true;
+
+  const trigger = () => {
+    if (getPendingPrintJobs().length > 0) {
+      void drainPendingPrintJobs(false);
+    }
+  };
+
+  window.addEventListener('online', trigger);
+  window.addEventListener('focus', trigger);
+  printQueueInterval = setInterval(trigger, 15000);
+  setTimeout(trigger, 2000);
+
+  return () => {
+    window.removeEventListener('online', trigger);
+    window.removeEventListener('focus', trigger);
+    if (printQueueInterval) {
+      clearInterval(printQueueInterval);
+      printQueueInterval = null;
+    }
+    printQueueListenersAttached = false;
+  };
 }
 
 /**
@@ -645,7 +1053,13 @@ export async function printThermalChit(
       }
 
       const results = await Promise.allSettled(
-        targetDevices.map(dev => executePrintToDevice(chit, dev, totalCopies))
+        targetDevices.map(async (dev) => {
+          const res = await executePrintToDevice(chit, dev, totalCopies);
+          if (!res.success) {
+            enqueuePendingPrintJob(chit, dev, totalCopies, res.error || 'Printer unreachable');
+          }
+          return res;
+        })
       );
 
       const hasSuccess = results.some(r => r.status === 'fulfilled' && r.value.success);
@@ -674,7 +1088,13 @@ export async function printThermalChit(
     // Case A: Single KOT printer or no category splitting configured -> print unified KOT
     if (!hasCategoryFiltering || kotDevices.length === 1) {
       const results = await Promise.allSettled(
-        kotDevices.map(dev => executePrintToDevice(chit, dev, 1))
+        kotDevices.map(async (dev) => {
+          const res = await executePrintToDevice(chit, dev, 1);
+          if (!res.success) {
+            enqueuePendingPrintJob(chit, dev, 1, res.error || 'Kitchen KOT printer unreachable');
+          }
+          return res;
+        })
       );
       const hasSuccess = results.some(r => r.status === 'fulfilled' && r.value.success);
       if (hasSuccess) {
@@ -746,6 +1166,14 @@ export async function printThermalChit(
           title: `*** REROUTED: ${device.name.toUpperCase()} (OFFLINE) ***`
         };
         const fallbackRes = await executePrintToDevice(fallbackChit, primaryKotDevice, 1);
+        if (!fallbackRes.success) {
+          enqueuePendingPrintJob(
+            fallbackChit,
+            primaryKotDevice,
+            1,
+            fallbackRes.error || `${device.name} & failover offline`
+          );
+        }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('tabletapy_print_failed', {
             detail: {

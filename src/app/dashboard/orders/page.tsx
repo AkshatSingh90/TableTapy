@@ -21,6 +21,7 @@ import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
 import { getStoredRestaurantConfig } from "@/utils/tax";
+import { fetchAllSettledOrders, persistImmutableInvoice } from "@/utils/invoiceLedger";
 
 interface OrderItem {
   item: { id: string; name: string; basePrice?: number; category?: string; isVeg?: boolean; notes?: string };
@@ -1599,8 +1600,8 @@ export default function LiveOrdersPage() {
         if (ri?.name) setRestaurantName(ri.name);
 
         try {
-          const { data } = await supabase.from('orders').select('*').eq('restaurant_id', restId).order('created_at', { ascending: false }).limit(150);
-          if (data) {
+          const data = await fetchAllSettledOrders(supabase, restId, 1000);
+          if (data && data.length > 0) {
             setOrders(data as Order[]);
             ordersRef.current = data as Order[];
             LocalSqliteStore.syncActiveOrders(restId, data as any, true).catch(() => {});
@@ -1692,8 +1693,8 @@ export default function LiveOrdersPage() {
         const syncOwnerOrders = async () => {
           if (!restIdLocal) return;
           try {
-            const { data } = await supabase.from('orders').select('*').eq('restaurant_id', restIdLocal).order('created_at', { ascending: false }).limit(150);
-            if (data) {
+            const data = await fetchAllSettledOrders(supabase, restIdLocal, 1000);
+            if (data && data.length > 0) {
               setOrders(data as Order[]);
               ordersRef.current = data as Order[];
               LocalSqliteStore.syncActiveOrders(restIdLocal, data as any, true).catch(() => {});
@@ -1739,8 +1740,8 @@ export default function LiveOrdersPage() {
     if (!restaurantId) return;
     setLoading(true);
     try {
-      const { data } = await supabase.from('orders').select('*').eq('restaurant_id', restaurantId).order('created_at', { ascending: false }).limit(150);
-      if (data) {
+      const data = await fetchAllSettledOrders(supabase, restaurantId, 1000);
+      if (data && data.length > 0) {
         setOrders(data as Order[]);
         ordersRef.current = data as Order[];
         LocalSqliteStore.syncActiveOrders(restaurantId, data as any, true).catch(() => {});
@@ -2426,6 +2427,23 @@ export default function LiveOrdersPage() {
           const nextNote = [leadRound.note, `[Discount: ₹${discountAmount.toFixed(0)}]`].filter(Boolean).join(" ").trim();
           const nextTotal = Math.max(0, Number(leadRound.total || 0) - discountAmount);
           await supabase.from('orders').update({ note: nextNote, total: nextTotal }).eq('id', leadRound.id);
+        }
+
+        if (restaurantId) {
+          const settledItems = session.rounds.flatMap((r: any) => (Array.isArray(r.items_json) ? r.items_json : []));
+          void persistImmutableInvoice({
+            supabase,
+            restaurantId,
+            orderId: validIds[0],
+            tableNo: session.table_no,
+            channel: "DINE_IN",
+            customerName: session.customer_name || "Dine-in Guest",
+            customerPhone: session.customer_phone || "",
+            paymentMethod: "COUNTER",
+            items: settledItems,
+            discountAmount,
+            settings: getStoredRestaurantConfig(restaurantId).taxSettings,
+          });
         }
       }
       if (discountAmount > 0 && restaurantId) {

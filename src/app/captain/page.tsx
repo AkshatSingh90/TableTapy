@@ -28,6 +28,8 @@ import { evaluateRestaurantAccount } from "@/utils/accountGate";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
 import { buildTaggedDescription, extractDishImageUrl, getDefaultVariantsConfig } from "@/utils/menuItemVariants";
 import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
+import { persistImmutableInvoice } from "@/utils/invoiceLedger";
+import { extractCatalogMeta, isItemActiveForDaypart } from "@/utils/menuCatalogMeta";
 
 interface StaffMember {
   id: string;
@@ -571,7 +573,9 @@ export default function CaptainAppPage() {
         .order('name');
 
       if (scopedMenu) {
-        setMenuItems(scopedMenu);
+        setMenuItems(
+          scopedMenu.filter((d: any) => isItemActiveForDaypart(extractCatalogMeta(d).meta.dayparts))
+        );
       }
 
       // 4. Real-time Subscription for Kitchen, Tables, Menu & Locations status updates
@@ -1762,6 +1766,24 @@ export default function CaptainAppPage() {
 
       if (updateErr) {
         throw updateErr;
+      }
+
+      if (restaurant?.id) {
+        const allSettledItems = (matchedOrders.length > 0 ? matchedOrders : [order]).flatMap((o: any) =>
+          Array.isArray(o.items_json) ? o.items_json : []
+        );
+        void persistImmutableInvoice({
+          supabase,
+          restaurantId: restaurant.id,
+          orderId: targetIds[0],
+          tableNo: tableName,
+          channel: "DINE_IN",
+          customerName: order.customer_name || "Dine-in Guest",
+          customerPhone: order.customer_phone || "",
+          paymentMethod: paymentMethodVal,
+          items: allSettledItems,
+          settings: restaurantConfig.taxSettings,
+        });
       }
 
       // Attach non-blocking internal settlement attribution on the primary order note

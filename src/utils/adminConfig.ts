@@ -1,4 +1,8 @@
 import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
+import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
+
+export const ADMIN_OUTLET_CHANGED_EVENT = "tabletapy_admin_outlet_changed";
+export const ADMIN_SCOPE_STORAGE_KEY = "tabletapy_admin_scope";
 
 export function formatInr(amount: number): string {
   return `₹${Math.round(amount || 0).toLocaleString("en-IN")}`;
@@ -27,6 +31,225 @@ export function formatRestaurantCode(restId: string, bgPattern?: string | null):
     hash = Math.floor(hash / chars.length) ^ (i * 7);
   }
   return code;
+}
+
+export function getOwnerOutletIdsFromUser(user: any): string[] {
+  const ids: string[] = [];
+  const rawList = user?.user_metadata?.restaurant_ids;
+  if (Array.isArray(rawList)) {
+    for (const id of rawList) {
+      const clean = String(id || "").trim();
+      if (clean && !ids.includes(clean)) ids.push(clean);
+    }
+  }
+  const primary = String(user?.user_metadata?.restaurant_id || "").trim();
+  if (primary && !ids.includes(primary)) {
+    ids.unshift(primary);
+  }
+  return ids;
+}
+
+export async function loadOwnerRestaurants(
+  supabase: any,
+  userOverride?: any
+): Promise<{ user: any | null; outlets: any[]; activeOutletId: string }> {
+  let activeUser = userOverride || null;
+  if (!activeUser) {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      activeUser = sessionData?.session?.user || null;
+    } catch {}
+    if (!activeUser && typeof navigator !== "undefined" && navigator.onLine) {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        activeUser = user || null;
+      } catch {}
+    }
+  }
+
+  const ids = getOwnerOutletIdsFromUser(activeUser);
+  if (typeof window !== "undefined") {
+    const adminLocal = localStorage.getItem("tabletapy_admin_rest_id");
+    if (adminLocal && !ids.includes(adminLocal) && ids.length === 0) {
+      ids.push(adminLocal);
+    }
+  }
+
+  if (ids.length === 0) {
+    return { user: activeUser, outlets: [], activeOutletId: "" };
+  }
+
+  const { data: rows } = await supabase
+    .from("restaurants")
+    .select("*")
+    .in("id", ids)
+    .order("created_at", { ascending: true });
+
+  const outlets = Array.isArray(rows) ? rows : [];
+  const primaryId = String(activeUser?.user_metadata?.restaurant_id || "");
+  const activeOutletId =
+    outlets.find((o: any) => o.id === primaryId)?.id || outlets[0]?.id || ids[0] || "";
+
+  // Ensure multi-outlet array is persisted cleanly on auth user_metadata for cross-device access
+  if (activeUser && outlets.length > 0) {
+    const existingArr = Array.isArray(activeUser.user_metadata?.restaurant_ids)
+      ? activeUser.user_metadata.restaurant_ids
+      : [];
+    const mergedIds = Array.from(new Set([...ids, ...outlets.map((o: any) => o.id)]));
+    if (existingArr.length !== mergedIds.length) {
+      try {
+        await supabase.auth.updateUser({ data: { restaurant_ids: mergedIds } });
+      } catch {}
+    }
+  }
+
+  return { user: activeUser, outlets, activeOutletId };
+}
+
+export async function switchActiveOutlet(
+  supabase: any,
+  outlet: { id: string; slug?: string | null },
+  options?: { scope?: string }
+): Promise<void> {
+  if (!outlet?.id) return;
+
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const user = sessionData?.session?.user;
+    const existingIds = getOwnerOutletIdsFromUser(user);
+    const mergedIds = Array.from(new Set([...existingIds, outlet.id]));
+
+    await supabase.auth.updateUser({
+      data: {
+        restaurant_id: outlet.id,
+        slug: outlet.slug || undefined,
+        restaurant_ids: mergedIds,
+      },
+    });
+    await supabase.auth.refreshSession().catch(() => {});
+  } catch {}
+
+  if (typeof window !== "undefined") {
+    localStorage.setItem("tabletapy_restaurant_id", outlet.id);
+    localStorage.setItem("tabletapy_last_active_restaurant_id", outlet.id);
+    localStorage.setItem("tabletapy_admin_rest_id", outlet.id);
+    localStorage.setItem(ADMIN_SCOPE_STORAGE_KEY, options?.scope || outlet.id);
+    window.dispatchEvent(
+      new CustomEvent(ADMIN_OUTLET_CHANGED_EVENT, {
+        detail: { outletId: outlet.id, scope: options?.scope || outlet.id },
+      })
+    );
+  }
+}
+
+export async function createBranchOutlet(
+  supabase: any,
+  params: {
+    branchName: string;
+    slug: string;
+    businessType?: "RESTAURANT" | "HOTEL";
+    address?: string;
+    cloneFromRestaurantId?: string;
+    primaryRestaurant?: any;
+  }
+): Promise<{ restaurant: any; clonedDishesCount: number; posUid: string; posPin: string }> {
+  const cleanName = params.branchName.trim();
+  const cleanSlug = params.slug.toLowerCase().trim().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
+  if (!cleanName || !cleanSlug) {
+    throw new Error("Branch name and URL slug are required.");
+  }
+
+  const posUid = generateRestaurantPosUid(cleanName);
+  const posPin = generateRandomFourDigitPin();
+  const initialBgPattern = `POS_UID:${posUid}|POS_PIN:${posPin}`;
+
+  const primary = params.primaryRestaurant;
+  const trialMeta = buildNewTrialSaasMetadata(14);
+  const inheritedStatus = primary?.account_status || trialMeta.status;
+  const inheritedTrial = primary?.trial_ends_at || trialMeta.trialEndsAt;
+  const inheritedPlan = primary?.subscription_plan || trialMeta.plan;
+
+  const initialBgImage = JSON.stringify({
+    saasAccount: {
+      status: inheritedStatus,
+      plan: inheritedPlan,
+      trialEndsAt: inheritedTrial,
+      reason: "",
+    },
+    posTerminalAccess: { uid: posUid, pin: posPin, updatedAt: new Date().toISOString() },
+  });
+
+  let createdRow: any = null;
+  const { data: withCols, error: colErr } = await supabase
+    .from("restaurants")
+    .insert({
+      name: cleanName,
+      slug: cleanSlug,
+      address: params.address?.trim() || primary?.address || "",
+      primary_color: primary?.primary_color || "#111827",
+      font: primary?.font || "Inter, sans-serif",
+      radius: primary?.radius || "rounded",
+      business_type: params.businessType || primary?.business_type || "RESTAURANT",
+      account_status: inheritedStatus,
+      trial_ends_at: inheritedTrial,
+      subscription_plan: inheritedPlan,
+      bg_pattern: initialBgPattern,
+      bg_image: initialBgImage,
+    })
+    .select()
+    .single();
+
+  if (!colErr && withCols) {
+    createdRow = withCols;
+  } else {
+    const { data: basicRow, error: insertError } = await supabase
+      .from("restaurants")
+      .insert({
+        name: cleanName,
+        slug: cleanSlug,
+        primary_color: primary?.primary_color || "#111827",
+        font: primary?.font || "Inter, sans-serif",
+        radius: primary?.radius || "rounded",
+        business_type: params.businessType || primary?.business_type || "RESTAURANT",
+        bg_pattern: initialBgPattern,
+        bg_image: initialBgImage,
+      })
+      .select()
+      .single();
+    if (insertError) throw new Error(insertError.message);
+    createdRow = basicRow;
+  }
+
+  // Activate the new branch on auth JWT immediately so RLS allows cloning menu items into it
+  await switchActiveOutlet(supabase, createdRow);
+
+  let clonedDishesCount = 0;
+  if (params.cloneFromRestaurantId) {
+    try {
+      const { data: sourceMenu } = await supabase
+        .from("menu_items_v2")
+        .select("name, category, base_price, is_veg, is_available, description")
+        .eq("restaurant_id", params.cloneFromRestaurantId);
+
+      if (Array.isArray(sourceMenu) && sourceMenu.length > 0) {
+        const clonedPayload = sourceMenu.map((m: any) => ({
+          restaurant_id: createdRow.id,
+          name: m.name,
+          category: m.category,
+          base_price: m.base_price,
+          is_veg: m.is_veg,
+          is_available: m.is_available,
+          description: m.description,
+        }));
+        const { error: cloneErr } = await supabase.from("menu_items_v2").insert(clonedPayload);
+        if (!cloneErr) {
+          clonedDishesCount = clonedPayload.length;
+        }
+      }
+    } catch {}
+  }
+
+  return { restaurant: createdRow, clonedDishesCount, posUid, posPin };
 }
 
 export async function resolveOwnerSessionAndRestaurant(supabase: any): Promise<{
@@ -63,10 +286,17 @@ export async function resolveOwnerSessionAndRestaurant(supabase: any): Promise<{
     localStorage.setItem("tabletapy_admin_rest_id", restId);
   }
 
-  // Keep auth user_metadata.restaurant_id in sync so RLS policies on audit/shift/expense tables match cleanly
-  if (activeUser && activeUser.user_metadata?.restaurant_id !== restId) {
+  // Keep auth user_metadata.restaurant_id & restaurant_ids in sync so RLS matches cleanly
+  const existingIds = getOwnerOutletIdsFromUser(activeUser);
+  const nextIds = Array.from(new Set([...existingIds, restId]));
+  if (
+    activeUser &&
+    (activeUser.user_metadata?.restaurant_id !== restId ||
+      !Array.isArray(activeUser.user_metadata?.restaurant_ids) ||
+      activeUser.user_metadata.restaurant_ids.length !== nextIds.length)
+  ) {
     try {
-      await supabase.auth.updateUser({ data: { restaurant_id: restId } });
+      await supabase.auth.updateUser({ data: { restaurant_id: restId, restaurant_ids: nextIds } });
     } catch {}
   }
 
@@ -186,48 +416,57 @@ export async function loadRestaurantStaffRoster(supabase: any, restId: string): 
   return roster;
 }
 
+const bgPatchChains = new Map<string, Promise<any>>();
+
 /**
- * Reads the latest `restaurants.bg_image` JSON before writing a partial patch
- * so saving zones, taxes, promotions, or account state never clobbers sibling keys.
+ * Serialized atomic patch for `restaurants.bg_image` JSON per restaurantId.
+ * Prevents concurrent callers (zones, tax, promotions, founder, designer) from
+ * clobbering sibling keys in read-modify-write races.
  */
-export async function patchRestaurantBgConfig(
+export function patchRestaurantBgConfig(
   supabase: any,
   restaurantId: string,
   patch: Record<string, any>
 ): Promise<{ error: any | null; mergedConfig: Record<string, any> }> {
-  const { data: latestRow, error: readErr } = await supabase
-    .from("restaurants")
-    .select("bg_image")
-    .eq("id", restaurantId)
-    .maybeSingle();
+  const prev = bgPatchChains.get(restaurantId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    const { data: latestRow, error: readErr } = await supabase
+      .from("restaurants")
+      .select("bg_image")
+      .eq("id", restaurantId)
+      .maybeSingle();
 
-  if (readErr) {
-    return { error: readErr, mergedConfig: {} };
-  }
-
-  let currentBg: Record<string, any> = {};
-  if (latestRow?.bg_image) {
-    try {
-      currentBg =
-        typeof latestRow.bg_image === "string"
-          ? JSON.parse(latestRow.bg_image)
-          : latestRow.bg_image;
-    } catch {
-      currentBg = {};
+    if (readErr) {
+      return { error: readErr, mergedConfig: {} };
     }
-  }
 
-  const mergedConfig = {
-    ...currentBg,
-    ...patch,
-  };
+    let currentBg: Record<string, any> = {};
+    if (latestRow?.bg_image) {
+      try {
+        currentBg =
+          typeof latestRow.bg_image === "string"
+            ? JSON.parse(latestRow.bg_image)
+            : latestRow.bg_image;
+      } catch {
+        currentBg = {};
+      }
+    }
 
-  const { error: writeErr } = await supabase
-    .from("restaurants")
-    .update({ bg_image: JSON.stringify(mergedConfig) })
-    .eq("id", restaurantId);
+    const mergedConfig = {
+      ...currentBg,
+      ...patch,
+    };
 
-  return { error: writeErr, mergedConfig };
+    const { error: writeErr } = await supabase
+      .from("restaurants")
+      .update({ bg_image: JSON.stringify(mergedConfig) })
+      .eq("id", restaurantId);
+
+    return { error: writeErr, mergedConfig };
+  });
+
+  bgPatchChains.set(restaurantId, next);
+  return next;
 }
 
 const POS_UID_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";

@@ -4,7 +4,7 @@ import React, { useState, useEffect, use, useMemo } from 'react';
 
 import { createClient } from '@/utils/supabase/client';
 
-import { Loader2, Check, Flame, Clock, Star, Camera, Receipt, Utensils, CheckCircle2, ChevronUp, Users, Sparkles as SparklesIcon, AlertCircle, Coins, ArrowRight, Bell } from 'lucide-react';
+import { Loader2, Check, Flame, Clock, Star, Camera, Receipt, Utensils, CheckCircle2, ChevronUp, Users, Sparkles as SparklesIcon, AlertCircle, Coins, ArrowRight, Bell, X } from 'lucide-react';
 
 import { 
 
@@ -31,6 +31,7 @@ import { generateSessionId, extractSessionId, attachSessionToNote } from "@/util
 import { generateTablePin, getTableSessionSeed, normalizeTableIdentifier, resolveTablePinAndSeed } from "@/utils/tableSessionPin";
 
 import { extractDishImageUrl, extractVariantsFromDescription } from "@/utils/menuItemVariants";
+import { extractCatalogMeta, isItemActiveForDaypart } from "@/utils/menuCatalogMeta";
 
 import { evaluateRestaurantAccount } from "@/utils/accountGate";
 
@@ -52,6 +53,8 @@ import {
 
   calculateBillTaxes,
 
+  calculateMixedBillTaxes,
+
 } from "@/utils/tax";
 import { SyncBus } from "@/utils/syncBus";
 import {
@@ -59,6 +62,9 @@ import {
   DEFAULT_PROMOTIONS_CONFIG,
   sanitizePromotionsConfig,
   parsePromotionsFromBgImage,
+  resolveBeforeBillShowcaseItems,
+  formatCategoryTeaser,
+  getBeforeBillInviteLabel,
 } from "@/utils/promotionsEngine";
 import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 import {
@@ -341,12 +347,15 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
   const [tableOrders, setTableOrders] = useState<any[]>([]);
 
   const [isBillModalOpen, setIsBillModalOpen] = useState(false);
+  const [billModalInitialView, setBillModalInitialView] = useState<'BILL' | 'FINALE_UPSELL'>('BILL');
+  const [diningInviteDismissed, setDiningInviteDismissed] = useState(false);
 
   const [orderToast, setOrderToast] = useState<string | null>(null);
 
   const [syncToast, setSyncToast] = useState<string | null>(null);
 
   const [activeGuestsCount, setActiveGuestsCount] = useState<number>(1);
+  const [itemOrderCounts, setItemOrderCounts] = useState<Record<string, number>>({});
 
   const [guestAlertModal, setGuestAlertModal] = useState<{ title: string; message: string } | null>(null);
 
@@ -402,13 +411,13 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
-  const handleCallWaiter = async () => {
+  const handleCallWaiter = async (reason?: string) => {
 
     if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([40, 60, 40]);
 
     setIsWaiterCalled(true);
 
-
+    const requestLabel = (reason || '').trim() || 'Captain Requested';
 
     const targetRestId = restDataRef.current?.id;
 
@@ -423,6 +432,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
       customerName: customerName || 'Table Guest',
 
       customerPhone: customerPhone || '',
+
+      requestType: requestLabel,
 
       timestamp: Date.now()
 
@@ -542,13 +553,14 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     if (delivered) {
 
-      setOrderToast(`🛎️ Staff notified! A captain is heading to Table ${locationName}.`);
+      setOrderToast(`${requestLabel} sent for Table ${locationName}. Captain notified!`);
+      setTimeout(() => setIsWaiterCalled(false), 8000);
 
     } else {
 
       setIsWaiterCalled(false);
 
-      setOrderToast(`⚠️ Could not reach staff terminal. Please check your connection or signal a nearby captain.`);
+      setOrderToast(`Could not reach staff terminal. Please signal a nearby captain.`);
 
     }
 
@@ -1130,6 +1142,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                 cachedMenuRows = Array.isArray(cachedPayload.menuItems)
                   ? cachedPayload.menuItems
                   : [];
+                if (cachedPayload.itemOrderCounts && typeof cachedPayload.itemOrderCounts === 'object') {
+                  setItemOrderCounts(cachedPayload.itemOrderCounts);
+                }
               }
             }
           } catch {
@@ -2330,9 +2345,10 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               (payload: any) => {
 
-                const mapCloudDish = (d: any): MenuItem => {
+                const mapCloudDish = (d: any): MenuItem & { gstRate?: number | null; hsnCode?: string | null } => {
 
                   const { cleanDescription, config } = extractVariantsFromDescription(d.description, Number(d.base_price || 0));
+                  const catalogMeta = extractCatalogMeta(d).meta;
 
                   return {
 
@@ -2357,6 +2373,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                     isVeg: d.is_veg,
 
                     variantsConfig: config,
+                    gstRate: catalogMeta.gstRate ?? null,
+                    hsnCode: catalogMeta.hsnCode ?? "996331",
 
                   };
 
@@ -2754,9 +2772,14 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           if (menuData) {
 
-            const mappedItems = menuData.map((d: any) => {
+            const activeNow = menuData.filter((d: any) =>
+              isItemActiveForDaypart(extractCatalogMeta(d).meta.dayparts)
+            );
+
+            const mappedItems = activeNow.map((d: any) => {
 
               const { cleanDescription, config } = extractVariantsFromDescription(d.description, Number(d.base_price || 0));
+              const catalogMeta = extractCatalogMeta(d).meta;
 
               return {
 
@@ -2781,6 +2804,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                 isVeg: d.is_veg,
 
                 variantsConfig: config,
+                gstRate: catalogMeta.gstRate ?? null,
+                hsnCode: catalogMeta.hsnCode ?? "996331",
 
               };
 
@@ -3333,7 +3358,26 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   }, 0);
 
-  const runningBillCalc = calculateBillTaxes({
+  const runningTaxableLines = activeRunningOrders.flatMap((o) =>
+    (o.items_json || []).map((curr: any) => {
+      const matched = items.find((m: any) => m.id === curr?.item?.id || m.name === (curr?.name || curr?.item?.name)) as any;
+      return {
+        name: String(curr?.name || curr?.item?.name || "Item"),
+        quantity: Math.max(1, Number(curr?.quantity || 1)),
+        unitPrice: Number(curr?.price ?? curr?.item?.basePrice ?? 0),
+        gstRate: matched?.gstRate ?? curr?.gstRate ?? curr?.item?.gstRate ?? null,
+        hsnCode: matched?.hsnCode ?? curr?.hsnCode ?? curr?.item?.hsnCode ?? "996331",
+      };
+    })
+  );
+  const runningHasMixedGst = runningTaxableLines.some((l) => l.gstRate !== null && l.gstRate !== undefined);
+  const runningBillCalc = runningHasMixedGst && runningTaxableLines.length > 0
+    ? calculateMixedBillTaxes({
+        items: runningTaxableLines,
+        isDineIn: true,
+        settings: restaurantConfig.taxSettings,
+      })
+    : calculateBillTaxes({
 
     subtotal: runningTableSubtotal,
 
@@ -3594,7 +3638,12 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     }
 
-    const currentCart = cartRef.current && cartRef.current.length > 0 ? cartRef.current : cart;
+    const isDirectRound = Array.isArray(checkoutData?.directItems) && checkoutData.directItems.length > 0;
+    const currentCart: any[] = isDirectRound
+      ? checkoutData.directItems
+      : cartRef.current && cartRef.current.length > 0
+      ? cartRef.current
+      : cart;
 
     if (!currentCart || currentCart.length === 0) {
 
@@ -3622,13 +3671,17 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     }
 
-    const activeBatchId = cartBatchIdRef.current || generateBatchUuid();
+    const activeBatchId = isDirectRound
+      ? generateBatchUuid()
+      : cartBatchIdRef.current || generateBatchUuid();
 
-    cartBatchIdRef.current = activeBatchId;
+    if (!isDirectRound) {
+      cartBatchIdRef.current = activeBatchId;
+    }
 
     // If this exact batch was already submitted locally or via peer broadcast, don't double-insert
 
-    if (completedBatchIdsRef.current.has(activeBatchId)) {
+    if (!isDirectRound && completedBatchIdsRef.current.has(activeBatchId)) {
 
       const nextBatchId = generateBatchUuid();
 
@@ -3650,54 +3703,56 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     // Notify table partners immediately (<50ms) so their submit button shows in-flight status
 
-    try {
+    if (!isDirectRound) {
+      try {
 
-      const submitSignal = {
+        const submitSignal = {
 
-        action: 'submitting',
+          action: 'submitting',
 
-        batchId: activeBatchId,
+          batchId: activeBatchId,
 
-        senderId: clientIdRef.current,
+          senderId: clientIdRef.current,
 
-        senderName: senderDisplay,
+          senderName: senderDisplay,
 
-        timestamp: Date.now(),
+          timestamp: Date.now(),
 
-      };
+        };
 
-      localBcRef.current?.postMessage(submitSignal);
+        localBcRef.current?.postMessage(submitSignal);
 
-      channelRef.current?.send({
+        channelRef.current?.send({
 
-        type: 'broadcast',
+          type: 'broadcast',
 
-        event: 'cart_change',
+          event: 'cart_change',
 
-        payload: submitSignal,
+          payload: submitSignal,
 
-      }).catch(() => {});
+        }).catch(() => {});
 
-      channelRef.current?.track({
+        channelRef.current?.track({
 
-        clientId: clientIdRef.current,
+          clientId: clientIdRef.current,
 
-        deviceId: clientIdRef.current,
+          deviceId: clientIdRef.current,
 
-        onlineAt: Date.now(),
+          onlineAt: Date.now(),
 
-        cart: currentCart,
+          cart: currentCart,
 
-        cartBatchId: activeBatchId,
+          cartBatchId: activeBatchId,
 
-        isSubmitting: true,
+          isSubmitting: true,
 
-      }).catch(() => {});
+        }).catch(() => {});
 
-    } catch {}
+      } catch {}
+    }
 
     const emitSubmitFailed = () => {
-
+      if (isDirectRound) return;
       try {
 
         const failSignal = {
@@ -3856,7 +3911,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         : finalNoteWithPin;
 
       const upsellNames = Array.from(
-        new Set(
+        new Set<string>(
           currentCart
             .filter((c: any) => Boolean(c?._isUpsell || c?.item?._isUpsell))
             .map((c: any) => String(c?.item?.name || '').trim())
@@ -4047,21 +4102,23 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         });
 
-        // Clear local cart, rotate to a brand-new batchId, and broadcast order_placed once
+        // Clear local cart only for normal cart checkout (keep draft cart untouched for Before-Bill direct round)
 
-        const freshBatchId = generateBatchUuid();
+        if (!isDirectRound) {
+          const freshBatchId = generateBatchUuid();
 
-        setIsCartOpen(false);
+          setIsCartOpen(false);
 
-        updateCartAndBroadcast(() => [], {
+          updateCartAndBroadcast(() => [], {
 
-          action: 'order_placed',
+            action: 'order_placed',
 
-          completedBatchId: activeBatchId,
+            completedBatchId: activeBatchId,
 
-          nextBatchId: freshBatchId,
+            nextBatchId: freshBatchId,
 
-        });
+          });
+        }
 
         // Notify live POS terminal immediately via broadcast + cross-tab SyncBus
         try {
@@ -4582,7 +4639,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                         <span className="text-[11px] opacity-85 font-medium block mt-0.5">
 
-                          Adding to Table {locationName} Tab
+                          Adding to {/^table\b/i.test((locationName || '').trim()) ? locationName.trim() : `Table ${locationName}`} Tab
 
                         </span>
 
@@ -4698,79 +4755,173 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
 
 
+              const preparingCount = activeTableOrders.filter((o) => o.status === 'PREPARING').length;
+              const servedCount = activeTableOrders.filter((o) => o.status === 'SERVED' || o.status === 'COMPLETED').length;
+              const awaitingCount = activeTableOrders.filter((o) => o.status === 'NEW').length;
+
+              const coursePulseText = awaitingCount > 0
+                ? `${awaitingCount} ${awaitingCount === 1 ? 'round' : 'rounds'} awaiting server`
+                : preparingCount > 0
+                ? `${preparingCount} ${preparingCount === 1 ? 'round' : 'rounds'} firing in kitchen`
+                : servedCount > 0
+                ? 'Served · Enjoy your meal'
+                : `${activeTableOrders.length} active ${activeTableOrders.length === 1 ? 'round' : 'rounds'}`;
+
+              const liveShowcaseItems = resolveBeforeBillShowcaseItems(promotionsConfig, items);
+              const liveShowcaseCategories = Array.from(new Set(liveShowcaseItems.map((i) => i.category)));
+              const showDiningInvitePill =
+                liveShowcaseItems.length > 0 &&
+                !diningInviteDismissed &&
+                (preparingCount > 0 || servedCount > 0) &&
+                !isCashRequested &&
+                !isUpiPending;
+              const inviteAccent = theme?.primary_color || '#E46254';
+              const inviteTitle =
+                (promotionsConfig.beforeBillHeadline || '').trim() ||
+                formatCategoryTeaser(liveShowcaseCategories);
+              const inviteCta = getBeforeBillInviteLabel(promotionsConfig, liveShowcaseCategories);
+
               return (
+                <div className="space-y-1.5 animate-in slide-in-from-bottom-3 duration-200">
+                  {/* Quiet, dismissible on-table hospitality invite while dining */}
+                  {showDiningInvitePill && (
+                    <div
+                      className="flex items-center justify-between gap-2 pl-3.5 pr-2 py-2 rounded-2xl border backdrop-blur-md shadow-sm bg-white/95"
+                      style={{
+                        borderColor: `${inviteAccent}30`,
+                        boxShadow: `0 6px 20px -8px ${inviteAccent}35`,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(20);
+                          setBillModalInitialView('FINALE_UPSELL');
+                          setIsBillModalOpen(true);
+                        }}
+                        className="flex items-center justify-between gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: inviteAccent }}
+                          />
+                          <span className="text-[12px] font-bold text-zinc-900 truncate">
+                            {inviteTitle}
+                          </span>
+                        </div>
+                        <span
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold text-white shrink-0"
+                          style={{ backgroundColor: inviteAccent }}
+                        >
+                          <span className="whitespace-nowrap">{inviteCta}</span>
+                          <ArrowRight size={11.5} />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDiningInviteDismissed(true)}
+                        aria-label="Dismiss suggestion"
+                        className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 shrink-0 cursor-pointer"
+                      >
+                        <X size={12.5} />
+                      </button>
+                    </div>
+                  )}
 
-                <button
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 rounded-full bg-white/88 backdrop-blur-md border border-zinc-200/80 shadow-xs text-[11px] font-semibold text-zinc-700 mx-auto w-fit max-w-full">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        preparingCount > 0
+                          ? 'bg-amber-500 animate-pulse'
+                          : awaitingCount > 0
+                          ? 'bg-sky-500 animate-pulse'
+                          : 'bg-emerald-500'
+                      }`}
+                    />
+                    <span className="truncate">{coursePulseText}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCallWaiter('Captain Requested')}
+                      className="pl-2 ml-1 border-l border-zinc-200 text-zinc-900 font-bold hover:underline cursor-pointer shrink-0"
+                    >
+                      {isWaiterCalled ? 'Captain Notified' : 'Call Captain'}
+                    </button>
+                  </div>
 
-                  type="button"
+                  <button
 
-                  onClick={() => {
+                    type="button"
 
-                    if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(30);
+                    onClick={() => {
 
-                    setIsBillModalOpen(true);
+                      if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(30);
 
-                  }}
+                      setBillModalInitialView('BILL');
+                      setIsBillModalOpen(true);
 
-                  className="w-full py-3.5 px-5 bg-zinc-950 hover:bg-black active:scale-[0.99] text-white rounded-2xl shadow-2xl border border-zinc-800/90 flex items-center justify-between gap-3.5 transition-all cursor-pointer group animate-in slide-in-from-bottom-3 duration-200"
+                    }}
 
-                >
+                    className="w-full py-3.5 px-5 bg-zinc-950 hover:bg-black active:scale-[0.99] text-white rounded-2xl shadow-2xl border border-zinc-800/90 flex items-center justify-between gap-3.5 transition-all cursor-pointer group"
 
-                  <div className="flex items-center gap-3.5 min-w-0 text-left">
+                  >
 
-                    <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center text-white shrink-0 border border-white/10 shadow-xs group-hover:scale-105 transition-transform">
+                    <div className="flex items-center gap-3.5 min-w-0 text-left">
 
-                      <Receipt size={18} className="text-emerald-400" />
+                      <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center text-white shrink-0 border border-white/10 shadow-xs group-hover:scale-105 transition-transform">
+
+                        <Receipt size={18} className="text-emerald-400" />
+
+                      </div>
+
+                      <div className="min-w-0">
+
+                        <h4 className="text-[14px] font-black tracking-tight text-white truncate">
+
+                          {isCashRequested
+
+                            ? (billingMode === 'STAFF_ASSISTED' ? 'Bill Requested • Captain En Route' : 'Cash Waiter Called')
+
+                            : isUpiPending
+
+                            ? 'Verifying UPI Payment'
+
+                            : awaitingCount > 0
+
+                            ? 'Awaiting Server Confirmation'
+
+                            : 'View Table Bill'}
+
+                        </h4>
+
+                        <p className="text-[11.5px] text-zinc-400 font-medium truncate mt-0.5">
+
+                          {awaitingCount > 0
+                            ? `${/^table\b/i.test((locationName || '').trim()) ? locationName.trim() : `Table ${locationName}`} • ${totalOrderedDishesCount} ${totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} • Kitchen starts once confirmed`
+                            : `${/^table\b/i.test((locationName || '').trim()) ? locationName.trim() : `Table ${locationName}`} • ${totalOrderedDishesCount} ${totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} ordered • Tap to settle`}
+
+                        </p>
+
+                      </div>
 
                     </div>
 
-                    <div className="min-w-0">
 
-                      <h4 className="text-[14px] font-black tracking-tight text-white truncate">
 
-                        {isCashRequested
+                    <div className="flex items-center gap-2.5 shrink-0">
 
-                          ? (billingMode === 'STAFF_ASSISTED' ? 'Bill Requested • Captain En Route' : 'Cash Waiter Called')
+                      <span className="text-[16px] font-black tabular-nums text-emerald-400">
 
-                          : isUpiPending
+                        ₹{runningGrandTotal.toFixed(2)}
 
-                          ? 'Verifying UPI Payment'
+                      </span>
 
-                          : activeTableOrders.some(o => o.status === 'NEW')
-
-                          ? 'Awaiting Server Confirmation'
-
-                          : 'View Table Bill'}
-
-                      </h4>
-
-                      <p className="text-[11.5px] text-zinc-400 font-medium truncate mt-0.5">
-
-                        {activeTableOrders.some(o => o.status === 'NEW')
-                          ? `Table ${locationName} • ${totalOrderedDishesCount} ${totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} • Kitchen starts once confirmed`
-                          : `Table ${locationName} • ${totalOrderedDishesCount} ${totalOrderedDishesCount === 1 ? 'dish' : 'dishes'} ordered • Tap to settle`}
-
-                      </p>
+                      <ArrowRight size={18} className="text-zinc-400 group-hover:translate-x-1 group-hover:text-white transition-all" />
 
                     </div>
 
-                  </div>
-
-
-
-                  <div className="flex items-center gap-2.5 shrink-0">
-
-                    <span className="text-[16px] font-black tabular-nums text-emerald-400">
-
-                      ₹{runningGrandTotal.toFixed(2)}
-
-                    </span>
-
-                    <ArrowRight size={18} className="text-zinc-400 group-hover:translate-x-1 group-hover:text-white transition-all" />
-
-                  </div>
-
-                </button>
+                  </button>
+                </div>
 
               );
 
@@ -4880,11 +5031,16 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         <DigitalBillModal 
 
-          key={tableOrders.map(o => o.id).join('_') || 'bill_modal'}
+          key="bill_modal"
 
           isOpen={isBillModalOpen} 
 
-          onClose={() => setIsBillModalOpen(false)} 
+          defaultView={billModalInitialView}
+
+          onClose={() => {
+            setIsBillModalOpen(false);
+            setBillModalInitialView('BILL');
+          }} 
 
           restaurantId={restData?.id} 
 
@@ -4917,6 +5073,55 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
           serviceChargeRate={restaurantConfig.taxSettings.serviceChargeEnabled ? restaurantConfig.taxSettings.serviceChargeRate : 0}
 
           billingMode={billingMode}
+
+          menuItems={items}
+
+          bgColor={theme?.bg_color || '#f9fafb'}
+
+          font={theme?.font}
+
+          primaryColor={theme?.primary_color || '#E46254'}
+
+          radius={theme?.radius || 'rounded'}
+
+          cardStyle={theme?.card_style || 'solid'}
+
+          activeGuestsCount={activeGuestsCount}
+
+          itemOrderCounts={itemOrderCounts}
+
+          onAddBeforeBillItems={async (pickedLines) => {
+            const expandedEntries: any[] = [];
+            for (const line of pickedLines) {
+              const count = Math.max(1, line.qty || 1);
+              for (let k = 0; k < count; k++) {
+                expandedEntries.push({
+                  item: {
+                    ...(line.customizedDish || {}),
+                    id: line.item.menuItemId,
+                    name: line.customizedDish?.name || line.item.name,
+                    basePrice: line.unitPrice,
+                    category: line.item.category,
+                    isVeg: line.item.isVeg,
+                    img: line.item.img,
+                    _isUpsell: true,
+                  },
+                  price: line.unitPrice,
+                  _isUpsell: true,
+                  _lineId: generateBatchUuid(),
+                  _addedBy: clientIdRef.current,
+                });
+              }
+            }
+            if (expandedEntries.length === 0) return false;
+            const res = await handlePlaceOrder({
+              directItems: expandedEntries,
+              name: customerName || tableOrders[0]?.customer_name || 'Table Guest',
+              phone: customerPhone || tableOrders[0]?.customer_phone || '',
+              note: '',
+            });
+            return Boolean(res);
+          }}
 
           onPaymentSettled={(snapshot) => {
 
