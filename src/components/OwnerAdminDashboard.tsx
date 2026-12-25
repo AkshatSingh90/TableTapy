@@ -36,6 +36,7 @@ import {
   DateRangePicker,
   DateRangeSelection,
 } from "@/components/admin/DateRangePicker";
+import { SubscriptionBillingCard } from "@/components/admin/SubscriptionBillingCard";
 import {
   AlertTriangle,
   Award,
@@ -1294,6 +1295,9 @@ export function OwnerAdminDashboard() {
           </div>
         </div>
       )}
+
+      {/* ── TableTapy Subscription & ₹1 Live Billing Card ── */}
+      <SubscriptionBillingCard restaurantData={restaurantData} />
 
       {/* ── Launch Readiness Checklist (Shown only until store setup completes) ── */}
       {isSetupIncomplete && (

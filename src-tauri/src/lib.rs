@@ -406,24 +406,90 @@ mod winspool_raw {
         }
     }
 
-    pub fn print_raw_bytes(printer_name: &str, data: &[u8]) -> Result<(), String> {
-        unsafe {
-            let target_printer = if printer_name.trim().is_empty() {
+    pub fn is_virtual_printer_name(name: &str) -> bool {
+        let lower = name.trim().to_lowercase();
+        lower.contains("microsoft print to pdf")
+            || lower.contains("microsoft xps document writer")
+            || lower.contains("onenote")
+            || lower.contains("send to onenote")
+            || lower.contains("fax")
+    }
+
+    pub fn pick_best_physical_printer(printers: &[String]) -> Option<String> {
+        let thermal_hints = [
+            "epson", "tm-", "tvs", "rp", "rugtek", "bixolon", "xprinter", "pos",
+            "thermal", "receipt", "80mm", "58mm", "bill", "kot", "star", "citizen",
+            "everycom", "rongta", "goojprt", "bluetooth",
+        ];
+        let mut physical: Vec<&String> = printers
+            .iter()
+            .filter(|p| !is_virtual_printer_name(p))
+            .collect();
+        if physical.is_empty() {
+            return None;
+        }
+        physical.sort_by_key(|p| {
+            let l = p.to_lowercase();
+            if thermal_hints.iter().any(|h| l.contains(h)) {
+                0
+            } else {
+                1
+            }
+        });
+        Some(physical[0].clone())
+    }
+
+    pub fn resolve_target_printer(printer_name: &str) -> Result<String, String> {
+        let trimmed = printer_name.trim();
+        let installed = enum_local_printers().unwrap_or_default();
+
+        if trimmed.is_empty() {
+            unsafe {
                 let mut buf_len: DWORD = 0;
                 let _ = GetDefaultPrinterW(null_mut(), &mut buf_len);
-                if buf_len == 0 {
-                    return Err("No default printer configured on Windows".to_string());
+                if buf_len > 0 {
+                    let mut buf: Vec<u16> = vec![0; buf_len as usize];
+                    if GetDefaultPrinterW(buf.as_mut_ptr(), &mut buf_len) != 0 {
+                        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        let def = String::from_utf16_lossy(&buf[..len]);
+                        if !def.trim().is_empty() && !is_virtual_printer_name(&def) {
+                            return Ok(def);
+                        }
+                    }
                 }
-                let mut buf: Vec<u16> = vec![0; buf_len as usize];
-                if GetDefaultPrinterW(buf.as_mut_ptr(), &mut buf_len) == 0 {
-                    return Err("Failed to query default Windows printer".to_string());
-                }
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                String::from_utf16_lossy(&buf[..len])
-            } else {
-                printer_name.to_string()
-            };
+            }
+            if let Some(best) = pick_best_physical_printer(&installed) {
+                return Ok(best);
+            }
+            return Err(
+                "No physical printer found on Windows (only PDF/XPS virtual drivers). Connect a USB/LAN/Bluetooth printer and pick it in Settings -> POS & Hardware."
+                    .to_string(),
+            );
+        }
 
+        if let Some(exact) = installed.iter().find(|p| p.eq_ignore_ascii_case(trimmed)) {
+            return Ok(exact.clone());
+        }
+        if let Some(partial) = installed
+            .iter()
+            .find(|p| !is_virtual_printer_name(p) && p.to_lowercase().contains(&trimmed.to_lowercase()))
+        {
+            return Ok(partial.clone());
+        }
+
+        Ok(trimmed.to_string())
+    }
+
+    pub fn print_raw_bytes(printer_name: &str, data: &[u8]) -> Result<(), String> {
+        let target_printer = resolve_target_printer(printer_name)?;
+        if is_virtual_printer_name(&target_printer) {
+            return Err(format!(
+                "'{}' is a Windows virtual PDF/XPS printer. Select your thermal POS printer in Settings -> POS & Hardware.",
+                target_printer
+            ));
+        }
+
+        unsafe {
             let mut printer_w: Vec<u16> = target_printer.encode_utf16().chain(std::iter::once(0)).collect();
             let mut h_printer: HANDLE = null_mut();
 
@@ -482,6 +548,310 @@ mod winspool_raw {
                 ));
             }
 
+            Ok(())
+        }
+    }
+
+    pub fn print_gdi_via_powershell(
+        printer_name: &str,
+        plain_text: &str,
+        paper_width: &str,
+        copies: u32,
+    ) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let target_printer = resolve_target_printer(printer_name)?;
+        if is_virtual_printer_name(&target_printer) {
+            return Err(format!(
+                "'{}' is a Windows virtual printer. Select your thermal printer in Settings -> POS & Hardware.",
+                target_printer
+            ));
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir();
+        let txt_path = temp_dir.join(format!("tabletapy_gdi_{}.txt", stamp));
+        let ps_path = temp_dir.join(format!("tabletapy_gdi_{}.ps1", stamp));
+
+        std::fs::write(&txt_path, plain_text)
+            .map_err(|e| format!("Failed writing GDI slip temp file: {}", e))?;
+
+        let font_size = if paper_width.trim().eq_ignore_ascii_case("58MM") {
+            "7.5"
+        } else {
+            "8.5"
+        };
+
+        let ps_script = format!(
+            r#"param([string]$PrinterName, [string]$TextFile, [int]$Copies)
+Add-Type -AssemblyName System.Drawing
+$lines = Get-Content -Path $TextFile -Encoding UTF8
+for ($c = 0; $c -lt $Copies; $c++) {{
+  $doc = New-Object System.Drawing.Printing.PrintDocument
+  $doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+  if ($PrinterName -and $PrinterName.Trim().Length -gt 0) {{
+    $doc.PrinterSettings.PrinterName = $PrinterName.Trim()
+  }}
+  $font = New-Object System.Drawing.Font("Consolas", {font_size})
+  $script:lineIdx = 0
+  $doc.add_PrintPage({{
+    param($sender, $ev)
+    $y = 6
+    $lineHeight = $font.GetHeight($ev.Graphics) + 1
+    while ($script:lineIdx -lt $lines.Count) {{
+      $ev.Graphics.DrawString($lines[$script:lineIdx], $font, [System.Drawing.Brushes]::Black, 4, $y)
+      $y += $lineHeight
+      $script:lineIdx++
+      if ($y -gt $ev.MarginBounds.Bottom -and $script:lineIdx -lt $lines.Count) {{
+        $ev.HasMorePages = $true
+        return
+      }}
+    }}
+    $ev.HasMorePages = $false
+  }})
+  $doc.Print()
+  $font.Dispose()
+  $doc.Dispose()
+}}
+"#
+        );
+
+        if let Err(e) = std::fs::write(&ps_path, ps_script) {
+            let _ = std::fs::remove_file(&txt_path);
+            return Err(format!("Failed writing GDI print script: {}", e));
+        }
+
+        let copy_count = copies.clamp(1, 5);
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &ps_path.to_string_lossy(),
+                "-PrinterName",
+                &target_printer,
+                "-TextFile",
+                &txt_path.to_string_lossy(),
+                "-Copies",
+                &copy_count.to_string(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let _ = std::fs::remove_file(&txt_path);
+        let _ = std::fs::remove_file(&ps_path);
+
+        let out = output.map_err(|e| format!("Failed invoking Windows GDI printer helper: {}", e))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "Windows GDI print failed for '{}': {}",
+                target_printer,
+                stderr.trim()
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_serial {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    type HANDLE = *mut c_void;
+    type DWORD = u32;
+    type BOOL = i32;
+    type LPCWSTR = *const u16;
+    type WORD = u16;
+    type BYTE = u8;
+
+    const GENERIC_WRITE: DWORD = 0x40000000;
+    const OPEN_EXISTING: DWORD = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DCB {
+        DCBlength: DWORD,
+        BaudRate: DWORD,
+        fBitFields: DWORD,
+        wReserved: WORD,
+        XonLim: WORD,
+        XoffLim: WORD,
+        ByteSize: BYTE,
+        Parity: BYTE,
+        StopBits: BYTE,
+        XonChar: i8,
+        XoffChar: i8,
+        ErrorChar: i8,
+        EofChar: i8,
+        EvtChar: i8,
+        wReserved1: WORD,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct COMMTIMEOUTS {
+        ReadIntervalTimeout: DWORD,
+        ReadTotalTimeoutMultiplier: DWORD,
+        ReadTotalTimeoutConstant: DWORD,
+        WriteTotalTimeoutMultiplier: DWORD,
+        WriteTotalTimeoutConstant: DWORD,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: LPCWSTR,
+            dwDesiredAccess: DWORD,
+            dwShareMode: DWORD,
+            lpSecurityAttributes: *const c_void,
+            dwCreationDisposition: DWORD,
+            dwFlagsAndAttributes: DWORD,
+            hTemplateFile: HANDLE,
+        ) -> HANDLE;
+        fn GetCommState(hFile: HANDLE, lpDCB: *mut DCB) -> BOOL;
+        fn SetCommState(hFile: HANDLE, lpDCB: *mut DCB) -> BOOL;
+        fn SetCommTimeouts(hFile: HANDLE, lpCommTimeouts: *const COMMTIMEOUTS) -> BOOL;
+        fn WriteFile(
+            hFile: HANDLE,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: DWORD,
+            lpNumberOfBytesWritten: *mut DWORD,
+            lpOverlapped: *mut c_void,
+        ) -> BOOL;
+        fn FlushFileBuffers(hFile: HANDLE) -> BOOL;
+        fn CloseHandle(hObject: HANDLE) -> BOOL;
+    }
+
+    #[derive(serde::Serialize, Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SerialPortEntry {
+        pub port: String,
+        pub label: String,
+    }
+
+    pub fn list_serial_ports() -> Vec<SerialPortEntry> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let out = match std::process::Command::new("reg")
+            .args(["query", r"HKLM\HARDWARE\DEVICEMAP\SERIALCOMM"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        };
+
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut results: Vec<SerialPortEntry> = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.contains("REG_SZ") {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split("REG_SZ").collect();
+            if parts.len() != 2 {
+                continue;
+            }
+            let dev_key = parts[0].trim();
+            let port = parts[1].trim().to_uppercase();
+            if !port.starts_with("COM") {
+                continue;
+            }
+            let kind = if dev_key.to_lowercase().contains("bth") || dev_key.to_lowercase().contains("rfcomm") {
+                "Bluetooth Serial"
+            } else if dev_key.to_lowercase().contains("usb") || dev_key.to_lowercase().contains("vcp") || dev_key.to_lowercase().contains("prolific") || dev_key.to_lowercase().contains("silab") || dev_key.to_lowercase().contains("ch34") {
+                "USB Serial"
+            } else {
+                "Serial Port"
+            };
+            if !results.iter().any(|r| r.port == port) {
+                results.push(SerialPortEntry {
+                    label: format!("{} ({})", port, kind),
+                    port,
+                });
+            }
+        }
+        results.sort_by(|a, b| a.port.cmp(&b.port));
+        results
+    }
+
+    pub fn print_serial_bytes(port_name: &str, baud_rate: u32, data: &[u8]) -> Result<(), String> {
+        let clean_port = port_name.trim().to_uppercase();
+        if !clean_port.starts_with("COM") || clean_port.len() > 10 {
+            return Err(format!("Invalid COM serial port '{}'. Pick a valid COM port like COM3 or COM4.", port_name));
+        }
+
+        let unc_path = format!(r"\\.\{}", clean_port);
+        let wide: Vec<u16> = unc_path.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let h = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+            if h as isize == INVALID_HANDLE_VALUE || h.is_null() {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "Could not open Bluetooth/Serial printer on {}: {}. Make sure the printer is paired, powered ON, and not open in another app.",
+                    clean_port, err
+                ));
+            }
+
+            let mut dcb = DCB {
+                DCBlength: std::mem::size_of::<DCB>() as DWORD,
+                ..Default::default()
+            };
+            if GetCommState(h, &mut dcb) != 0 {
+                dcb.BaudRate = if baud_rate > 0 { baud_rate } else { 9600 };
+                dcb.ByteSize = 8;
+                dcb.Parity = 0;
+                dcb.StopBits = 0;
+                let _ = SetCommState(h, &mut dcb);
+            }
+
+            let timeouts = COMMTIMEOUTS {
+                ReadIntervalTimeout: 50,
+                ReadTotalTimeoutMultiplier: 0,
+                ReadTotalTimeoutConstant: 500,
+                WriteTotalTimeoutMultiplier: 20,
+                WriteTotalTimeoutConstant: 3500,
+            };
+            let _ = SetCommTimeouts(h, &timeouts);
+
+            let mut written: DWORD = 0;
+            let ok = WriteFile(h, data.as_ptr(), data.len() as DWORD, &mut written, null_mut());
+            let write_err = if ok == 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            let _ = FlushFileBuffers(h);
+            CloseHandle(h);
+
+            if ok == 0 || written != data.len() as DWORD {
+                return Err(format!(
+                    "Serial Bluetooth write failed on {} (wrote {} of {} bytes){}",
+                    clean_port,
+                    written,
+                    data.len(),
+                    write_err.map(|e| format!(": {}", e)).unwrap_or_default()
+                ));
+            }
             Ok(())
         }
     }
@@ -617,12 +987,13 @@ pub mod commands {
                 .next()
                 .ok_or_else(|| format!("No socket address resolved for {}", addr_str))?;
 
-            let timeout = Duration::from_millis(2500);
+            let timeout = Duration::from_millis(3500);
             let mut stream = TcpStream::connect_timeout(&socket_addr, timeout)
-                .map_err(|e| format!("Could not reach printer at {}: {}", addr_str, e))?;
+                .map_err(|e| format!("Could not reach LAN printer at {}: {}", addr_str, e))?;
 
+            let _ = stream.set_nodelay(true);
             stream
-                .set_write_timeout(Some(Duration::from_millis(2500)))
+                .set_write_timeout(Some(Duration::from_millis(3500)))
                 .map_err(|e| format!("Failed to set socket timeout: {}", e))?;
 
             stream
@@ -741,14 +1112,28 @@ pub mod commands {
         let mut prefixes: Vec<[u8; 3]> = Vec::new();
         for ip in &own_ips {
             let o = ip.octets();
+            // Skip link-local 169.254.x.x and VirtualBox host-only 192.168.56.x
+            if (o[0] == 169 && o[1] == 254) || (o[0] == 192 && o[1] == 168 && o[2] == 56) {
+                continue;
+            }
             let prefix = [o[0], o[1], o[2]];
             if !prefixes.contains(&prefix) {
                 prefixes.push(prefix);
             }
         }
 
-        prefixes.sort_by_key(|p| if p[0] == 192 && p[1] == 168 { 0 } else { 1 });
-        prefixes.truncate(2);
+        prefixes.sort_by_key(|p| {
+            if p[0] == 192 && p[1] == 168 && (p[2] == 0 || p[2] == 1 || p[2] == 29 || p[2] == 100) {
+                0
+            } else if p[0] == 192 && p[1] == 168 {
+                1
+            } else if p[0] == 10 {
+                2
+            } else {
+                3
+            }
+        });
+        prefixes.truncate(4);
         (prefixes, own_ips)
     }
 
@@ -1193,6 +1578,78 @@ pub mod commands {
         print_network_escpos(ip, port, buffer, copies).await
     }
     #[tauri::command]
+    pub async fn print_gdi_text(
+        printer_name: String,
+        plain_text: String,
+        paper_width: Option<String>,
+        copies: Option<u32>,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let width = paper_width.unwrap_or_else(|| "80MM".to_string());
+            let count = copies.unwrap_or(1);
+            tokio::task::spawn_blocking(move || {
+                winspool_raw::print_gdi_via_powershell(&printer_name, &plain_text, &width, count)
+                    .map(|_| true)
+            })
+            .await
+            .map_err(|e| format!("GDI print task failed: {}", e))?
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (printer_name, plain_text, paper_width, copies);
+            Err("Windows GDI mode is only applicable on Windows".to_string())
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[derive(serde::Serialize, Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SerialPortDto {
+        pub port: String,
+        pub label: String,
+    }
+
+    #[tauri::command]
+    pub async fn list_serial_ports() -> Result<serde_json::Value, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let list = tokio::task::spawn_blocking(win_serial::list_serial_ports)
+                .await
+                .map_err(|e| format!("Serial port scan failed: {}", e))?;
+            serde_json::to_value(list).map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(serde_json::json!(Vec::<SerialPortDto>::new()))
+        }
+    }
+
+    #[tauri::command]
+    pub async fn print_serial_escpos(
+        port_name: String,
+        baud_rate: Option<u32>,
+        data: Vec<u8>,
+        copies: Option<u32>,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let payload = repeat_escpos_copies(&data, copies.unwrap_or(1));
+            let baud = baud_rate.unwrap_or(9600);
+            tokio::task::spawn_blocking(move || {
+                win_serial::print_serial_bytes(&port_name, baud, &payload).map(|_| true)
+            })
+            .await
+            .map_err(|e| format!("Serial print task failed: {}", e))?
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (port_name, baud_rate, data, copies);
+            Err("COM serial Bluetooth printing is only supported on Windows".to_string())
+        }
+    }
+
+    #[tauri::command]
     pub fn get_lan_hub_info() -> Result<String, String> {
         let lan_ip = crate::lan_sync_hub::get_primary_lan_ip();
         let port = crate::lan_sync_hub::LAN_HUB_PORT;
@@ -1215,6 +1672,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_printers,
             commands::print_raw_escpos,
+            commands::print_gdi_text,
+            commands::list_serial_ports,
+            commands::print_serial_escpos,
             commands::print_network_escpos,
             commands::test_network_printer,
             commands::scan_lan_printers,
@@ -1229,4 +1689,31 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_physical_thermal_printer_ignoring_virtual_drivers() {
+        let sample = vec![
+            "Microsoft Print to PDF".to_string(),
+            "OneNote (Desktop)".to_string(),
+            "EPSON TM-T82 Receipt".to_string(),
+        ];
+        assert!(winspool_raw::is_virtual_printer_name("Microsoft Print to PDF"));
+        assert_eq!(
+            winspool_raw::pick_best_physical_printer(&sample),
+            Some("EPSON TM-T82 Receipt".to_string())
+        );
+    }
+
+    #[test]
+    fn enumerates_windows_printers_and_serial_ports_cleanly() {
+        let printers = winspool_raw::enum_local_printers();
+        assert!(printers.is_ok(), "EnumPrintersW should succeed");
+        let ports = win_serial::list_serial_ports();
+        assert!(ports.len() <= 256);
+    }
 }

@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import { evaluateRestaurantAccount, isFounderEmail } from "@/utils/accountGate";
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
+import { BILLING_PLAN_LIST } from "@/lib/billingPlans";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -24,6 +25,10 @@ import {
   ExternalLink,
   MessageCircle,
   ArrowLeft,
+  CreditCard,
+  Copy,
+  Check,
+  XCircle,
 } from "lucide-react";
 
 export default function FounderConsolePage() {
@@ -34,7 +39,7 @@ export default function FounderConsolePage() {
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [isAuthorized, setIsAuthorized] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<"RESTAURANTS" | "LEADS">("RESTAURANTS");
+  const [activeTab, setActiveTab] = useState<"RESTAURANTS" | "LEADS" | "BILLING">("RESTAURANTS");
   const [restaurants, setRestaurants] = useState<any[]>([]);
   const [demoLeads, setDemoLeads] = useState<any[]>([]);
   const [leadsError, setLeadsError] = useState<string | null>(null);
@@ -44,6 +49,19 @@ export default function FounderConsolePage() {
   const [actionId, setActionId] = useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [blockReasonDraft, setBlockReasonDraft] = useState<Record<string, string>>({});
+
+  // FamApp SaaS Billing Links State
+  const [selectedPlanByRest, setSelectedPlanByRest] = useState<Record<string, string>>({});
+  const [creatingLinkFor, setCreatingLinkFor] = useState<string | null>(null);
+  const [lastCreatedLink, setLastCreatedLink] = useState<{ restaurantName: string; url: string; amount: number } | null>(null);
+  const [copiedToken, setCopiedToken] = useState<string>("");
+  const [billingLoading, setBillingLoading] = useState(false);
+  const [billingSyncing, setBillingSyncing] = useState(false);
+  const [billingLinks, setBillingLinks] = useState<any[]>([]);
+  const [billingOrders, setBillingOrders] = useState<any[]>([]);
+  const [billingTx, setBillingTx] = useState<any[]>([]);
+  const [gatewayState, setGatewayState] = useState<any>(null);
+  const [billingErr, setBillingErr] = useState<string | null>(null);
 
   const showBanner = (msg: string) => {
     setBannerMsg(msg);
@@ -92,10 +110,95 @@ export default function FounderConsolePage() {
       setAuthChecking(false);
       if (allowed) {
         loadConsoleData();
+        loadBillingData(false);
       }
     };
     checkFounder();
   }, []);
+
+  const loadBillingData = async (syncGmail = false) => {
+    if (syncGmail) setBillingSyncing(true);
+    else setBillingLoading(true);
+    setBillingErr(null);
+    try {
+      const res = await fetch(`/api/billing/links${syncGmail ? "?sync=1" : ""}`, { cache: "no-store" });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        setBillingErr(json?.error || "Could not load billing ledger.");
+      } else {
+        setBillingLinks(json.links || []);
+        setBillingOrders(json.orders || []);
+        setBillingTx(json.transactions || []);
+        setGatewayState(json.gatewayState || null);
+        if (syncGmail && json.syncResult) {
+          showBanner(
+            json.syncResult.error
+              ? `Gmail sync notice: ${json.syncResult.error}`
+              : `Gmail synced: checked ${json.syncResult.checkedMessages} new email(s), matched ${json.syncResult.matchedCount} payment(s).`
+          );
+          if (json.syncResult.matchedCount > 0) {
+            void loadConsoleData();
+          }
+        }
+      }
+    } catch (err: any) {
+      setBillingErr(err?.message || "Failed loading billing ledger.");
+    } finally {
+      setBillingLoading(false);
+      setBillingSyncing(false);
+    }
+  };
+
+  const handleGeneratePayLink = async (rest: any) => {
+    const planId = selectedPlanByRest[rest.id] || "test_1";
+    setCreatingLinkFor(rest.id);
+    try {
+      const res = await fetch("/api/billing/links", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restaurantId: rest.id, planId }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok || !json?.payPath) {
+        showBanner(json?.error || "Could not create payment link.");
+        return;
+      }
+      const origin = typeof window !== "undefined" ? window.location.origin : "https://tabletapy.online";
+      const fullUrl = `${origin}${json.payPath}`;
+      navigator.clipboard?.writeText(fullUrl);
+      setLastCreatedLink({
+        restaurantName: rest.name,
+        url: fullUrl,
+        amount: Number(json.link?.amount || 0),
+      });
+      showBanner(`Payment link copied for ${rest.name} (₹${json.link?.amount}).`);
+      void loadBillingData(false);
+    } catch (err: any) {
+      showBanner(err?.message || "Failed generating payment link.");
+    } finally {
+      setCreatingLinkFor(null);
+    }
+  };
+
+  const handleCancelBillingLink = async (linkId: string) => {
+    setActionId(linkId);
+    try {
+      const res = await fetch("/api/billing/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ linkId }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        showBanner(json?.error || "Could not cancel link.");
+      } else {
+        showBanner("Payment link cancelled.");
+        void loadBillingData(false);
+      }
+    } finally {
+      setActionId(null);
+    }
+  };
 
   const updateRestaurantAccount = async (
     rest: any,
@@ -368,7 +471,50 @@ export default function FounderConsolePage() {
             <Users size={15} />
             <span>Demo Requests ({demoLeads.length})</span>
           </button>
+          <button
+            onClick={() => {
+              setActiveTab("BILLING");
+              void loadBillingData(false);
+            }}
+            className={`px-4 py-2 rounded-xl text-[13px] font-semibold flex items-center gap-2 cursor-pointer transition-colors ${
+              activeTab === "BILLING"
+                ? "bg-zinc-900 text-white"
+                : "bg-white border border-zinc-200 text-zinc-600 hover:text-zinc-950"
+            }`}
+          >
+            <CreditCard size={15} />
+            <span>FamApp Pay Links ({billingLinks.length})</span>
+          </button>
         </div>
+
+        {lastCreatedLink && (
+          <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-emerald-950">
+            <div className="min-w-0">
+              <p className="font-bold">
+                Payment link copied for {lastCreatedLink.restaurantName} (₹{lastCreatedLink.amount})
+              </p>
+              <p className="font-mono text-[11px] text-emerald-800 truncate mt-0.5">{lastCreatedLink.url}</p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigator.clipboard?.writeText(lastCreatedLink.url)}
+                className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 font-semibold text-emerald-900 hover:bg-emerald-100/60 cursor-pointer"
+              >
+                Copy Again
+              </button>
+              <a
+                href={lastCreatedLink.url}
+                target="_blank"
+                rel="noreferrer"
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold inline-flex items-center gap-1"
+              >
+                <span>Open</span>
+                <ExternalLink size={11} />
+              </a>
+            </div>
+          </div>
+        )}
 
         {activeTab === "RESTAURANTS" ? (
           <div className="space-y-4">
@@ -443,7 +589,37 @@ export default function FounderConsolePage() {
                       )}
                     </div>
 
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 flex-wrap">
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={selectedPlanByRest[rest.id] || "test_1"}
+                          onChange={(e) =>
+                            setSelectedPlanByRest((prev) => ({ ...prev, [rest.id]: e.target.value }))
+                          }
+                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-zinc-50 text-[12px] font-semibold text-zinc-800 outline-none cursor-pointer"
+                        >
+                          {BILLING_PLAN_LIST.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label} · ₹{p.amount}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={creatingLinkFor === rest.id}
+                          onClick={() => handleGeneratePayLink(rest)}
+                          className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title="Generate hosted FamApp payment link"
+                        >
+                          {creatingLinkFor === rest.id ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <CreditCard size={13} />
+                          )}
+                          <span>Pay Link</span>
+                        </button>
+                      </div>
+
                       <input
                         type="text"
                         value={blockReasonDraft[rest.id] ?? ""}
@@ -508,7 +684,7 @@ export default function FounderConsolePage() {
               )}
             </div>
           </div>
-        ) : (
+        ) : activeTab === "LEADS" ? (
           <div className="space-y-3">
             {leadsError && (
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-[13px] text-amber-900">
@@ -583,6 +759,175 @@ export default function FounderConsolePage() {
                 No demo requests yet. Leads submitted from the homepage founder demo form appear here.
               </div>
             )}
+          </div>
+        ) : (
+          <div className="space-y-5">
+            <div className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-[15px] font-bold text-zinc-950">FamApp Hosted Payment Links &amp; Gmail Sync</h2>
+                <p className="text-[12px] text-zinc-500 mt-0.5">
+                  {gatewayState?.last_polled_at
+                    ? `Last Gmail check: ${new Date(gatewayState.last_polled_at).toLocaleString()}`
+                    : "Gmail REST poller runs automatically while an owner checkout is open."}
+                </p>
+                {gatewayState?.last_poll_error && (
+                  <p className="text-[11.5px] text-rose-600 font-medium mt-1">
+                    Last Gmail error: {gatewayState.last_poll_error}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={billingSyncing}
+                onClick={() => void loadBillingData(true)}
+                className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-black text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw size={13} className={billingSyncing ? "animate-spin" : ""} />
+                <span>{billingSyncing ? "Syncing Gmail..." : "Sync Gmail Now"}</span>
+              </button>
+            </div>
+
+            {billingErr && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-[13px] text-amber-900">
+                {billingErr} — make sure you ran <code className="font-mono">supabase_famapp_billing.sql</code> and set{" "}
+                <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code>.
+              </div>
+            )}
+
+            <div className="bg-white border border-zinc-200/80 rounded-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-zinc-100 flex items-center justify-between">
+                <h3 className="text-[13.5px] font-bold text-zinc-950">Generated Payment Links ({billingLinks.length})</h3>
+                {billingLoading && <Loader2 size={14} className="animate-spin text-zinc-400" />}
+              </div>
+              {billingLinks.length === 0 ? (
+                <p className="p-6 text-center text-xs text-zinc-500">
+                  No payment links generated yet. Pick a plan on any restaurant card and click Pay Link.
+                </p>
+              ) : (
+                <div className="divide-y divide-zinc-100">
+                  {billingLinks.map((lnk) => {
+                    const payUrl =
+                      typeof window !== "undefined"
+                        ? `${window.location.origin}/pay/${lnk.token}`
+                        : `https://tabletapy.online/pay/${lnk.token}`;
+                    return (
+                      <div key={lnk.id} className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-[13.5px] text-zinc-950">
+                              {lnk.restaurants?.name || lnk.restaurant_id}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                                lnk.status === "PAID"
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  : lnk.status === "OPEN"
+                                  ? "bg-amber-50 text-amber-700 border-amber-200"
+                                  : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                              }`}
+                            >
+                              {lnk.status}
+                            </span>
+                            <span className="text-[12px] font-mono font-bold text-zinc-800">
+                              ₹{Number(lnk.amount).toFixed(2)}
+                            </span>
+                            <span className="text-[11.5px] text-zinc-500">{lnk.plan_label}</span>
+                          </div>
+                          <p className="text-[11px] font-mono text-zinc-400 truncate mt-0.5">/pay/{lnk.token}</p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(payUrl);
+                              setCopiedToken(lnk.token);
+                              setTimeout(() => setCopiedToken(""), 1800);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-[11.5px] font-semibold text-zinc-700 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {copiedToken === lnk.token ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                            <span>{copiedToken === lnk.token ? "Copied" : "Copy"}</span>
+                          </button>
+                          <a
+                            href={`/pay/${lnk.token}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-[11.5px] font-semibold text-zinc-700 inline-flex items-center gap-1"
+                          >
+                            <span>Open</span>
+                            <ExternalLink size={11} />
+                          </a>
+                          {lnk.status === "OPEN" && (
+                            <button
+                              type="button"
+                              disabled={actionId === lnk.id}
+                              onClick={() => void handleCancelBillingLink(lnk.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <XCircle size={12} />
+                              <span>Cancel</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-white border border-zinc-200/80 rounded-2xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-zinc-100">
+                  <h3 className="text-[13.5px] font-bold text-zinc-950">Checkout Sessions ({billingOrders.length})</h3>
+                </div>
+                {billingOrders.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-zinc-500">No checkout sessions started yet.</p>
+                ) : (
+                  <div className="divide-y divide-zinc-100 max-h-80 overflow-y-auto">
+                    {billingOrders.map((ord) => (
+                      <div key={ord.order_id} className="px-5 py-3 flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="font-mono font-bold text-zinc-900">{ord.order_id}</span>
+                          <span className="ml-2 text-zinc-500">₹{Number(ord.amount).toFixed(2)}</span>
+                          {ord.late_payment && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-bold">
+                              Late Recovery
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-bold text-[11px] text-zinc-600">{ord.status}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white border border-zinc-200/80 rounded-2xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-zinc-100">
+                  <h3 className="text-[13.5px] font-bold text-zinc-950">FamApp Credit Emails ({billingTx.length})</h3>
+                </div>
+                {billingTx.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-zinc-500">No verified FamApp credit emails matched yet.</p>
+                ) : (
+                  <div className="divide-y divide-zinc-100 max-h-80 overflow-y-auto">
+                    {billingTx.map((tx) => (
+                      <div key={tx.tx_id} className="px-5 py-3 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <span className="font-bold text-emerald-700 font-mono">₹{Number(tx.amount).toFixed(2)}</span>
+                          <span className="ml-2 text-zinc-700">{tx.sender || "UPI Sender"}</span>
+                          {tx.utr && <p className="text-[10.5px] font-mono text-zinc-400">UTR {tx.utr}</p>}
+                        </div>
+                        <span className="text-[11px] font-mono text-zinc-600 shrink-0">
+                          {tx.matched_order_id || "Unmatched"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         )}
       </div>

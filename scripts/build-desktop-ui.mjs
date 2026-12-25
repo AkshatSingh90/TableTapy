@@ -19,6 +19,7 @@ const WEB_ONLY_PATHS = [
   "src/app/orders_app",
   "src/app/captain",
   "src/app/download",
+  "src/app/pay",
   "src/app/privacy",
   "src/app/terms",
   "src/app/(auth)/signup",

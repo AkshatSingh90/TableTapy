@@ -67,6 +67,8 @@ export interface PrinterDevice {
   ip?: string;
   port?: number;
   bluetoothName?: string;
+  serialPort?: string; // e.g. "COM4" for Windows paired Bluetooth SPP / USB Serial printers
+  baudRate?: number; // e.g. 9600 or 115200
   roles: Array<'BILL' | 'KOT' | 'TOKEN'>;
   categories?: string[]; // e.g. ['Drinks', 'Beverages']. Empty or ['ALL'] means all items.
   paperWidth?: '80MM' | '58MM';
@@ -74,6 +76,11 @@ export interface PrinterDevice {
   isDefaultBill?: boolean;
   isDefaultKot?: boolean;
   gdiMode?: boolean; // Forces Windows GDI text printing for budget non-RAW USB printers
+}
+
+export interface SerialPortInfo {
+  port: string;
+  label: string;
 }
 
 const PRINT_BRIDGE_URL_KEY = 'tabletapy_local_print_bridge_url';
@@ -227,8 +234,13 @@ const endpointQueues = new Map<string, Promise<any>>();
 function getDeviceEndpointKey(device: PrinterDevice): string {
   if (device.type === 'NETWORK') {
     const ip = (device.ip || '127.0.0.1').trim();
-    const port = device.port || 9100;
+    const port = Math.max(1, Math.min(65535, Math.floor(Number(device.port) || 9100)));
     return `net:${ip}:${port}`;
+  }
+  if (device.type === 'BLUETOOTH') {
+    if (device.serialPort) return `com:${device.serialPort.trim().toUpperCase()}`;
+    if (device.windowsPrinterName) return `usb:${device.windowsPrinterName.trim().toLowerCase()}`;
+    return `bt:${(device.bluetoothName || device.name || 'ble').trim().toLowerCase()}`;
   }
   const winName = (device.windowsPrinterName || '').trim().toLowerCase() || '__default__';
   return `usb:${winName}`;
@@ -261,11 +273,14 @@ export async function getInstalledPrinters(): Promise<string[]> {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const printers = await invoke<string[]>('list_printers');
-      if (Array.isArray(printers) && printers.length > 0) {
+      if (Array.isArray(printers)) {
         return sortPrintersThermalFirst(printers);
       }
     } catch (err) {
-      console.warn('[Thermal Bridge] Tauri list_printers notice, checking local hardware API:', err);
+      console.warn('[Thermal Bridge] Tauri list_printers error:', err);
+    }
+    if (!getLocalPrintBridgeUrl()) {
+      return [];
     }
   }
 
@@ -292,6 +307,19 @@ export async function getInstalledPrinters(): Promise<string[]> {
   }
 
   return [];
+}
+
+/** List paired Windows COM / Bluetooth Serial ports via native Tauri registry query */
+export async function getSerialComPorts(): Promise<SerialPortInfo[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const ports = await invoke<SerialPortInfo[]>('list_serial_ports');
+    return Array.isArray(ports) ? ports : [];
+  } catch (err) {
+    console.warn('[Thermal Bridge] list_serial_ports error:', err);
+    return [];
+  }
 }
 
 /**
@@ -512,7 +540,7 @@ export interface LanScanResult {
  * Uses native Rust async TCP probing in Desktop App, or `/api/hardware/scan-lan` on localhost.
  */
 export async function discoverLanPrinters(port: number = 9100): Promise<LanScanResult> {
-  const cleanPort = port > 0 && port <= 65535 ? port : 9100;
+  const cleanPort = port > 0 && port <= 65535 ? Math.floor(Number(port)) : 9100;
 
   if (isTauriEnvironment()) {
     try {
@@ -524,13 +552,21 @@ export async function discoverLanPrinters(port: number = 9100): Promise<LanScanR
           subnets: Array.isArray(res.subnets) ? res.subnets : [],
         };
       }
-    } catch (err) {
-      console.warn('[Thermal Bridge] Tauri scan_lan_printers fallback to local API:', err);
+      return { printers: [], subnets: [] };
+    } catch (err: any) {
+      console.warn('[Thermal Bridge] Tauri scan_lan_printers error:', err);
+      if (!getLocalPrintBridgeUrl()) {
+        throw new Error(typeof err === 'string' ? err : err?.message || 'Could not scan LAN printers from desktop app.');
+      }
     }
   }
 
   if (typeof window !== 'undefined') {
-    const res = await fetchWithTimeout(`/api/hardware/scan-lan?port=${cleanPort}&_t=${Date.now()}`, {
+    const bridgeBase = getLocalPrintBridgeUrl();
+    const scanUrl = bridgeBase
+      ? `${bridgeBase}/api/hardware/scan-lan?port=${cleanPort}&_t=${Date.now()}`
+      : `/api/hardware/scan-lan?port=${cleanPort}&_t=${Date.now()}`;
+    const res = await fetchWithTimeout(scanUrl, {
       cache: 'no-store',
       headers: { 'Cache-Control': 'no-cache' },
     }, 12000);
@@ -552,7 +588,7 @@ export async function discoverLanPrinters(port: number = 9100): Promise<LanScanR
  */
 export async function testNetworkPrinter(ip: string, port: number = 9100): Promise<{ success: boolean; message: string }> {
   const cleanIp = ip.trim();
-  const cleanPort = port || 9100;
+  const cleanPort = Math.max(1, Math.min(65535, Math.floor(Number(port) || 9100)));
 
   // 1. Try Tauri native socket
   if (isTauriEnvironment()) {
@@ -561,17 +597,18 @@ export async function testNetworkPrinter(ip: string, port: number = 9100): Promi
       await invoke('test_network_printer', { ip: cleanIp, port: cleanPort });
       return { success: true, message: `Connected successfully to Printer at ${cleanIp}:${cleanPort}` };
     } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || '';
-      if (msg && (msg.includes('unreachable') || msg.includes('resolve') || msg.includes('timed out'))) {
+      const msg = typeof err === 'string' ? err : err?.message || `Could not connect to ${cleanIp}:${cleanPort}`;
+      if (!getLocalPrintBridgeUrl()) {
         return { success: false, message: msg };
       }
-      // Fall through to local API only if IPC transport itself wasn't available
     }
   }
 
   // 2. Localhost Next.js Socket Test
   try {
-    const res = await fetchWithTimeout('/api/hardware/ping', {
+    const bridgeBase = getLocalPrintBridgeUrl();
+    const pingUrl = bridgeBase ? `${bridgeBase}/api/hardware/ping` : '/api/hardware/ping';
+    const res = await fetchWithTimeout(pingUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ip: cleanIp, port: cleanPort })
@@ -588,32 +625,56 @@ export async function testNetworkPrinter(ip: string, port: number = 9100): Promi
  */
 export async function testPingSpecificDevice(device: PrinterDevice): Promise<{ success: boolean; message: string }> {
   if (device.type === 'NETWORK') {
-    const ip = device.ip || '127.0.0.1';
-    const port = device.port || 9100;
+    const ip = (device.ip || '127.0.0.1').trim();
+    const port = Math.max(1, Math.min(65535, Math.floor(Number(device.port) || 9100)));
     return testNetworkPrinter(ip, port);
-  } else {
-    // USB: check if Windows driver is reachable in installed printers
-    const installed = await getInstalledPrinters();
-    const target = device.windowsPrinterName || '';
-    if (!target) {
-      const firstReal = installed.find((p) => !isVirtualWindowsPrinter(p));
-      if (firstReal) {
-        return { success: true, message: `Windows default spooler active (detected "${firstReal}")` };
-      }
-      return { success: true, message: `Using Windows default spooler printer` };
-    }
-    if (isVirtualWindowsPrinter(target)) {
-      return {
-        success: false,
-        message: `"${target}" is a Windows virtual document printer (not an ESC/POS thermal printer). Select your USB POS printer driver.`,
-      };
-    }
-    const found = installed.some(p => p.toLowerCase().includes(target.toLowerCase()));
-    if (found) {
-      return { success: true, message: `Connected to Windows printer driver "${target}"` };
-    }
-    return { success: false, message: `Printer "${target}" not found in Windows installed printers. Run Scan USB.` };
   }
+  if (device.type === 'BLUETOOTH') {
+    if (isTauriEnvironment()) {
+      if (device.serialPort) {
+        const ports = await getSerialComPorts();
+        const found = ports.some((p) => p.port.toUpperCase() === device.serialPort?.trim().toUpperCase());
+        return found
+          ? { success: true, message: `Bluetooth COM port ${device.serialPort} is ready` }
+          : { success: false, message: `Serial port ${device.serialPort} not active. Power on Bluetooth printer and pair in Windows.` };
+      }
+      if (device.windowsPrinterName) {
+        const installed = await getInstalledPrinters();
+        const found = installed.some((p) => p.toLowerCase().includes(device.windowsPrinterName!.toLowerCase()));
+        return found
+          ? { success: true, message: `Bluetooth Windows driver "${device.windowsPrinterName}" ready` }
+          : { success: false, message: `Driver "${device.windowsPrinterName}" not found in Windows printers.` };
+      }
+      return { success: false, message: 'Select a Bluetooth COM Port or Windows Printer driver in Settings.' };
+    }
+    const key = (device.bluetoothName || device.name || 'bluetooth').toLowerCase();
+    const paired = bluetoothCharCache.has(key) || bluetoothCharCache.size > 0;
+    return paired
+      ? { success: true, message: `BLE Bluetooth device "${device.bluetoothName || device.name}" paired` }
+      : { success: false, message: 'Click Pair BLE Printer in Settings first.' };
+  }
+
+  // USB: check if Windows driver is reachable in installed printers
+  const installed = await getInstalledPrinters();
+  const target = device.windowsPrinterName || '';
+  if (!target) {
+    const firstReal = installed.find((p) => !isVirtualWindowsPrinter(p));
+    if (firstReal) {
+      return { success: true, message: `Physical USB printer detected ("${firstReal}")` };
+    }
+    return { success: false, message: `No physical USB thermal printer detected on Windows. Connect your printer and run Scan USB.` };
+  }
+  if (isVirtualWindowsPrinter(target)) {
+    return {
+      success: false,
+      message: `"${target}" is a Windows virtual document printer (not an ESC/POS thermal printer). Select your USB POS printer driver.`,
+    };
+  }
+  const found = installed.some(p => p.toLowerCase().includes(target.toLowerCase()));
+  if (found) {
+    return { success: true, message: `Connected to Windows printer driver "${target}"` };
+  }
+  return { success: false, message: `Printer "${target}" not found in Windows installed printers. Run Scan USB.` };
 }
 
 /** Check if at least one enabled Kitchen KOT printer is configured */
@@ -631,10 +692,58 @@ async function attemptPrintOnce(
   totalCopies: number
 ): Promise<{ success: boolean; error?: string; transient?: boolean }> {
   const plainText = buildPlainTextSlip(payloadChit);
+  const paperWidth = payloadChit.paperWidth || device.paperWidth || '80MM';
 
-  // 0. Direct Web Bluetooth Mobile / Tablet Printing
+  // 0. Bluetooth Printing:
+  //    - Windows Tauri Desktop: native COM serial port (SPP) or Bluetooth Windows Spooler driver
+  //    - Browser (Chrome/Android): Web Bluetooth GATT
   if (device.type === 'BLUETOOTH') {
     const rawBytes = buildEscposByteArray(payloadChit);
+    if (isTauriEnvironment()) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        if (device.serialPort && device.serialPort.trim()) {
+          await invoke('print_serial_escpos', {
+            portName: device.serialPort.trim().toUpperCase(),
+            baudRate: Math.max(1200, Math.floor(Number(device.baudRate) || 9600)),
+            data: rawBytes,
+            copies: totalCopies,
+          });
+          return { success: true };
+        }
+        if (device.windowsPrinterName && device.windowsPrinterName.trim()) {
+          try {
+            await invoke('print_raw_escpos', {
+              printerName: device.windowsPrinterName.trim(),
+              data: rawBytes,
+              copies: totalCopies,
+            });
+            return { success: true };
+          } catch (rawErr: any) {
+            const rawMsg = typeof rawErr === 'string' ? rawErr : rawErr?.message || '';
+            if (rawMsg.includes('rejected RAW') || rawMsg.includes('StartDocPrinter') || rawMsg.includes('WritePrinter')) {
+              await invoke('print_gdi_text', {
+                printerName: device.windowsPrinterName.trim(),
+                plainText,
+                paperWidth,
+                copies: totalCopies,
+              });
+              return { success: true };
+            }
+            throw rawErr;
+          }
+        }
+        return {
+          success: false,
+          error: `Bluetooth printer "${device.name}" needs a COM Port (e.g. COM4) or Windows Printer Driver selected in Settings -> POS & Hardware.`,
+          transient: false,
+        };
+      } catch (err: any) {
+        const msg = typeof err === 'string' ? err : err?.message || `Bluetooth print failed for ${device.name}`;
+        return { success: false, error: msg, transient: true };
+      }
+    }
+
     const btRes = await printEscposViaBluetooth(
       device.bluetoothName || device.name || 'Bluetooth Printer',
       rawBytes,
@@ -643,15 +752,15 @@ async function attemptPrintOnce(
     return { ...btRes, transient: false };
   }
 
-  // 1. Native Desktop Tauri Engine (unless device explicitly forces GDI budget printer mode)
-  if (isTauriEnvironment() && !(device.type === 'USB' && device.gdiMode)) {
+  // 1. Native Desktop Tauri Engine (handles RAW ESC/POS, automatic GDI fallback, and Network TCP natively)
+  if (isTauriEnvironment()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      const rawBytes = buildEscposByteArray(payloadChit);
 
       if (device.type === 'NETWORK') {
         const ip = (device.ip || '127.0.0.1').trim();
-        const port = device.port || 9100;
+        const port = Math.max(1, Math.min(65535, Math.floor(Number(device.port) || 9100)));
+        const rawBytes = buildEscposByteArray(payloadChit);
         await invoke('print_network_escpos', {
           ip,
           port,
@@ -659,32 +768,50 @@ async function attemptPrintOnce(
           copies: totalCopies,
         });
         return { success: true };
-      } else {
-        await invoke('print_raw_escpos', {
-          printerName: device.windowsPrinterName || '',
-          data: rawBytes,
+      }
+
+      const winName = (device.windowsPrinterName || '').trim();
+      if (device.gdiMode) {
+        await invoke('print_gdi_text', {
+          printerName: winName,
+          plainText,
+          paperWidth,
           copies: totalCopies,
         });
         return { success: true };
       }
+
+      const rawBytes = buildEscposByteArray(payloadChit);
+      try {
+        await invoke('print_raw_escpos', {
+          printerName: winName,
+          data: rawBytes,
+          copies: totalCopies,
+        });
+        return { success: true };
+      } catch (rawErr: any) {
+        const rawMsg = typeof rawErr === 'string' ? rawErr : rawErr?.message || '';
+        const isSpoolerRawReject =
+          rawMsg.includes('WritePrinter') ||
+          rawMsg.includes('StartDocPrinter') ||
+          rawMsg.includes('rejected RAW');
+
+        if (isSpoolerRawReject) {
+          console.warn(`[Thermal Bridge] RAW rejected by "${device.name}", falling back natively to Windows GDI...`);
+          await invoke('print_gdi_text', {
+            printerName: winName,
+            plainText,
+            paperWidth,
+            copies: totalCopies,
+          });
+          return { success: true };
+        }
+        throw rawErr;
+      }
     } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || '';
-      console.warn(`[Thermal Bridge] Tauri print error for "${device.name}":`, msg || err);
-
-      // If USB RAW spooler rejected (budget GDI printer), fall through to local API GDI fallback
-      const isSpoolerRawReject =
-        device.type === 'USB' &&
-        (msg.includes('WritePrinter') || msg.includes('StartDocPrinter') || msg.includes('rejected RAW'));
-
-      if (
-        !isSpoolerRawReject &&
-        msg &&
-        (msg.includes('printer') ||
-          msg.includes('winspool') ||
-          msg.includes('resolve') ||
-          msg.includes('reach') ||
-          msg.includes('timed out'))
-      ) {
+      const msg = typeof err === 'string' ? err : err?.message || `Desktop print error for ${device.name}`;
+      console.warn(`[Thermal Bridge] Tauri print error for "${device.name}":`, msg);
+      if (!getLocalPrintBridgeUrl()) {
         return { success: false, error: msg, transient: true };
       }
     }
@@ -696,7 +823,10 @@ async function attemptPrintOnce(
     const printEndpoint = bridgeBase ? `${bridgeBase}/api/hardware/print` : '/api/hardware/print';
     const networkConfig =
       device.type === 'NETWORK'
-        ? { ip: (device.ip || '127.0.0.1').trim(), port: device.port || 9100 }
+        ? {
+            ip: (device.ip || '127.0.0.1').trim(),
+            port: Math.max(1, Math.min(65535, Math.floor(Number(device.port) || 9100))),
+          }
         : undefined;
 
     const res = await fetchWithTimeout(

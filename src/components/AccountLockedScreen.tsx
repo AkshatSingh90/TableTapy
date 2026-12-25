@@ -1,11 +1,12 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { ShieldAlert, LogOut, MessageCircle, Clock } from "lucide-react";
+import { ShieldAlert, LogOut, MessageCircle, Clock, CreditCard, ExternalLink } from "lucide-react";
 import { AccountGateInfo } from "@/utils/accountGate";
 
 interface AccountLockedScreenProps {
+  restaurantId?: string;
   restaurantName?: string;
   gate: AccountGateInfo;
   onSignOut?: () => void;
@@ -14,12 +15,30 @@ interface AccountLockedScreenProps {
 }
 
 export function AccountLockedScreen({
+  restaurantId,
   restaurantName,
   gate,
   onSignOut,
   isFounder = false,
   contextLabel = "Admin & POS Access",
 }: AccountLockedScreenProps) {
+  const [openPayLink, setOpenPayLink] = useState<{ token: string; amount: number; plan_label: string } | null>(null);
+
+  useEffect(() => {
+    if (!restaurantId) return;
+    let cancelled = false;
+    fetch(`/api/billing/owner?restaurantId=${encodeURIComponent(restaurantId)}`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((json) => {
+        if (!cancelled && json?.ok && json?.openLink?.token) {
+          setOpenPayLink(json.openLink);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [restaurantId]);
   const isExpired = gate.status === "EXPIRED";
   const supportEmail = process.env.NEXT_PUBLIC_SUPPORT_EMAIL || "support@tabletapy.online";
   const supportWhatsapp = process.env.NEXT_PUBLIC_FOUNDER_WHATSAPP || "";
@@ -82,6 +101,18 @@ export function AccountLockedScreen({
         </div>
 
         <div className="mt-6 space-y-2.5">
+          {openPayLink && (
+            <Link
+              href={`/pay/${openPayLink.token}`}
+              className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13.5px] font-semibold flex items-center justify-center gap-2 transition-colors shadow-sm"
+            >
+              <CreditCard size={16} />
+              <span>
+                Pay {openPayLink.plan_label} (₹{Number(openPayLink.amount).toFixed(0)})
+              </span>
+              <ExternalLink size={14} />
+            </Link>
+          )}
           {isFounder && (
             <Link
               href="/founder"

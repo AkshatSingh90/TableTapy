@@ -38,7 +38,7 @@ import {
 } from "@/utils/roleAccess";
 import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
-import { startPrintQueueAutoDrain } from "@/lib/thermalPrinterBridge";
+import { startPrintQueueAutoDrain, syncPrinterDevicesFromCloud } from "@/lib/thermalPrinterBridge";
 import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
 import {
   ActiveShiftSession,
@@ -69,6 +69,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   useEffect(() => {
     if (!dashboardRestaurantId) return;
+    void syncPrinterDevicesFromCloud(supabase, dashboardRestaurantId);
     const syncPinFlags = () => {
       setAdminPinSet(Boolean(readAdminPinLocal(dashboardRestaurantId)));
       setAdminUnlocked(isAdminPinUnlocked(dashboardRestaurantId));
@@ -101,10 +102,19 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     window.addEventListener(SHIFT_STATE_EVENT, onShiftSync);
     window.addEventListener("focus", runSmartDaySync);
     document.addEventListener("visibilitychange", onVisibility);
+
+    const onPrintFailed = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      const errMsg = String(detail?.error || "Check Settings -> POS & Hardware.").trim();
+      showDashboardAlert(`Print failed: ${errMsg}`, "error", 9000, { alertKey: "print-failed" });
+    };
+    window.addEventListener("tabletapy_print_failed", onPrintFailed);
+
     return () => {
       window.removeEventListener(SHIFT_STATE_EVENT, onShiftSync);
       window.removeEventListener("focus", runSmartDaySync);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("tabletapy_print_failed", onPrintFailed);
     };
   }, [dashboardRestaurantId]);
 

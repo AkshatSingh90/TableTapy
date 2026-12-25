@@ -68,7 +68,9 @@ import {
   isVirtualWindowsPrinter,
   pairBluetoothThermalPrinter,
   getLocalPrintBridgeUrl,
-  setLocalPrintBridgeUrl
+  setLocalPrintBridgeUrl,
+  getSerialComPorts,
+  SerialPortInfo
 } from "@/lib/thermalPrinterBridge";
 import { getLanHubUrl, setLanHubUrl, getTauriLanHubInfo } from "@/lib/lanSyncRelay";
 import { 
@@ -119,6 +121,7 @@ export default function SettingsPage() {
   
   // Thermal Hardware & KOT Configuration
   const [installedPrinters, setInstalledPrinters] = useState<string[]>([]);
+  const [serialPorts, setSerialPorts] = useState<SerialPortInfo[]>([]);
   const [loadingPrinters, setLoadingPrinters] = useState(false);
   const [selectedPrinter, setSelectedPrinter] = useState<string>('');
   const [kotPrinterType, setKotPrinterType] = useState<'same' | 'windows' | 'network'>('same');
@@ -155,6 +158,8 @@ export default function SettingsPage() {
     ip: string;
     port: number;
     bluetoothName?: string;
+    serialPort?: string;
+    baudRate?: number;
     roles: Array<'BILL' | 'KOT' | 'TOKEN'>;
     routeAllCategories: boolean;
     categories: string[];
@@ -171,6 +176,8 @@ export default function SettingsPage() {
     ip: '127.0.0.1',
     port: 9100,
     bluetoothName: '',
+    serialPort: '',
+    baudRate: 9600,
     roles: ['KOT'],
     routeAllCategories: true,
     categories: [],
@@ -385,17 +392,14 @@ export default function SettingsPage() {
           }
         } catch {}
 
-        // Query installed Windows printers from desktop bridge
+        // Query installed Windows printers & COM serial ports from desktop bridge
         try {
-          let list = await getInstalledPrinters();
-          if (list.length === 0) {
-            const res = await fetch(`/api/hardware/printers?_t=${Date.now()}`);
-            if (res.ok) {
-              const data = await res.json();
-              if (Array.isArray(data.printers) && data.printers.length > 0) list = data.printers;
-            }
-          }
+          const [list, ports] = await Promise.all([
+            getInstalledPrinters(),
+            getSerialComPorts(),
+          ]);
           setInstalledPrinters(list);
+          setSerialPorts(ports);
         } catch {}
       } catch (err) {
         console.error("Failed to load settings:", err);
@@ -408,20 +412,18 @@ export default function SettingsPage() {
   const refreshPrinters = async () => {
     setLoadingPrinters(true);
     try {
-      let list = await getInstalledPrinters();
-      if (list.length === 0) {
-        const res = await fetch(`/api/hardware/printers?_t=${Date.now()}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.printers) && data.printers.length > 0) list = data.printers;
-        }
-      }
+      const [list, ports] = await Promise.all([
+        getInstalledPrinters(),
+        getSerialComPorts(),
+      ]);
       setInstalledPrinters(list);
+      setSerialPorts(ports);
+      const physicalCount = list.filter((p) => !isVirtualWindowsPrinter(p)).length;
       setPrinterFeedback({ 
-        type: list.length > 0 ? 'success' : 'error', 
-        message: list.length > 0 
-          ? `Detected ${list.length} installed Windows printer(s).` 
-          : 'No Windows printers detected. Check Windows Settings > Printers & Scanners.' 
+        type: list.length > 0 || ports.length > 0 ? 'success' : 'error', 
+        message: list.length > 0 || ports.length > 0
+          ? `Detected ${list.length} Windows printer(s)${physicalCount === 0 ? ' (only virtual PDF/XPS)' : ''}${ports.length > 0 ? ` and ${ports.length} COM port(s)` : ''}.` 
+          : 'No Windows printers or COM ports detected. Check USB/Bluetooth connection in Windows Settings.' 
       });
     } catch (err: any) {
       setPrinterFeedback({ type: 'error', message: err?.message || 'Failed to detect printers' });
@@ -661,6 +663,8 @@ export default function SettingsPage() {
       ip: dev.ip || '127.0.0.1',
       port: dev.port || 9100,
       bluetoothName: dev.bluetoothName || '',
+      serialPort: dev.serialPort || '',
+      baudRate: dev.baudRate || 9600,
       roles: dev.roles.length > 0 ? dev.roles : ['KOT'],
       routeAllCategories: isAll,
       categories: isAll ? [] : (dev.categories || []),
@@ -692,10 +696,15 @@ export default function SettingsPage() {
       id: modalForm.id,
       name: modalForm.name.trim(),
       type: modalForm.type,
-      windowsPrinterName: modalForm.type === 'USB' ? modalForm.windowsPrinterName : undefined,
+      windowsPrinterName:
+        modalForm.type === 'USB' || (modalForm.type === 'BLUETOOTH' && !modalForm.serialPort)
+          ? modalForm.windowsPrinterName
+          : undefined,
       ip: modalForm.type === 'NETWORK' ? modalForm.ip.trim() : undefined,
-      port: modalForm.type === 'NETWORK' ? (modalForm.port || 9100) : undefined,
+      port: modalForm.type === 'NETWORK' ? (Math.max(1, Math.min(65535, Math.floor(Number(modalForm.port) || 9100)))) : undefined,
       bluetoothName: modalForm.type === 'BLUETOOTH' ? (modalForm.bluetoothName || modalForm.name.trim()) : undefined,
+      serialPort: modalForm.type === 'BLUETOOTH' && modalForm.serialPort ? modalForm.serialPort.trim().toUpperCase() : undefined,
+      baudRate: modalForm.type === 'BLUETOOTH' && modalForm.serialPort ? (modalForm.baudRate || 9600) : undefined,
       roles: modalForm.roles,
       categories: modalForm.routeAllCategories || modalForm.categories.length === 0 ? ['ALL'] : modalForm.categories,
       paperWidth: modalForm.paperWidth,
@@ -2056,8 +2065,10 @@ export default function SettingsPage() {
                                   {dev.type === 'NETWORK'
                                     ? `${dev.ip || '127.0.0.1'}:${dev.port || 9100}`
                                     : dev.type === 'BLUETOOTH'
-                                      ? (dev.bluetoothName || dev.name || 'Paired BLE Device')
-                                      : (dev.windowsPrinterName || 'Default System Printer')}
+                                      ? (dev.serialPort
+                                          ? `${dev.serialPort} (${dev.baudRate || 9600} baud)`
+                                          : dev.windowsPrinterName || dev.bluetoothName || dev.name || 'Bluetooth Printer')
+                                      : (dev.windowsPrinterName || 'Auto Thermal / Default')}
                                 </span>
                                 {dev.type === 'NETWORK' && (
                                   <button
@@ -2949,34 +2960,116 @@ export default function SettingsPage() {
             {/* 3. Driver or IP & Port */}
             {modalForm.type === 'BLUETOOTH' ? (
               <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <span className="text-xs font-semibold text-zinc-800 block">Bluetooth Thermal Pairing</span>
-                    <span className="text-[11px] text-zinc-500">Works on Chrome / Edge / Android tablets directly over BLE.</span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={pairingBt}
-                    onClick={async () => {
-                      setPairingBt(true);
-                      const res = await pairBluetoothThermalPrinter();
-                      setPairingBt(false);
-                      if (res.success && res.deviceName) {
-                        setModalForm((prev) => ({ ...prev, bluetoothName: res.deviceName }));
-                        setModalPingResult({ type: 'success', message: `Paired with ${res.deviceName}` });
-                      } else {
-                        setModalPingResult({ type: 'error', message: res.error || 'Bluetooth pairing failed' });
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-black text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    {pairingBt ? 'Pairing...' : 'Pair BLE Printer'}
-                  </button>
-                </div>
-                {modalForm.bluetoothName && (
-                  <p className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
-                    Paired Device: {modalForm.bluetoothName}
-                  </p>
+                {isDesktopApp ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-semibold text-zinc-800 block">
+                          Windows Bluetooth Printer (COM Port or Driver)
+                        </span>
+                        <span className="text-[11px] text-zinc-500">
+                          Pair the printer in Windows Settings → Bluetooth first, then select its COM port or Windows driver below.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={refreshPrinters}
+                        disabled={loadingPrinters}
+                        className="px-2.5 py-1.5 bg-white hover:bg-zinc-100 border border-zinc-200 rounded-lg text-[11px] font-medium text-zinc-700 flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw size={11} className={loadingPrinters ? 'animate-spin' : ''} />
+                        <span>Scan Ports</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <div className="col-span-2">
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          Bluetooth / Serial COM Port
+                        </label>
+                        <select
+                          value={modalForm.serialPort || ''}
+                          onChange={(e) => setModalForm((prev) => ({ ...prev, serialPort: e.target.value }))}
+                          className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:border-zinc-900"
+                        >
+                          <option value="">-- Or use Windows Driver below --</option>
+                          {serialPorts.map((sp) => (
+                            <option key={sp.port} value={sp.port}>
+                              {sp.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          Baud Rate
+                        </label>
+                        <select
+                          value={modalForm.baudRate || 9600}
+                          onChange={(e) => setModalForm((prev) => ({ ...prev, baudRate: parseInt(e.target.value, 10) || 9600 }))}
+                          disabled={!modalForm.serialPort}
+                          className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none disabled:opacity-50"
+                        >
+                          <option value={9600}>9600</option>
+                          <option value={19200}>19200</option>
+                          <option value={38400}>38400</option>
+                          <option value={115200}>115200</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {!modalForm.serialPort && (
+                      <div>
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          Bluetooth Windows Printer Driver (if not COM port)
+                        </label>
+                        <select
+                          value={modalForm.windowsPrinterName}
+                          onChange={(e) => setModalForm((prev) => ({ ...prev, windowsPrinterName: e.target.value }))}
+                          className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 outline-none focus:border-zinc-900"
+                        >
+                          <option value="">(Select Bluetooth Windows Driver)</option>
+                          {installedPrinters.map((p) => (
+                            <option key={p} value={p}>
+                              {p}{isVirtualWindowsPrinter(p) ? ' (Virtual / Non-Thermal)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-semibold text-zinc-800 block">Bluetooth Thermal Pairing</span>
+                        <span className="text-[11px] text-zinc-500">Works on Chrome / Edge / Android tablets directly over BLE.</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={pairingBt}
+                        onClick={async () => {
+                          setPairingBt(true);
+                          const res = await pairBluetoothThermalPrinter();
+                          setPairingBt(false);
+                          if (res.success && res.deviceName) {
+                            setModalForm((prev) => ({ ...prev, bluetoothName: res.deviceName }));
+                            setModalPingResult({ type: 'success', message: `Paired with ${res.deviceName}` });
+                          } else {
+                            setModalPingResult({ type: 'error', message: res.error || 'Bluetooth pairing failed' });
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-black text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {pairingBt ? 'Pairing...' : 'Pair BLE Printer'}
+                      </button>
+                    </div>
+                    {modalForm.bluetoothName && (
+                      <p className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
+                        Paired Device: {modalForm.bluetoothName}
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             ) : modalForm.type === 'NETWORK' ? (

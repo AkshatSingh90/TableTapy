@@ -174,6 +174,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   if (accountGate?.isLocked) {
     return (
       <AccountLockedScreen
+        restaurantId={restaurant?.id}
         restaurantName={restaurant?.name}
         gate={accountGate}
         onSignOut={handleSignOut}

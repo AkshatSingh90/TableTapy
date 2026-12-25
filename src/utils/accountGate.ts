@@ -50,7 +50,7 @@ export function evaluateRestaurantAccount(restaurant: any): AccountGateInfo {
     .toUpperCase();
 
   const trialEndsAt: string | null =
-    restaurant.trial_ends_at || embedded.trialEndsAt || null;
+    embedded.subscriptionEndsAt || restaurant.trial_ends_at || embedded.trialEndsAt || null;
 
   const plan: string =
     restaurant.subscription_plan ||
@@ -76,8 +76,11 @@ export function evaluateRestaurantAccount(restaurant: any): AccountGateInfo {
   }
 
   let daysLeft: number | null = null;
-  if (trialEndsAt && status === "TRIAL") {
-    const msRemaining = new Date(trialEndsAt).getTime() - Date.now();
+  const paidExpiryIso: string | null = embedded.subscriptionEndsAt || null;
+  const effectiveEndIso = status === "TRIAL" ? trialEndsAt : status === "ACTIVE" ? paidExpiryIso : null;
+
+  if (effectiveEndIso && (status === "TRIAL" || status === "ACTIVE")) {
+    const msRemaining = new Date(effectiveEndIso).getTime() - Date.now();
     if (!Number.isNaN(msRemaining)) {
       if (msRemaining <= 0) {
         status = "EXPIRED";
@@ -95,7 +98,9 @@ export function evaluateRestaurantAccount(restaurant: any): AccountGateInfo {
     (status === "BLOCKED"
       ? "This restaurant account has been paused by TableTapy administration."
       : status === "EXPIRED"
-      ? "Your 14-day TableTapy trial has ended. Activate a plan to continue service."
+      ? paidExpiryIso
+        ? "Your TableTapy subscription has expired. Renew your plan to continue service."
+        : "Your 14-day TableTapy trial has ended. Activate a plan to continue service."
       : "");
 
   return {
