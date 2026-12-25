@@ -10,6 +10,7 @@ import {
   resolveOwnerSessionAndRestaurant,
 } from "@/utils/adminConfig";
 import { Check, Copy, ExternalLink, Loader2, Plus, Printer, QrCode, Trash2, X } from "lucide-react";
+import { normalizeTableIdentifier } from "@/utils/tableSessionPin";
 
 export default function AdminTablesPage() {
   const supabase = createClient();
@@ -77,13 +78,44 @@ export default function AdminTablesPage() {
     setFormError("");
 
     try {
+      const trimmedName = form.name.trim();
+      const normInput = normalizeTableIdentifier(trimmedName);
+
+      const localConflict = tables.find(
+        (t) =>
+          t.name.trim().toLowerCase() === trimmedName.toLowerCase() ||
+          (normInput && normalizeTableIdentifier(t.name) === normInput)
+      );
+      if (localConflict) {
+        setFormError(
+          `Table "${localConflict.name}" already exists in "${tableZones[localConflict.id] || "Main Floor"}". Use a unique name.`
+        );
+        setSaving(false);
+        return;
+      }
+
+      const { data: cloudExisting } = await supabase
+        .from("locations")
+        .select("id, name")
+        .eq("restaurant_id", restaurantId);
+      const cloudConflict = (cloudExisting || []).find(
+        (t: any) =>
+          String(t.name || "").trim().toLowerCase() === trimmedName.toLowerCase() ||
+          (normInput && normalizeTableIdentifier(t.name || "") === normInput)
+      );
+      if (cloudConflict) {
+        setFormError(`Table "${cloudConflict.name}" already exists on another floor/zone.`);
+        setSaving(false);
+        return;
+      }
+
       const secureCode = Math.random().toString(36).substring(2, 8).toUpperCase();
       const { data: inserted, error } = await supabase
         .from("locations")
         .insert({
           restaurant_id: restaurantId,
           type: "TABLE",
-          name: form.name.trim(),
+          name: trimmedName,
           secure_code: secureCode,
         })
         .select()
@@ -116,14 +148,49 @@ export default function AdminTablesPage() {
 
   const handleDeleteTable = async (loc: AdminTableRecord) => {
     if (!confirm(`Delete table "${loc.name}" and deactivate its QR code?`)) return;
-    const { error } = await supabase
+    const { data: deletedRows, error } = await supabase
       .from("locations")
       .delete()
       .eq("id", loc.id)
-      .eq("restaurant_id", restaurantId);
-    if (!error) {
-      setTables((prev) => prev.filter((t) => t.id !== loc.id));
+      .eq("restaurant_id", restaurantId)
+      .select("id");
+    if (error) {
+      alert(error.message || "Could not delete table.");
+      return;
     }
+    if (!deletedRows || deletedRows.length === 0) {
+      const { data: stillExists } = await supabase.from("locations").select("id").eq("id", loc.id).maybeSingle();
+      if (stillExists) {
+        alert("Delete blocked by database permissions.");
+        return;
+      }
+    }
+
+    const remaining = tables.filter((t) => t.id !== loc.id);
+    setTables(remaining);
+
+    const nextZonesMap = { ...tableZones };
+    delete nextZonesMap[loc.id];
+    const activeIds = new Set(remaining.map((t) => t.id));
+    Object.keys(nextZonesMap).forEach((k) => {
+      if (!activeIds.has(k)) delete nextZonesMap[k];
+    });
+    const prunedZoneList = Array.from(
+      new Set(remaining.map((t) => (nextZonesMap[t.id] || "Main Floor").trim()).filter(Boolean))
+    );
+    setTableZones(nextZonesMap);
+
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(nextZonesMap));
+        localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(prunedZoneList));
+        window.dispatchEvent(new CustomEvent("tabletapy_locations_updated"));
+      } catch {}
+    }
+    await patchRestaurantBgConfig(supabase, restaurantId, {
+      tableZones: nextZonesMap,
+      zones: prunedZoneList,
+    }).catch(() => {});
   };
 
   if (loading) {

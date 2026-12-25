@@ -1,4 +1,5 @@
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
+import { getCloudApiUrl } from "@/utils/appRuntime";
 
 export type TerminalRole = "OWNER" | "MANAGER" | "CASHIER";
 
@@ -118,7 +119,7 @@ export async function verifyAdminPinCloudOrLocal(
 
   if (typeof navigator === "undefined" || navigator.onLine) {
     try {
-      const res = await fetch("/api/pos/admin-pin", {
+      const res = await fetch(getCloudApiUrl("/api/pos/admin-pin"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ restaurantId: restId, pin: clean }),
@@ -173,7 +174,7 @@ export async function saveAdminPinCloudAndLocal(
   saveAdminPinLocal(restId, clean);
   unlockAdminPinSession(restId);
   try {
-    const res = await fetch("/api/pos/admin-pin", {
+    const res = await fetch(getCloudApiUrl("/api/pos/admin-pin"), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ restaurantId: restId, pin: clean }),

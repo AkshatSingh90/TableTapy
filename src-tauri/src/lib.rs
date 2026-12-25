@@ -1,5 +1,295 @@
 use serde_json::Value;
 
+mod lan_sync_hub {
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::net::UdpSocket;
+    use std::sync::{Arc, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Mutex;
+
+    pub const LAN_HUB_PORT: u16 = 3942;
+    const MAX_ORDERS_PER_RESTAURANT: usize = 250;
+    const STALE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+
+    type StoreMap = HashMap<String, HashMap<String, Value>>;
+
+    fn store() -> &'static Arc<Mutex<StoreMap>> {
+        static STORE: OnceLock<Arc<Mutex<StoreMap>>> = OnceLock::new();
+        STORE.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn get_primary_lan_ip() -> String {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip().to_string();
+                    if !ip.starts_with("127.") && !ip.contains(':') {
+                        return ip;
+                    }
+                }
+            }
+        }
+        "127.0.0.1".to_string()
+    }
+
+    fn url_decode(raw: &str) -> String {
+        let mut out = Vec::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(hex) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                    out.push(hex);
+                    i += 3;
+                    continue;
+                }
+            } else if bytes[i] == b'+' {
+                out.push(b' ');
+                i += 1;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    fn parse_query(query: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let mut parts = pair.splitn(2, '=');
+            let k = url_decode(parts.next().unwrap_or(""));
+            let v = url_decode(parts.next().unwrap_or(""));
+            if !k.is_empty() {
+                map.insert(k, v);
+            }
+        }
+        map
+    }
+
+    async fn write_response(mut stream: TcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: application/json\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type\r\n\
+             Connection: close\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    }
+
+    async fn handle_client(mut stream: TcpStream) {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+
+        // Read HTTP headers (cap at 64 KB)
+        while header_end.is_none() && buf.len() < 65536 {
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+
+        let Some(hdr_end) = header_end else { return; };
+        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+        let mut lines = hdr_str.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut req_parts = req_line.split_whitespace();
+        let method = req_parts.next().unwrap_or("GET").to_uppercase();
+        let target = req_parts.next().unwrap_or("/");
+
+        if method == "OPTIONS" {
+            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+
+        let mut content_len: usize = 0;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(2 * 1024 * 1024);
+                }
+            }
+        }
+
+        while buf.len() < hdr_end + content_len {
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let body_bytes = &buf[hdr_end..buf.len().min(hdr_end + content_len)];
+        let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+
+        if method == "GET" && path == "/api/lan-sync/ping" {
+            let lan_ip = get_primary_lan_ip();
+            let payload = serde_json::json!({
+                "ok": true,
+                "mode": "TAURI_EMBEDDED_LAN_HUB",
+                "port": LAN_HUB_PORT,
+                "lanIp": lan_ip,
+                "url": format!("http://{}:{}", lan_ip, LAN_HUB_PORT),
+                "serverTimeMs": now_ms(),
+            });
+            write_response(stream, "200 OK", &payload.to_string()).await;
+            return;
+        }
+
+        if method == "GET" && path == "/api/lan-sync" {
+            let params = parse_query(query_str);
+            let restaurant_id = params.get("restaurantId").cloned().unwrap_or_default().trim().to_string();
+            if restaurant_id.is_empty() {
+                write_response(stream, "400 Bad Request", r#"{"error":"restaurantId required"}"#).await;
+                return;
+            }
+            let since: u64 = params.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let now = now_ms();
+            let cutoff = now.saturating_sub(STALE_TTL_MS);
+
+            let mut guard = store().lock().await;
+            let bucket = guard.entry(restaurant_id).or_default();
+            bucket.retain(|_, ord| ord.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0) >= cutoff);
+
+            let mut orders: Vec<Value> = bucket
+                .values()
+                .filter(|ord| since == 0 || ord.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0) > since)
+                .cloned()
+                .collect();
+            orders.sort_by(|a, b| {
+                let ta = a.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                let tb = b.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                tb.cmp(&ta)
+            });
+
+            let payload = serde_json::json!({
+                "ok": true,
+                "serverTimeMs": now,
+                "orders": orders,
+            });
+            write_response(stream, "200 OK", &payload.to_string()).await;
+            return;
+        }
+
+        if method == "POST" && path == "/api/lan-sync" {
+            let parsed: Value = match serde_json::from_slice(body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    write_response(stream, "400 Bad Request", r#"{"error":"Invalid JSON"}"#).await;
+                    return;
+                }
+            };
+            let restaurant_id = parsed["restaurantId"].as_str().unwrap_or("").trim().to_string();
+            if restaurant_id.is_empty() {
+                write_response(stream, "400 Bad Request", r#"{"error":"restaurantId required"}"#).await;
+                return;
+            }
+
+            let incoming: Vec<Value> = if let Some(arr) = parsed["orders"].as_array() {
+                arr.clone()
+            } else if parsed["order"].is_object() {
+                vec![parsed["order"].clone()]
+            } else {
+                Vec::new()
+            };
+
+            let now = now_ms();
+            let cutoff = now.saturating_sub(STALE_TTL_MS);
+            let mut merged_count = 0usize;
+
+            let mut guard = store().lock().await;
+            let bucket = guard.entry(restaurant_id).or_default();
+            bucket.retain(|_, ord| ord.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0) >= cutoff);
+
+            for mut raw in incoming {
+                let Some(id) = raw.get("id").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let next_ts = raw.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(now);
+                let existing_ts = bucket
+                    .get(&id)
+                    .and_then(|o| o.get("updatedAtMs").and_then(|v| v.as_u64()))
+                    .unwrap_or(0);
+                if !bucket.contains_key(&id) || next_ts >= existing_ts {
+                    if let Some(obj) = raw.as_object_mut() {
+                        obj.insert("updatedAtMs".to_string(), Value::from(next_ts));
+                    }
+                    bucket.insert(id, raw);
+                    merged_count += 1;
+                }
+            }
+
+            if bucket.len() > MAX_ORDERS_PER_RESTAURANT {
+                let mut entries: Vec<(String, Value)> = bucket.drain().collect();
+                entries.sort_by(|a, b| {
+                    let ta = a.1.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let tb = b.1.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                    tb.cmp(&ta)
+                });
+                for (k, v) in entries.into_iter().take(MAX_ORDERS_PER_RESTAURANT) {
+                    bucket.insert(k, v);
+                }
+            }
+
+            let total_stored = bucket.len();
+            let payload = serde_json::json!({
+                "ok": true,
+                "mergedCount": merged_count,
+                "totalStored": total_stored,
+                "serverTimeMs": now,
+            });
+            write_response(stream, "200 OK", &payload.to_string()).await;
+            return;
+        }
+
+        write_response(stream, "404 Not Found", r#"{"error":"Not found"}"#).await;
+    }
+
+    pub async fn start_lan_sync_server() {
+        let addr = format!("0.0.0.0:{}", LAN_HUB_PORT);
+        match TcpListener::bind(&addr).await {
+            Ok(listener) => {
+                log::info!("TableTapy Embedded LAN Sync Hub listening on http://{}:{}", get_primary_lan_ip(), LAN_HUB_PORT);
+                loop {
+                    if let Ok((stream, _peer)) = listener.accept().await {
+                        tokio::spawn(handle_client(stream));
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("Embedded LAN Sync Hub port {} unavailable ({})", LAN_HUB_PORT, err);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod winspool_raw {
     use std::ffi::c_void;
@@ -902,12 +1192,26 @@ pub mod commands {
         let buffer = build_escpos_buffer(&chit_json)?;
         print_network_escpos(ip, port, buffer, copies).await
     }
+    #[tauri::command]
+    pub fn get_lan_hub_info() -> Result<String, String> {
+        let lan_ip = crate::lan_sync_hub::get_primary_lan_ip();
+        let port = crate::lan_sync_hub::LAN_HUB_PORT;
+        Ok(serde_json::json!({
+            "ok": true,
+            "port": port,
+            "lanIp": lan_ip,
+            "url": format!("http://{}:{}", lan_ip, port),
+        })
+        .to_string())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::default().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             commands::list_printers,
             commands::print_raw_escpos,
@@ -915,9 +1219,11 @@ pub fn run() {
             commands::test_network_printer,
             commands::scan_lan_printers,
             commands::print_receipt,
-            commands::print_network_receipt
+            commands::print_network_receipt,
+            commands::get_lan_hub_info
         ])
         .setup(|_app| {
+            tauri::async_runtime::spawn(lan_sync_hub::start_lan_sync_server());
             log::info!("TableTapy Terminal Desktop initialized successfully");
             Ok(())
         })

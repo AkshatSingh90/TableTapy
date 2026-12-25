@@ -7,6 +7,7 @@ import {
   APP_DEFAULT_PATH,
   APP_ONBOARDING_PATH,
   WEBSITE_DEFAULT_PATH,
+  getCloudApiUrl,
   isDesktopAppRuntime,
   isWebsiteOnlyPath,
 } from "@/utils/appRuntime";
@@ -84,7 +85,7 @@ export default function LoginPage() {
 
     if (isAppMode && loginMethod === "TERMINAL") {
       try {
-        const res = await fetch("/api/pos/terminal-auth", {
+        const res = await fetch(getCloudApiUrl("/api/pos/terminal-auth"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({

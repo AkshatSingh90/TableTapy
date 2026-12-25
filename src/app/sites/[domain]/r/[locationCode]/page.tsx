@@ -208,9 +208,16 @@ function buildSettlementSnapshot(
 
 
 
+  const isValidReceiptGuestName = (raw?: string | null): boolean => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return false;
+    return !/^(captain:|table\s+|dine-in guest|takeaway guest|table guest|guest$)/i.test(trimmed);
+  };
+
   const effectivePayerPhone = (payerPhone || orders.map(o => o.customer_phone).find(Boolean) || '').replace(/\D/g, '');
 
-  const effectivePayerName = payerName || orders.map(o => o.customer_name).find(Boolean) || 'Table Guest';
+  const rawGuestName = [payerName, ...orders.map(o => o.customer_name)].find(isValidReceiptGuestName) || '';
+  const effectivePayerName = rawGuestName || 'Table Guest';
 
 
 
@@ -262,7 +269,7 @@ function buildSettlementSnapshot(
 
     customerPhone: effectivePayerPhone,
 
-    customerName: effectivePayerName,
+    customerName: rawGuestName || undefined,
 
     items: Array.from(itemsMap.values()),
 
@@ -360,6 +367,16 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
   const [guestAlertModal, setGuestAlertModal] = useState<{ title: string; message: string } | null>(null);
 
   const [settlementSnapshot, setSettlementSnapshot] = useState<SettlementData | null>(null);
+  const isReceiptOpenRef = React.useRef<boolean>(false);
+  isReceiptOpenRef.current = Boolean(settlementSnapshot);
+
+  useEffect(() => {
+    if (settlementSnapshot) {
+      try {
+        channelRef.current?.untrack();
+      } catch {}
+    }
+  }, [settlementSnapshot]);
 
 
 
@@ -2570,23 +2587,27 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               if (status === 'SUBSCRIBED') {
 
-                // Track this device's presence
+                // Track this device's presence only when actively browsing menu (never when viewing post-payment receipt)
 
-                activeChannel.track({
+                if (!isReceiptOpenRef.current) {
+                  activeChannel.track({
 
-                  clientId: clientIdRef.current,
+                    clientId: clientIdRef.current,
 
-                  deviceId: clientIdRef.current,
+                    deviceId: clientIdRef.current,
 
-                  onlineAt: Date.now(),
+                    viewMode: 'MENU',
 
-                  cart: cartRef.current,
+                    onlineAt: Date.now(),
 
-                  cartBatchId: cartRef.current.length > 0 ? cartBatchIdRef.current : null,
+                    cart: cartRef.current,
 
-                  isSubmitting: placingOrderLockRef.current,
+                    cartBatchId: cartRef.current.length > 0 ? cartBatchIdRef.current : null,
 
-                }).catch(() => {});
+                    isSubmitting: placingOrderLockRef.current,
+
+                  }).catch(() => {});
+                }
 
 
 
@@ -2841,13 +2862,15 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     const heartbeatInterval = setInterval(() => {
 
-      if (activeChannel && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      if (activeChannel && !isReceiptOpenRef.current && typeof document !== 'undefined' && document.visibilityState === 'visible') {
 
         activeChannel.track({
 
           clientId: clientIdRef.current,
 
           deviceId: clientIdRef.current,
+
+          viewMode: 'MENU',
 
           onlineAt: Date.now(),
 

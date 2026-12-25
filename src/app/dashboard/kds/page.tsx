@@ -6,6 +6,11 @@ import { createClient } from "@/utils/supabase/client";
 import { LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
+import {
+  pushOrdersToLanRelay,
+  pullOrdersFromLanRelay,
+  subscribeLanOrderBroadcast,
+} from "@/lib/lanSyncRelay";
 
 import { playNewOrderChime, playKitchenHoldUrgentAlert } from "@/utils/audioAlerts";
 import { extractUserNote } from "@/utils/orderSession";
@@ -191,17 +196,29 @@ export default function KitchenDisplayPage() {
 
       // Fetch active kitchen orders - both 'NEW' (direct-fire) and 'PREPARING'
       // Exclude unapproved QR orders ([QR_PENDING_APPROVAL]) and [KDS_SKIP] (KOT_ONLY mode).
-      const { data: activeOrders } = await supabase
-        .from('orders')
-        .select('*')
-        .eq('restaurant_id', restId)
-        .in('status', ['NEW', 'PREPARING'])
-        .order('created_at', { ascending: true });
+      const [{ data: activeOrders }, localCachedOrders, lanOrders] = await Promise.all([
+        supabase
+          .from('orders')
+          .select('*')
+          .eq('restaurant_id', restId)
+          .in('status', ['NEW', 'PREPARING'])
+          .order('created_at', { ascending: true }),
+        LocalSqliteStore.getLocalOrders(restId),
+        pullOrdersFromLanRelay(restId),
+      ]);
 
-      if (activeOrders) {
-        const visibleKitchenOrders = (activeOrders as KitchenOrder[]).filter(o => !shouldHideFromKds(o));
+      const sourceOrders =
+        activeOrders && activeOrders.length > 0
+          ? activeOrders
+          : [...(localCachedOrders || []), ...(lanOrders || [])].filter(
+              (o: any) => o.status === 'NEW' || o.status === 'PREPARING'
+            );
+
+      if (sourceOrders.length > 0 || activeOrders) {
+        const visibleKitchenOrders = (sourceOrders as KitchenOrder[]).filter(o => !shouldHideFromKds(o));
         setOrders(visibleKitchenOrders);
         ordersRef.current = visibleKitchenOrders;
+        void pushOrdersToLanRelay(restId, visibleKitchenOrders);
       }
 
       // Fetch recently served tickets for Recall capability
@@ -391,8 +408,26 @@ export default function KitchenDisplayPage() {
         })
         .subscribe();
 
-      // Auto-reconnect / sync when screen wakes up from sleep or tab regains focus
+      // Auto-reconnect / sync when screen wakes up, tab regains focus, or LAN relay polls offline
       const syncActiveKitchen = async () => {
+        const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+        if (!onlineNow) {
+          const [localOrds, lanOrds] = await Promise.all([
+            LocalSqliteStore.getLocalOrders(restId),
+            pullOrdersFromLanRelay(restId),
+          ]);
+          const mergedMap = new Map<string, any>();
+          for (const o of [...(localOrds || []), ...(lanOrds || [])]) {
+            if (!o?.id) continue;
+            mergedMap.set(o.id, o);
+          }
+          const visibleOffline = (Array.from(mergedMap.values()) as KitchenOrder[])
+            .filter(o => (o.status === 'NEW' || o.status === 'PREPARING') && !shouldHideFromKds(o));
+          setOrders(visibleOffline);
+          ordersRef.current = visibleOffline;
+          return;
+        }
+
         const { data: freshActive } = await supabase
           .from('orders')
           .select('*')
@@ -404,8 +439,25 @@ export default function KitchenDisplayPage() {
           const visibleActive = (freshActive as KitchenOrder[]).filter(o => !shouldHideFromKds(o));
           setOrders(visibleActive);
           ordersRef.current = visibleActive;
+          void pushOrdersToLanRelay(restId, visibleActive);
         }
       };
+
+      const lanPollTimer = setInterval(() => {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          void syncActiveKitchen();
+        }
+      }, 5000);
+
+      const unsubscribeLan = subscribeLanOrderBroadcast(restId, (lanOrders) => {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          const visibleLan = (lanOrders as KitchenOrder[]).filter(
+            o => (o.status === 'NEW' || o.status === 'PREPARING') && !shouldHideFromKds(o)
+          );
+          setOrders(visibleLan);
+          ordersRef.current = visibleLan;
+        }
+      });
 
       const handleVisibilityChange = () => {
         if (document.visibilityState === 'visible') {
@@ -425,13 +477,17 @@ export default function KitchenDisplayPage() {
       document.addEventListener('visibilitychange', handleVisibilityChange);
       window.addEventListener('focus', handleVisibilityChange);
       window.addEventListener('online', syncActiveKitchen);
+      window.addEventListener('offline', syncActiveKitchen);
       window.addEventListener('storage', handleConfigChange);
       window.addEventListener('tabletapy_config_updated', handleConfigChange);
 
       cleanupListeners = () => {
+        clearInterval(lanPollTimer);
+        unsubscribeLan();
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         window.removeEventListener('focus', handleVisibilityChange);
         window.removeEventListener('online', syncActiveKitchen);
+        window.removeEventListener('offline', syncActiveKitchen);
         window.removeEventListener('storage', handleConfigChange);
         window.removeEventListener('tabletapy_config_updated', handleConfigChange);
       };
@@ -463,6 +519,7 @@ export default function KitchenDisplayPage() {
           synced: false
         }).catch(() => {});
         SyncBus.emit("ORDERS_UPDATED", restaurantId, { id: order.id, status: 'SERVED' });
+        void pushOrdersToLanRelay(restaurantId, [{ ...order, status: 'SERVED', updatedAtMs: Date.now() }]);
       }
 
       // Update UI state immediately
@@ -732,7 +789,7 @@ export default function KitchenDisplayPage() {
         const cat = entry?.item?.category;
         const course = getDishCourse({ name, category: cat });
         const qty = entry.quantity || 1;
-        const notes = entry.notes || (entry.item as any)?.notes;
+        const notes = entry.notes || (entry as any).note || (entry.item as any)?.notes || (entry.item as any)?.note;
 
         const existing = map.get(name);
         if (existing) {

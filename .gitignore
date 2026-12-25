@@ -16,6 +16,7 @@
 # next.js
 /.next/
 /out/
+/.tauri-desktop-stage-bak/
 
 # production
 /build

@@ -4,6 +4,11 @@ import { createClient } from "@/utils/supabase/server";
 import { extractPosTerminalCredentials } from "@/utils/adminConfig";
 import { evaluateRestaurantAccount } from "@/utils/accountGate";
 import { signTerminalSession, TERMINAL_COOKIE_NAME } from "@/utils/terminalSession";
+import { applyDesktopCorsHeaders, createCorsPreflightResponse, jsonWithCors } from "@/utils/cors";
+
+export async function OPTIONS(req: NextRequest) {
+  return createCorsPreflightResponse(req);
+}
 
 const MAX_PIN_ATTEMPTS = 5;
 const MAX_IP_ATTEMPTS = 20;
@@ -56,7 +61,7 @@ export async function POST(req: NextRequest) {
 
     const ipCheck = checkRateLimit(ipKey, MAX_IP_ATTEMPTS);
     if (ipCheck.blocked) {
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: `Too many failed terminal logins. Try again in ${ipCheck.retryMins} minute(s).` },
         { status: 429 }
       );
@@ -65,7 +70,7 @@ export async function POST(req: NextRequest) {
     if (rawId) {
       const termCheck = checkRateLimit(terminalKey, MAX_PIN_ATTEMPTS);
       if (termCheck.blocked) {
-        return NextResponse.json(
+        return jsonWithCors(req,
           { error: `Too many wrong PIN attempts for ${rawId}. Locked for ${termCheck.retryMins} minute(s).` },
           { status: 429 }
         );
@@ -73,14 +78,14 @@ export async function POST(req: NextRequest) {
     }
 
     if (!rawId || !/^[A-Z0-9-]{4,20}$/.test(rawId)) {
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: "Enter a valid Terminal ID (for example, KUCH-7M4K)." },
         { status: 400 }
       );
     }
 
     if (!/^\d{4}$/.test(rawPin)) {
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: "Enter the 4-digit Counter POS PIN." },
         { status: 400 }
       );
@@ -124,7 +129,7 @@ export async function POST(req: NextRequest) {
     if (!matched) {
       recordFailedAttempt(ipKey);
       recordFailedAttempt(terminalKey);
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: "Terminal ID not found. Check your Owner Admin Overview for the exact Terminal ID." },
         { status: 401 }
       );
@@ -132,7 +137,7 @@ export async function POST(req: NextRequest) {
 
     const creds = extractPosTerminalCredentials(matched);
     if (!creds.pin || !/^\d{4}$/.test(creds.pin)) {
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: "Terminal PIN is not set yet. Open Owner Admin Overview to generate a PIN." },
         { status: 401 }
       );
@@ -143,7 +148,7 @@ export async function POST(req: NextRequest) {
     if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
       recordFailedAttempt(ipKey);
       recordFailedAttempt(terminalKey);
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: "Incorrect 4-digit POS PIN. Check your Owner Admin Overview." },
         { status: 401 }
       );
@@ -153,14 +158,14 @@ export async function POST(req: NextRequest) {
 
     const acctGate = evaluateRestaurantAccount(matched);
     if (acctGate.isLocked) {
-      return NextResponse.json(
+      return jsonWithCors(req,
         { error: acctGate.reason || "This restaurant account is currently locked." },
         { status: 403 }
       );
     }
 
     const sessionToken = signTerminalSession(matched.id, creds.uid);
-    const res = NextResponse.json({
+    const res = jsonWithCors(req, {
       restaurant: {
         id: matched.id,
         name: matched.name,
@@ -177,17 +182,17 @@ export async function POST(req: NextRequest) {
       maxAge: 30 * 24 * 60 * 60,
     });
 
-    return res;
+    return applyDesktopCorsHeaders(req, res);
   } catch (err: any) {
-    return NextResponse.json(
+    return jsonWithCors(req,
       { error: err?.message || "Failed to verify Terminal ID and PIN." },
       { status: 500 }
     );
   }
 }
 
-export async function DELETE() {
-  const res = NextResponse.json({ ok: true });
+export async function DELETE(req: NextRequest) {
+  const res = jsonWithCors(req, { ok: true });
   res.cookies.set(TERMINAL_COOKIE_NAME, "", {
     httpOnly: true,
     sameSite: "lax",

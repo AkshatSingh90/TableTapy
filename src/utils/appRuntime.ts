@@ -44,3 +44,19 @@ export function isWebsiteOnlyPath(pathname: string): boolean {
     (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
   );
 }
+
+/**
+ * Resolves cloud API routes (`/api/...`) against the live production origin when executing
+ * inside a bundled offline Tauri shell (`tauri.localhost` / `tauri:`), while keeping same-origin
+ * relative paths in browser web and local dev builds.
+ */
+export function getCloudApiUrl(path: string): string {
+  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  if (typeof window === "undefined") return cleanPath;
+  const { protocol, hostname } = window.location;
+  const isBundledTauriOrigin =
+    protocol === "tauri:" || hostname === "tauri.localhost" || hostname.endsWith(".tauri.localhost");
+  if (!isBundledTauriOrigin) return cleanPath;
+  const cloudOrigin = (process.env.NEXT_PUBLIC_CLOUD_APP_ORIGIN || "https://www.tabletapy.online").replace(/\/+$/, "");
+  return `${cloudOrigin}${cleanPath}`;
+}

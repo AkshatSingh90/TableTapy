@@ -635,7 +635,8 @@ export default function PosPage() {
           try {
             const parsed = typeof restRec.bg_image === "string" ? JSON.parse(restRec.bg_image) : restRec.bg_image;
             if (parsed?.tableZones && typeof parsed.tableZones === "object") {
-              resolvedZones = { ...resolvedZones, ...parsed.tableZones };
+              // Trust cloud tableZones map so deleted/moved IDs aren't resurrected from stale localStorage
+              resolvedZones = { ...parsed.tableZones };
               setTableZones(resolvedZones);
               if (typeof window !== "undefined") {
                 try {
@@ -676,17 +677,46 @@ export default function PosPage() {
           .catch(() => {});
       }
 
-      // 2. Revalidate Tables
+      // 2. Revalidate Tables (respect pending local deletes & clear stale tables even when 0 remain)
       const { data: locData } = await supabase
         .from("locations")
         .select("id, name, type, restaurant_id")
         .eq("restaurant_id", restId)
         .order("name", { ascending: true });
 
-      if (locData && locData.length > 0) {
-        const enriched = locData.map((loc) => ({
+      if (locData) {
+        const pendingMut = await LocalSqliteStore.getPendingMutations(restId).catch(() => []);
+        const pendingDeletes = new Set(
+          (pendingMut || [])
+            .filter((m) => m.entity === "TABLE" && m.action === "DELETE" && m.payload?.id)
+            .map((m) => String(m.payload.id))
+        );
+        const validLocs = locData.filter((l) => !pendingDeletes.has(l.id));
+        const activeIds = new Set(validLocs.map((l) => l.id));
+
+        // Prune deleted table IDs from resolvedZones & prune empty zones
+        const prunedZoneMap: Record<string, string> = {};
+        const activeZoneNames = new Set<string>();
+        validLocs.forEach((l) => {
+          const z = (resolvedZones[l.id] || (l as any).zone || "Main Floor").trim() || "Main Floor";
+          prunedZoneMap[l.id] = z;
+          activeZoneNames.add(z);
+        });
+        Object.keys(resolvedZones).forEach((k) => {
+          if (activeIds.has(k) && !prunedZoneMap[k]) prunedZoneMap[k] = resolvedZones[k];
+        });
+        setTableZones(prunedZoneMap);
+        setRestaurantZonesList((prev) => {
+          const kept = prev.filter((z) => activeZoneNames.has(z));
+          activeZoneNames.forEach((z) => {
+            if (!kept.includes(z)) kept.push(z);
+          });
+          return kept;
+        });
+
+        const enriched = validLocs.map((loc) => ({
           ...loc,
-          zone: resolvedZones[loc.id] || (loc as any).zone || "Main Floor",
+          zone: prunedZoneMap[loc.id] || "Main Floor",
         }));
         const sorted = enriched.sort((a, b) => {
           const numA = parseInt(a.name.replace(/\D/g, ""), 10);
@@ -698,14 +728,14 @@ export default function PosPage() {
 
         await LocalSqliteStore.saveTables(
           restId,
-          locData.map((l) => ({
+          enriched.map((l) => ({
             id: l.id,
             restaurant_id: restId,
             name: l.name,
             type: l.type,
-            zone: resolvedZones[l.id] || (l as any).zone || "Main Floor",
+            zone: l.zone,
           })),
-          true // replaceAll = true to flush out old stale/demo tables
+          true // replaceAll = true to flush out old stale/deleted tables
         );
       }
 
@@ -1186,13 +1216,13 @@ export default function PosPage() {
             if (Array.isArray(parsedZL)) setRestaurantZonesList(parsedZL.filter((z: any) => typeof z === "string" && z.trim()));
           }
         } catch {}
-        if (Object.keys(freshZones).length > 0) setTableZones(freshZones);
+        setTableZones(freshZones);
 
         LocalSqliteStore.getTables(restaurantId).then((tables) => {
-          if (tables && tables.length > 0) {
+          if (tables) {
             const enriched = tables.map((loc) => ({
               ...loc,
-              zone: freshZones[loc.id] || tableZones[loc.id] || (loc as any).zone || "Main Floor",
+              zone: freshZones[loc.id] || (loc as any).zone || "Main Floor",
             }));
             const sorted = enriched.sort((a, b) => {
               const numA = parseInt(a.name.replace(/\D/g, ""), 10);
@@ -1270,18 +1300,34 @@ export default function PosPage() {
           if (payload.eventType === "INSERT" || (payload.new && payload.new.status === "NEW")) {
             playNewOrderChime(true);
           }
-          // If Captain approved a pending QR order remotely (NEW -> PREPARING), auto-fire POS KOT once
-          if (payload.eventType === "UPDATE" && payload.new?.id && payload.new.status === "PREPARING") {
-            const prevOrd = activeOrdersRef.current.find((o) => o.id === payload.new.id);
-            const wasPendingQr =
-              prevOrd?.status === "NEW" ||
-              (typeof payload.old?.status === "string" && payload.old.status === "NEW");
-            if (
-              wasPendingQr &&
-              !approvingOrderIdsRef.current.has(payload.new.id) &&
-              !printedKotOrderIdsRef.current.has(payload.new.id)
-            ) {
-              triggerPosKotPrintForOrder(payload.new as OrderRecord);
+          // Auto-fire POS KOT for direct Captain inserts (PREPARING) or Captain-confirmed QR orders (NEW -> PREPARING)
+          if (payload.new?.id && payload.new.status === "PREPARING") {
+            const noteLower = String(payload.new.note || "").toLowerCase();
+            const isFromSelfPos =
+              noteLower.includes("pos fired round") ||
+              noteLower.includes("counter") ||
+              payload.new.payment_method === "COUNTER";
+
+            if (payload.eventType === "INSERT") {
+              if (
+                !isFromSelfPos &&
+                !approvingOrderIdsRef.current.has(payload.new.id) &&
+                !printedKotOrderIdsRef.current.has(payload.new.id)
+              ) {
+                triggerPosKotPrintForOrder(payload.new as OrderRecord);
+              }
+            } else if (payload.eventType === "UPDATE") {
+              const prevOrd = activeOrdersRef.current.find((o) => o.id === payload.new.id);
+              const wasPendingQr =
+                prevOrd?.status === "NEW" ||
+                (typeof payload.old?.status === "string" && payload.old.status === "NEW");
+              if (
+                wasPendingQr &&
+                !approvingOrderIdsRef.current.has(payload.new.id) &&
+                !printedKotOrderIdsRef.current.has(payload.new.id)
+              ) {
+                triggerPosKotPrintForOrder(payload.new as OrderRecord);
+              }
             }
           }
           if (payload.new && (payload.new.payment_status === "BILL_REQUESTED" || payload.new.payment_status === "CASH_REQUESTED")) {
@@ -1348,6 +1394,14 @@ export default function PosPage() {
       .channel(`pos_live_orders_${restaurantId}`)
       .on("broadcast", { event: "new_qr_order" }, () => {
         playNewOrderChime(true);
+        fetchActiveOrders(restaurantId);
+      })
+      .on("broadcast", { event: "new_captain_order" }, (msg: any) => {
+        playNewOrderChime(true);
+        const capOrder = msg?.payload?.order;
+        if (capOrder?.id && !printedKotOrderIdsRef.current.has(capOrder.id)) {
+          triggerPosKotPrintForOrder(capOrder as OrderRecord);
+        }
         fetchActiveOrders(restaurantId);
       })
       .on("broadcast", { event: "bill_requested" }, () => {
@@ -1490,6 +1544,7 @@ export default function PosPage() {
         orderSource = "STAFF";
       } else if (
         noteLower.includes("captain") ||
+        noteLower.includes("[server:") ||
         customerLower.includes("captain") ||
         customerLower.includes("waiter")
       ) {
@@ -1512,7 +1567,7 @@ export default function PosPage() {
 
       if (order.customer_name && !existing.customerName) {
         const cleanName = order.customer_name.trim();
-        if (!cleanName.toLowerCase().startsWith("table ")) {
+        if (!/^(table\s+|captain:|dine-in guest|takeaway guest|table guest|guest$)/i.test(cleanName)) {
           existing.customerName = cleanName;
         }
       }
@@ -3208,7 +3263,7 @@ export default function PosPage() {
       return {
         name: itemName,
         quantity: it.quantity || 1,
-        notes: it.notes || it.item?.notes,
+        notes: it.notes || it.note || it.item?.notes || it.item?.note,
         category: itemCat,
       };
     });
@@ -4769,6 +4824,24 @@ export default function PosPage() {
   };
 
   /* ─── Render View ────────────────────────────────────────────────── */
+  const visibleFloorTableCount =
+    selectedZone === "ALL"
+      ? locations.length
+      : locations.filter(
+          (t) => ((tableZones[t.id] || t.zone || "Main Floor").trim() || "Main Floor") === selectedZone
+        ).length;
+
+  // Bounded card scaling: max = current size (<=12 tables), scales down as tables grow, never smaller than 3/4 (75%)
+  const floorCardScale: "normal" | "medium" | "compact" =
+    visibleFloorTableCount <= 12 ? "normal" : visibleFloorTableCount <= 24 ? "medium" : "compact";
+
+  const floorGridClass =
+    floorCardScale === "normal"
+      ? "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4"
+      : floorCardScale === "medium"
+      ? "grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5 sm:gap-3"
+      : "grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 gap-2 sm:gap-2.5";
+
   const renderFloorTableCard = (table: Location) => {
     const session = tableSessionMap.get(table.id) || tableSessionMap.get(table.name);
     const isOccupied = session && session.status !== "VACANT";
@@ -4784,12 +4857,20 @@ export default function PosPage() {
       ? `₹${Math.round(session.totalBill).toLocaleString("en-IN")}`
       : "₹0";
     const capacityCount = table.capacity || 4;
+    const isCompact = floorCardScale === "compact";
+    const isMedium = floorCardScale === "medium";
 
     return (
       <div
         key={table.id}
         onClick={() => handleOpenTableCommand(table.name, table.id)}
-        className={`group relative rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between cursor-pointer min-h-[148px] transition-all duration-200 select-none active:scale-[0.98] ${
+        className={`group relative flex flex-col justify-between cursor-pointer transition-all duration-200 select-none active:scale-[0.98] ${
+          isCompact
+            ? "rounded-xl p-2.5 sm:p-3 min-h-[112px]"
+            : isMedium
+            ? "rounded-2xl p-3 min-h-[130px]"
+            : "rounded-2xl p-3.5 sm:p-4 min-h-[148px]"
+        } ${
           hasNewRound
             ? "bg-white border-2 border-[#E46254] shadow-md shadow-[#E46254]/12 ring-1 ring-[#E46254]/20"
             : hasBillRequest
@@ -4819,17 +4900,21 @@ export default function PosPage() {
 
         {/* 1. Header: Table Name + Status Pill */}
         <div className="flex items-start justify-between gap-1.5">
-          <div>
-            <span className="font-black text-lg sm:text-xl tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-none">
+          <div className="min-w-0">
+            <span
+              className={`font-black tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-none block truncate ${
+                isCompact ? "text-[15px] sm:text-base" : isMedium ? "text-base sm:text-lg" : "text-lg sm:text-xl"
+              }`}
+            >
               {table.name}
             </span>
             <div className="flex items-center gap-1 mt-1 text-zinc-400">
-              <Users size={11} strokeWidth={2} />
-              <span className="text-[11px] font-semibold tracking-tight">{capacityCount}</span>
+              <Users size={isCompact ? 10 : 11} strokeWidth={2} />
+              <span className={`${isCompact ? "text-[10px]" : "text-[11px]"} font-semibold tracking-tight`}>{capacityCount}</span>
             </div>
           </div>
 
-          <div>
+          <div className="shrink-0">
             {pendingNewRound ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/25 text-[10px] font-bold">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
@@ -4868,29 +4953,29 @@ export default function PosPage() {
         </div>
 
         {/* 2. Middle: Guest / Round Summary */}
-        <div className="my-2">
+        <div className={isCompact ? "my-1" : isMedium ? "my-1.5" : "my-2"}>
           {isOccupied ? (
             <div className="space-y-0.5">
               <div className="flex items-center justify-between gap-2 text-zinc-800">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <User size={11} className="text-zinc-400 shrink-0" />
-                  <span className="text-[12px] font-bold truncate">
+                  <span className={`${isCompact ? "text-[11px]" : "text-[12px]"} font-bold truncate`}>
                     {session?.customerName || `Seated Guest`}
                   </span>
                 </div>
                 {pendingNewRound && (
-                  <span className="text-[12px] font-extrabold font-mono text-zinc-900 tabular-nums shrink-0">
+                  <span className={`${isCompact ? "text-[11px]" : "text-[12px]"} font-extrabold font-mono text-zinc-900 tabular-nums shrink-0`}>
                     {totalFormatted}
                   </span>
                 )}
               </div>
-              <p className="text-[11px] font-medium text-zinc-400 pl-4">
+              <p className={`${isCompact ? "text-[10px]" : "text-[11px]"} font-medium text-zinc-400 pl-4`}>
                 {session?.rounds?.length || 0} {(session?.rounds?.length || 0) === 1 ? "round" : "rounds"} · {session?.allItems?.length || 0} items
               </p>
             </div>
           ) : (
             <div className="py-1">
-              <span className="text-[11.5px] font-medium text-zinc-400 group-hover:text-zinc-700 transition-colors flex items-center gap-1">
+              <span className={`${isCompact ? "text-[10.5px]" : "text-[11.5px]"} font-medium text-zinc-400 group-hover:text-zinc-700 transition-colors flex items-center gap-1`}>
                 <Plus size={12} className="text-zinc-300 group-hover:text-[#E46254] transition-colors" />
                 <span>Tap to Seat</span>
               </span>
@@ -4901,7 +4986,7 @@ export default function PosPage() {
         {/* 3. Footer: Direct 1-Tap Confirm/Decline for Pending Orders OR Standard Bill Total */}
         {pendingNewRound ? (
           <div
-            className="pt-2 border-t border-zinc-100 flex items-center gap-1.5"
+            className={`${isCompact ? "pt-1.5" : "pt-2"} border-t border-zinc-100 flex items-center gap-1.5`}
             onClick={(e) => e.stopPropagation()}
           >
             <button
@@ -4928,10 +5013,10 @@ export default function PosPage() {
             </button>
           </div>
         ) : (
-          <div className="pt-2 flex items-baseline justify-between border-t border-zinc-100/80">
+          <div className={`${isCompact ? "pt-1.5" : "pt-2"} flex items-baseline justify-between border-t border-zinc-100/80`}>
             {isOccupied ? (
               <>
-                <span className="text-[17px] font-black text-zinc-900 font-mono tracking-tight tabular-nums">
+                <span className={`${isCompact ? "text-[14px]" : isMedium ? "text-[15.5px]" : "text-[17px]"} font-black text-zinc-900 font-mono tracking-tight tabular-nums`}>
                   {totalFormatted}
                 </span>
                 {elapsedMinutes > 0 ? (
@@ -5070,55 +5155,49 @@ export default function PosPage() {
           </div>
         ) : (
           <div className="max-w-7xl mx-auto space-y-6">
-            {/* ── Zone Tabs (ONLY shown when tables span 2+ zones — clean underline style, zero clutter) ── */}
-            {allZones.length > 1 && (
-              <div className="border-b border-zinc-200/80 flex flex-wrap items-center gap-x-6 gap-y-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedZone("ALL")}
-                  className={`pb-2.5 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
-                    selectedZone === "ALL"
-                      ? "border-zinc-950 text-zinc-950 font-semibold"
-                      : "border-transparent text-zinc-500 hover:text-zinc-800 font-medium"
-                  }`}
-                >
-                  <span>All Tables</span>
-                  <span className={`text-[11px] tabular-nums ${selectedZone === "ALL" ? "text-zinc-500 font-semibold" : "text-zinc-400"}`}>
-                    {locations.length}
-                  </span>
-                </button>
-                {allZones.map((z) => {
-                  const count = locations.filter(
-                    (l) => ((tableZones[l.id] || l.zone || "Main Floor").trim() || "Main Floor") === z
-                  ).length;
-                  const active = selectedZone === z;
-                  return (
-                    <button
-                      type="button"
-                      key={z}
-                      onClick={() => setSelectedZone(z)}
-                      className={`pb-2.5 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
-                        active
-                          ? "border-zinc-950 text-zinc-950 font-semibold"
-                          : "border-transparent text-zinc-500 hover:text-zinc-800 font-medium"
-                      }`}
-                    >
-                      <span>{z}</span>
-                      <span className={`text-[11px] tabular-nums ${active ? "text-zinc-500 font-semibold" : "text-zinc-400"}`}>
-                        {count}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            {/* ── Zone Tabs (clean underline style — shown for 1+ zones) ── */}
+            <div className="border-b border-zinc-200/80 flex flex-wrap items-center gap-x-6 gap-y-2">
+              <button
+                type="button"
+                onClick={() => setSelectedZone("ALL")}
+                className={`pb-2.5 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  selectedZone === "ALL"
+                    ? "border-zinc-950 text-zinc-950 font-semibold"
+                    : "border-transparent text-zinc-500 hover:text-zinc-800 font-medium"
+                }`}
+              >
+                <span>All Tables</span>
+                <span className={`text-[11px] tabular-nums ${selectedZone === "ALL" ? "text-zinc-500 font-semibold" : "text-zinc-400"}`}>
+                  {locations.length}
+                </span>
+              </button>
+              {allZones.map((z) => {
+                const count = locations.filter(
+                  (l) => ((tableZones[l.id] || l.zone || "Main Floor").trim() || "Main Floor") === z
+                ).length;
+                const active = selectedZone === z;
+                return (
+                  <button
+                    type="button"
+                    key={z}
+                    onClick={() => setSelectedZone(z)}
+                    className={`pb-2.5 -mb-px text-[13px] border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${
+                      active
+                        ? "border-zinc-950 text-zinc-950 font-semibold"
+                        : "border-transparent text-zinc-500 hover:text-zinc-800 font-medium"
+                    }`}
+                  >
+                    <span>{z}</span>
+                    <span className={`text-[11px] tabular-nums ${active ? "text-zinc-500 font-semibold" : "text-zinc-400"}`}>
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
 
-            {/* ── Floor Table Cards (Flat grid for 1 zone; subtle dot-free grouped sections for 2+ zones) ── */}
-            {allZones.length <= 1 ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
-                {sortTablesByAlertAndName(locations).map(renderFloorTableCard)}
-              </div>
-            ) : selectedZone === "ALL" ? (
+            {/* ── Floor Table Cards (Clean original grouped zone sections for 1+ zones) ── */}
+            {selectedZone === "ALL" ? (
               <div className="space-y-7">
                 {allZones.map((zoneName) => {
                   const zoneTables = locations.filter(
@@ -5150,7 +5229,7 @@ export default function PosPage() {
                         )}
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
+                      <div className={floorGridClass}>
                         {sortedZoneTables.map(renderFloorTableCard)}
                       </div>
                     </section>
@@ -5158,7 +5237,7 @@ export default function PosPage() {
                 })}
               </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
+              <div className={floorGridClass}>
                 {sortTablesByAlertAndName(
                   locations.filter(
                     (t) => ((tableZones[t.id] || t.zone || "Main Floor").trim() || "Main Floor") === selectedZone

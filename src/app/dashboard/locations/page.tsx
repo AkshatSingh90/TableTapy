@@ -117,17 +117,14 @@ export default function TableManagerPage() {
           try {
             const parsed = typeof restData.bg_image === 'string' ? JSON.parse(restData.bg_image) : restData.bg_image;
             if (parsed?.tableZones && typeof parsed.tableZones === 'object') {
-              loadedTableZones = { ...loadedTableZones, ...parsed.tableZones };
+              // Trust cloud tableZones map cleanly (avoid resurrecting deleted local keys)
+              loadedTableZones = { ...parsed.tableZones };
               if (typeof window !== 'undefined') {
                 localStorage.setItem(`tabletapy_table_zones_${restId}`, JSON.stringify(loadedTableZones));
               }
             }
             if (Array.isArray(parsed?.zones)) {
-              const mergedList = Array.from(new Set([...loadedZonesList, ...parsed.zones].map((z: any) => String(z || '').trim()).filter(Boolean)));
-              loadedZonesList = mergedList;
-              if (typeof window !== 'undefined') {
-                localStorage.setItem(`tabletapy_restaurant_zones_${restId}`, JSON.stringify(mergedList));
-              }
+              loadedZonesList = parsed.zones.map((z: any) => String(z || '').trim()).filter(Boolean);
             }
           } catch {}
         }
@@ -136,30 +133,7 @@ export default function TableManagerPage() {
       const { data: locData } = await supabase.from('locations').select('*').eq('restaurant_id', restId).order('name', { ascending: true });
       
       if (locData) {
-        const extractedZones = new Set<string>(loadedZonesList);
-        locData.forEach(loc => {
-          const z = loadedTableZones[loc.id] || (loc as any).zone;
-          if (z && z.trim()) {
-            extractedZones.add(z.trim());
-            loadedTableZones[loc.id] = z.trim();
-          }
-        });
-
-        const finalZones = Array.from(extractedZones);
-        if (finalZones.length === 0) {
-          finalZones.push('Main Floor');
-        }
-
-        setZones(finalZones);
-        setTableZones(loadedTableZones);
-
         const localTables = await LocalSqliteStore.getTables(restId);
-        const mappedCloud = locData.map(loc => ({ 
-          ...loc, 
-          isActive: true,
-          capacity: 4,
-          zone: loadedTableZones[loc.id] || (loc as any).zone || finalZones[0] || 'Main Floor'
-        }));
 
         // Reconcile pending unsynced mutations (inserts, updates, deletes)
         const pendingMutations = await LocalSqliteStore.getPendingMutations(restId).catch(() => []);
@@ -176,6 +150,25 @@ export default function TableManagerPage() {
             else if (m.action === 'DELETE') pendingDeletes.add(tableId);
           }
         }
+
+        // Clean stale IDs out of loadedTableZones
+        const activeIds = new Set<string>([
+          ...locData.map((l: any) => l.id),
+          ...Array.from(pendingInserts.keys()),
+        ]);
+        const cleanedTableZones: Record<string, string> = {};
+        Object.entries(loadedTableZones).forEach(([k, v]) => {
+          if (activeIds.has(k) && !pendingDeletes.has(k) && String(v || '').trim()) {
+            cleanedTableZones[k] = String(v).trim();
+          }
+        });
+
+        const mappedCloud = locData.map(loc => ({ 
+          ...loc, 
+          isActive: true,
+          capacity: 4,
+          zone: cleanedTableZones[loc.id] || (loc as any).zone || loadedZonesList[0] || 'Main Floor'
+        }));
 
         // 1. Exclude tables pending deletion
         let combined = mappedCloud.filter((tbl) => !pendingDeletes.has(tbl.id));
@@ -205,9 +198,30 @@ export default function TableManagerPage() {
               type: lt.type || 'TABLE',
               isActive: lt.is_active !== false,
               capacity: lt.capacity || 4,
-              zone: lt.zone || finalZones[0] || 'Main Floor'
+              zone: lt.zone || cleanedTableZones[lt.id] || loadedZonesList[0] || 'Main Floor'
             } as any);
           }
+        }
+
+        // Only keep zones that actually have at least 1 table (no ghost empty zones!)
+        const activeZoneSet = new Set<string>();
+        combined.forEach((tbl: any) => {
+          const z = (cleanedTableZones[tbl.id] || tbl.zone || 'Main Floor').trim() || 'Main Floor';
+          cleanedTableZones[tbl.id] = z;
+          activeZoneSet.add(z);
+        });
+        const finalZones = loadedZonesList.filter((z) => activeZoneSet.has(z));
+        activeZoneSet.forEach((z) => {
+          if (!finalZones.includes(z)) finalZones.push(z);
+        });
+
+        setZones(finalZones);
+        setTableZones(cleanedTableZones);
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem(`tabletapy_table_zones_${restId}`, JSON.stringify(cleanedTableZones));
+            localStorage.setItem(`tabletapy_restaurant_zones_${restId}`, JSON.stringify(finalZones));
+          } catch {}
         }
 
         setLocations(combined);
@@ -263,32 +277,59 @@ export default function TableManagerPage() {
 
     const trimmedName = formData.name.trim().toUpperCase();
     const trimmedZone = (formData.zone || '').trim();
+    const normInput = normalizeTableIdentifier(trimmedName);
 
     // 1. Mandatory Zone Validation
     if (!trimmedZone) {
       triggerToast('Zone is mandatory for each table');
       return;
     }
-    
+
+    // 2. Strict Cross-Floor / Cross-Zone Duplicate Table Name Validation (before mutating zones)
+    const excludeId = showEditModal ? formData.id : null;
+    const localConflict = locations.find(
+      (l) =>
+        l.id !== excludeId &&
+        (l.name.trim().toLowerCase() === trimmedName.toLowerCase() ||
+          (normInput && normalizeTableIdentifier(l.name) === normInput))
+    );
+    if (localConflict) {
+      triggerToast(
+        `Table "${localConflict.name}" already exists in zone "${localConflict.zone || 'Main Floor'}"`
+      );
+      return;
+    }
+
     setIsSaving(true);
 
-    // Update zones list if new zone
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      try {
+        const { data: cloudLocs } = await supabase
+          .from('locations')
+          .select('id, name')
+          .eq('restaurant_id', restaurantId);
+        const cloudConflict = (cloudLocs || []).find(
+          (l: any) =>
+            l.id !== excludeId &&
+            (String(l.name || '').trim().toLowerCase() === trimmedName.toLowerCase() ||
+              (normInput && normalizeTableIdentifier(l.name || '') === normInput))
+        );
+        if (cloudConflict) {
+          triggerToast(`Table "${cloudConflict.name}" already exists on another floor/zone`);
+          setIsSaving(false);
+          return;
+        }
+      } catch {}
+    }
+
+    // Update zones list only after duplicate checks pass
     let nextZones = [...zones];
     if (!nextZones.includes(trimmedZone)) {
       nextZones.push(trimmedZone);
       setZones(nextZones);
     }
-    
+
     if (showAddModal) {
-      // Duplicate name check (case-insensitive)
-      const isDuplicate = locations.some(
-        l => l.name.trim().toLowerCase() === trimmedName.toLowerCase()
-      );
-      if (isDuplicate) {
-        triggerToast(`A table named "${trimmedName}" already exists`);
-        setIsSaving(false);
-        return;
-      }
 
       const code = Math.random().toString(16).substring(2, 10);
       const tableId = generateUUID();
@@ -359,8 +400,11 @@ export default function TableManagerPage() {
                 created_at: new Date().toISOString()
               });
             } else if (data && data[0]) {
-              const cloudId = data[0].id;
-              const updatedZones = { ...tableZones, [cloudId]: trimmedZone };
+              const cloudId = String(data[0].id);
+              const updatedZones: Record<string, string> = { ...nextTableZones, [cloudId]: trimmedZone };
+              if (cloudId !== tableId) {
+                delete updatedZones[tableId];
+              }
               setTableZones(updatedZones);
               syncZones(restaurantId, updatedZones, nextZones);
               LocalSqliteStore.saveSingleTable({
@@ -440,22 +484,31 @@ export default function TableManagerPage() {
         });
       }
 
-      // 2. Instant UI update + localStorage sync BEFORE broadcasting (0ms)
+      // 2. Instant UI update + prune empty zones + localStorage sync BEFORE broadcasting (0ms)
       const nextTableZones = { ...tableZones, [formData.id]: trimmedZone };
-      setTableZones(nextTableZones);
-      if (typeof window !== 'undefined' && restaurantId) {
-        try {
-          localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(nextTableZones));
-          localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(nextZones));
-        } catch {}
-      }
-      setLocations(locs => locs.map(l => l.id === formData.id ? {
+      const updatedLocs = locations.map(l => l.id === formData.id ? {
         ...l,
         name: trimmedName,
         capacity: formData.capacity,
         isActive: formData.isActive,
         zone: trimmedZone
-      } : l));
+      } : l);
+      const activeZoneSet = new Set(
+        updatedLocs.map(l => (nextTableZones[l.id] || l.zone || 'Main Floor').trim()).filter(Boolean)
+      );
+      const prunedZones = Array.from(activeZoneSet);
+      setZones(prunedZones);
+      setTableZones(nextTableZones);
+      if (selectedZoneFilter !== 'ALL' && !prunedZones.includes(selectedZoneFilter)) {
+        setSelectedZoneFilter('ALL');
+      }
+      if (typeof window !== 'undefined' && restaurantId) {
+        try {
+          localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(nextTableZones));
+          localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(prunedZones));
+        } catch {}
+      }
+      setLocations(updatedLocs);
       triggerToast(`${trimmedName} updated successfully`);
 
       // 3. Broadcast instant cross-tab update
@@ -528,7 +581,7 @@ export default function TableManagerPage() {
               });
             }
 
-            if (restaurantId) syncZones(restaurantId, nextTableZones, nextZones);
+            if (restaurantId) syncZones(restaurantId, nextTableZones, prunedZones);
             if (oldName && oldName.toLowerCase() !== trimmedName.toLowerCase()) {
               try {
                 await supabase.from('orders').update({ table_no: trimmedName }).eq('restaurant_id', restaurantId).ilike('table_no', oldName);
@@ -566,26 +619,52 @@ export default function TableManagerPage() {
   const handleDelete = async () => {
     if (!locToDelete || deleteConfirmText !== 'DELETE') return;
     const toDel = locToDelete;
+    const prevLocations = locations;
+    const prevTableZones = tableZones;
+    const prevZones = zones;
 
     // 1. Instant 0ms SQLite Deletion
     if (restaurantId) {
-      LocalSqliteStore.deleteTable(restaurantId, toDel.id);
+      await LocalSqliteStore.deleteTable(restaurantId, toDel.id).catch(() => {});
     }
 
-    // 2. Instant UI update
+    // 2. Instant UI update + Prune empty zones + Synchronize localStorage immediately
+    const remainingLocations = locations.filter(loc => loc.id !== toDel.id);
     const nextTableZones = { ...tableZones };
     delete nextTableZones[toDel.id];
+
+    const remainingZoneSet = new Set(
+      remainingLocations
+        .map(l => (nextTableZones[l.id] || l.zone || 'Main Floor').trim())
+        .filter(Boolean)
+    );
+    const prunedZones = zones.filter(z => remainingZoneSet.has(z));
+    remainingZoneSet.forEach(z => {
+      if (!prunedZones.includes(z)) prunedZones.push(z);
+    });
+
     setTableZones(nextTableZones);
-    setLocations(locations.filter(loc => loc.id !== toDel.id));
-    triggerToast(`${toDel.name} deleted`);
+    setZones(prunedZones);
+    setLocations(remainingLocations);
+    if (selectedZoneFilter !== 'ALL' && !prunedZones.includes(selectedZoneFilter)) {
+      setSelectedZoneFilter('ALL');
+    }
+    if (typeof window !== 'undefined' && restaurantId) {
+      try {
+        localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(nextTableZones));
+        localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(prunedZones));
+        window.dispatchEvent(new CustomEvent('tabletapy_locations_updated'));
+      } catch {}
+    }
+
     setLocToDelete(null);
     setDeleteConfirmText('');
     setIsDeleting(false);
 
-    // 3. Background cloud sync
+    // 3. Background / Verified Cloud Sync
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       if (restaurantId) {
-        LocalSqliteStore.queueMutation({
+        await LocalSqliteStore.queueMutation({
           id: 'mut_' + Date.now(),
           restaurant_id: restaurantId,
           entity: 'TABLE',
@@ -593,42 +672,86 @@ export default function TableManagerPage() {
           payload: { id: toDel.id, name: toDel.name },
           created_at: new Date().toISOString()
         });
+        await syncZones(restaurantId, nextTableZones, prunedZones);
+        SyncBus.emit("LOCATIONS_UPDATED", restaurantId, { id: toDel.id, action: "DELETE" });
       }
+      triggerToast(`${toDel.name} deleted (queued offline)`);
       OfflineSyncEngine.triggerSync();
     } else {
-      (async () => {
-        try {
-          const { error } = await supabase.from('locations').delete().eq('id', toDel.id);
-          if (error && restaurantId) {
-            LocalSqliteStore.queueMutation({
-              id: 'mut_' + Date.now(),
-              restaurant_id: restaurantId,
-              entity: 'TABLE',
-              action: 'DELETE',
-              payload: { id: toDel.id, name: toDel.name },
-              created_at: new Date().toISOString()
-            });
+      try {
+        const { data: deletedRows, error } = await supabase
+          .from('locations')
+          .delete()
+          .eq('id', toDel.id)
+          .eq('restaurant_id', restaurantId)
+          .select('id');
+
+        if (!error && (!deletedRows || deletedRows.length === 0)) {
+          // Verify whether the row still exists in Supabase (e.g. RLS blocked DELETE silently)
+          const { data: stillExists } = await supabase
+            .from('locations')
+            .select('id')
+            .eq('id', toDel.id)
+            .maybeSingle();
+
+          if (stillExists) {
+            // Rollback local UI + keep original zone intact so it never jumps into Main Floor
+            setLocations(prevLocations);
+            setTableZones(prevTableZones);
+            setZones(prevZones);
+            if (restaurantId) {
+              await LocalSqliteStore.saveSingleTable({
+                id: toDel.id,
+                restaurant_id: restaurantId,
+                name: toDel.name,
+                type: toDel.type,
+                capacity: toDel.capacity,
+                zone: toDel.zone,
+                is_active: toDel.isActive !== false,
+              }).catch(() => {});
+              try {
+                localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(prevTableZones));
+                localStorage.setItem(`tabletapy_restaurant_zones_${restaurantId}`, JSON.stringify(prevZones));
+              } catch {}
+            }
+            triggerToast(`Could not delete ${toDel.name}: database policy rejected delete.`);
+            return;
           }
-          if (restaurantId) {
-            syncZones(restaurantId, nextTableZones, zones);
-            SyncBus.emit("LOCATIONS_UPDATED", restaurantId, { id: toDel.id, action: "DELETE" });
-          }
-        } catch (e: any) {
-          console.warn('[Locations] Cloud delete deferred:', e);
-          if (restaurantId) {
-            LocalSqliteStore.queueMutation({
-              id: 'mut_' + Date.now(),
-              restaurant_id: restaurantId,
-              entity: 'TABLE',
-              action: 'DELETE',
-              payload: { id: toDel.id, name: toDel.name },
-              created_at: new Date().toISOString()
-            }).catch(() => {});
-          }
-        } finally {
-          OfflineSyncEngine.triggerSync();
         }
-      })();
+
+        if (error && restaurantId) {
+          await LocalSqliteStore.queueMutation({
+            id: 'mut_' + Date.now(),
+            restaurant_id: restaurantId,
+            entity: 'TABLE',
+            action: 'DELETE',
+            payload: { id: toDel.id, name: toDel.name },
+            created_at: new Date().toISOString()
+          });
+        }
+
+        if (restaurantId) {
+          await syncZones(restaurantId, nextTableZones, prunedZones);
+          SyncBus.emit("LOCATIONS_UPDATED", restaurantId, { id: toDel.id, action: "DELETE" });
+        }
+        triggerToast(`${toDel.name} deleted`);
+      } catch (e: any) {
+        console.warn('[Locations] Cloud delete deferred:', e);
+        if (restaurantId) {
+          await LocalSqliteStore.queueMutation({
+            id: 'mut_' + Date.now(),
+            restaurant_id: restaurantId,
+            entity: 'TABLE',
+            action: 'DELETE',
+            payload: { id: toDel.id, name: toDel.name },
+            created_at: new Date().toISOString()
+          }).catch(() => {});
+          await syncZones(restaurantId, nextTableZones, prunedZones);
+        }
+        triggerToast(`${toDel.name} deleted (sync queued)`);
+      } finally {
+        OfflineSyncEngine.triggerSync();
+      }
     }
   };
 
@@ -706,40 +829,44 @@ export default function TableManagerPage() {
             </button>
           </div>
 
-          {/* Zone Filter Chips */}
-          {zones.length > 0 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
-              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mr-1 shrink-0 flex items-center gap-1">
-                <Layers size={12} /> Zones:
-              </span>
-              <button
-                onClick={() => setSelectedZoneFilter('ALL')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                  selectedZoneFilter === 'ALL'
-                    ? 'bg-zinc-900 text-white shadow-xs'
-                    : 'bg-gray-100 text-gray-600 hover:text-gray-900 border border-transparent hover:bg-gray-200 '
-                }`}
-              >
-                All Zones ({locations.length})
-              </button>
-              {zones.map(z => {
-                const count = locations.filter(l => (l.zone || 'Main Floor') === z).length;
-                return (
-                  <button
-                    key={z}
-                    onClick={() => setSelectedZoneFilter(z)}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                      selectedZoneFilter === z
-                        ? 'bg-zinc-900 text-white shadow-xs'
-                        : 'bg-gray-100 text-gray-600 hover:text-gray-900 border border-transparent hover:bg-gray-200 '
-                    }`}
-                  >
-                    {z} ({count})
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {/* Zone Filter Chips (Strictly hide empty 0-table zones) */}
+          {(() => {
+            const populatedZones = zones.filter(z => locations.some(l => (l.zone || 'Main Floor') === z));
+            if (populatedZones.length === 0) return null;
+            return (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
+                <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mr-1 shrink-0 flex items-center gap-1">
+                  <Layers size={12} /> Zones:
+                </span>
+                <button
+                  onClick={() => setSelectedZoneFilter('ALL')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all shrink-0 cursor-pointer ${
+                    selectedZoneFilter === 'ALL'
+                      ? 'bg-zinc-900 text-white shadow-xs'
+                      : 'bg-gray-100 text-gray-600 hover:text-gray-900 border border-transparent hover:bg-gray-200 '
+                  }`}
+                >
+                  All Zones ({locations.length})
+                </button>
+                {populatedZones.map(z => {
+                  const count = locations.filter(l => (l.zone || 'Main Floor') === z).length;
+                  return (
+                    <button
+                      key={z}
+                      onClick={() => setSelectedZoneFilter(z)}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all shrink-0 cursor-pointer ${
+                        selectedZoneFilter === z
+                          ? 'bg-zinc-900 text-white shadow-xs'
+                          : 'bg-gray-100 text-gray-600 hover:text-gray-900 border border-transparent hover:bg-gray-200 '
+                      }`}
+                    >
+                      {z} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
 
         {/* MAIN CONTENT - COMPACT WHITE CARDS */}

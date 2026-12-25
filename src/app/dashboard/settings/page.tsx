@@ -35,8 +35,11 @@ import {
   Sliders,
   Layers,
   Eye,
-  EyeOff
+  EyeOff,
+  QrCode,
+  ArrowRight
 } from "lucide-react";
+import Link from "next/link";
 import { createClient } from "@/utils/supabase/client";
 import { LocalSqliteStore, getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { SyncBus } from "@/utils/syncBus";
@@ -67,7 +70,7 @@ import {
   getLocalPrintBridgeUrl,
   setLocalPrintBridgeUrl
 } from "@/lib/thermalPrinterBridge";
-import { getLanHubUrl, setLanHubUrl } from "@/lib/lanSyncRelay";
+import { getLanHubUrl, setLanHubUrl, getTauriLanHubInfo } from "@/lib/lanSyncRelay";
 import { 
   TaxSettings, 
   DEFAULT_TAX_SETTINGS, 
@@ -178,6 +181,7 @@ export default function SettingsPage() {
   });
   const [localBridgeInput, setLocalBridgeInput] = useState('');
   const [lanHubInput, setLanHubInput] = useState('');
+  const [embeddedLanHubUrl, setEmbeddedLanHubUrl] = useState('');
   const [pairingBt, setPairingBt] = useState(false);
 
   // Tax & Receipt Settings
@@ -355,6 +359,9 @@ export default function SettingsPage() {
           setPrinterDevices(devices);
           setLocalBridgeInput(getLocalPrintBridgeUrl());
           setLanHubInput(getLanHubUrl());
+          void getTauriLanHubInfo().then((info) => {
+            if (info?.url) setEmbeddedLanHubUrl(info.url);
+          });
         }
 
         // Fetch scoped menu categories from live menu_items_v2 for KOT station routing
@@ -1783,6 +1790,30 @@ export default function SettingsPage() {
               </div>
             </section>
 
+            {/* 3. Floor Tables, Zones & Printable QR Codes */}
+            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 sm:p-7 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div className="w-10 h-10 rounded-2xl bg-[#E46254]/10 text-[#E46254] flex items-center justify-center shrink-0">
+                  <QrCode size={18} strokeWidth={2} />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                    Floor Tables, Zones &amp; QR Setup
+                  </h2>
+                  <p className="text-zinc-500 text-xs mt-1 leading-relaxed">
+                    Add or remove dining tables, organize floor zones, and download table QR codes right from this terminal.
+                  </p>
+                </div>
+              </div>
+              <Link
+                href="/dashboard/locations"
+                className="px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-all active:scale-95 shrink-0"
+              >
+                <span>Manage Tables &amp; QRs</span>
+                <ArrowRight size={14} />
+              </Link>
+            </section>
+
           </div>
         )}
 
@@ -2140,9 +2171,14 @@ export default function SettingsPage() {
                     value={lanHubInput}
                     onChange={(e) => setLanHubInput(e.target.value)}
                     onBlur={() => setLanHubUrl(lanHubInput)}
-                    placeholder="e.g. http://192.168.1.50:3000"
+                    placeholder="e.g. http://192.168.1.50:3942"
                     className="w-full px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:bg-white focus:border-zinc-900"
                   />
+                  {embeddedLanHubUrl && (
+                    <p className="mt-1 text-[10.5px] text-emerald-700 font-semibold">
+                      Desktop Embedded LAN Hub active on <span className="font-mono">{embeddedLanHubUrl}</span>
+                    </p>
+                  )}
                 </div>
               </div>
             </section>

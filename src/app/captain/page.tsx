@@ -9,8 +9,8 @@ import {
   Volume2, VolumeX, Clock, ChevronRight, Check,
   X, Coffee, Flame, ShieldAlert, Sparkle, Banknote, HandPlatter,
   User, Phone, Star, Heart, FileText, ChevronDown, ChevronUp, History,
-  GlassWater, Droplets, BellRing, Smartphone, Eye, AlertOctagon, Trash2, Octagon,
-  CreditCard, QrCode
+  BellRing, Smartphone, Eye, AlertOctagon, Trash2, Octagon,
+  CreditCard, QrCode, ArrowLeftRight
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { 
@@ -26,10 +26,13 @@ import { generateBatchUuid, isDuplicateOrderKeyError } from "@/utils/cartBatchSy
 import { parseConfigFromRestaurant, calculateBillTaxes, RestaurantConfig, DEFAULT_RESTAURANT_CONFIG } from "@/utils/tax";
 import { evaluateRestaurantAccount } from "@/utils/accountGate";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
-import { buildTaggedDescription, extractDishImageUrl, getDefaultVariantsConfig } from "@/utils/menuItemVariants";
-import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 import { persistImmutableInvoice } from "@/utils/invoiceLedger";
 import { extractCatalogMeta, isItemActiveForDaypart } from "@/utils/menuCatalogMeta";
+import { buildByItemSplitPlan, splitAmountEvenly } from "@/utils/posSplitCheck";
+import { LocalSqliteStore } from "@/lib/localSqliteStore";
+import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
+import { pushOrdersToLanRelay, pullOrdersFromLanRelay } from "@/lib/lanSyncRelay";
+import CaptainOrderModal, { CaptainCartEntry } from "@/components/captain/CaptainOrderModal";
 
 interface StaffMember {
   id: string;
@@ -159,25 +162,17 @@ export default function CaptainAppPage() {
 
   // Floor Filter Tab: Clean & Consolidated (ALL, ATTENTION for alerts/calls/ready food, VACANT for available tables)
   const [floorFilter, setFloorFilter] = useState<'ALL' | 'ATTENTION' | 'VACANT'>('ALL');
+  const [floorSearch, setFloorSearch] = useState('');
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
   // Interactive Table Details Drawer
   const [detailTable, setDetailTable] = useState<LocationTable | null>(null);
   const [detailActionLoading, setDetailActionLoading] = useState(false);
   const [isViewingBill, setIsViewingBill] = useState(false);
 
-  // Category Tabbed Quick Order Modal & Guest Profile Form
+  // Quick Walk-In Order Modal & Guest Profile Form
   const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
-  const [selectedMenuCategory, setSelectedMenuCategory] = useState<string>('ALL');
-  const [orderCart, setOrderCart] = useState<Array<{ item: any; count: number; course?: 'STARTER' | 'MAIN' | 'BEVERAGE' | 'DESSERT'; note?: string }>>([]);
-  const [menuSearch, setMenuSearch] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
-  const [showQuickDishForm, setShowQuickDishForm] = useState(false);
-  const [quickDishName, setQuickDishName] = useState('');
-  const [quickDishPrice, setQuickDishPrice] = useState('');
-  const [quickDishCategory, setQuickDishCategory] = useState('Main Course');
-  const [quickDishVeg, setQuickDishVeg] = useState(true);
-  const [creatingQuickDish, setCreatingQuickDish] = useState(false);
-  const [quickDishError, setQuickDishError] = useState('');
   
   // Guest details state for order placement
   const [guestNameInput, setGuestNameInput] = useState('');
@@ -191,53 +186,27 @@ export default function CaptainAppPage() {
   // Live Table Browsing Presence Tracker (which tables currently have menu open on guest phones)
   const [activeBrowsingTables, setActiveBrowsingTables] = useState<Record<string, { count: number; lastActive: number }>>({});
 
-  // Table Water Bottle Tracker (table_id / table_name -> bottle count)
-  const [tableWaterBottles, setTableWaterBottles] = useState<Record<string, number>>({});
-  const [editingWaterCount, setEditingWaterCount] = useState<number>(0);
-  const [waterSaveSuccess, setWaterSaveSuccess] = useState<boolean>(false);
   const submittingOrderRef = useRef<boolean>(false);
   const captainOrderIdRef = useRef<string | null>(null);
   const acceptingKotIdsRef = useRef<Set<string>>(new Set());
   const [rejectRoundModal, setRejectRoundModal] = useState<TableOrder | null>(null);
   const [rejectRoundReason, setRejectRoundReason] = useState<string>('Wrong table / unverified');
-
-  // Load water bottle counts on mount
-  useEffect(() => {
-    try {
-      const savedWater = localStorage.getItem('tabletapy_floor_water_bottles');
-      if (savedWater) setTableWaterBottles(JSON.parse(savedWater));
-    } catch {}
-  }, []);
-
-  const handleUpdateWaterBottles = (tableIdentifier: string, delta: number) => {
-    setTableWaterBottles(prev => {
-      const current = prev[tableIdentifier] || 0;
-      const nextCount = Math.max(0, current + delta);
-      const updated = { ...prev, [tableIdentifier]: nextCount };
-      try {
-        localStorage.setItem('tabletapy_floor_water_bottles', JSON.stringify(updated));
-      } catch {}
-      return updated;
-    });
-    setEditingWaterCount(prev => Math.max(0, prev + delta));
-    triggerHaptic([50]);
-  };
-
-  const handleSaveWaterBottles = (tableIdentifier: string, count: number) => {
-    const validCount = Math.max(0, count);
-    setTableWaterBottles(prev => {
-      const updated = { ...prev, [tableIdentifier]: validCount };
-      try {
-        localStorage.setItem('tabletapy_floor_water_bottles', JSON.stringify(updated));
-      } catch {}
-      return updated;
-    });
-    setWaterSaveSuccess(true);
-    triggerHaptic([100, 50, 100]);
-    setTimeout(() => setWaterSaveSuccess(false), 2500);
-    setBellNotice(`Water bottle count saved (${validCount} bottles) for ${tableIdentifier}`);
-    setTimeout(() => setBellNotice(null), 3500);
-  };
+  const [settleSheetTable, setSettleSheetTable] = useState<{
+    tableName: string;
+    tableBill: number;
+    orders: TableOrder[];
+  } | null>(null);
+  const [moveTableModal, setMoveTableModal] = useState<{
+    fromTable: LocationTable;
+    orders: TableOrder[];
+  } | null>(null);
+  const [splitBillModal, setSplitBillModal] = useState<{
+    table: LocationTable;
+    orders: TableOrder[];
+  } | null>(null);
+  const [splitMode, setSplitMode] = useState<'ITEM' | 'EQUAL'>('ITEM');
+  const [splitSelectedKeys, setSplitSelectedKeys] = useState<Set<string>>(new Set());
+  const [splitWays, setSplitWays] = useState<number>(2);
 
   // Bell Alert Toast & Sound State
   const [bellNotice, setBellNotice] = useState<string | null>(null);
@@ -480,8 +449,13 @@ export default function CaptainAppPage() {
           });
 
           ch.on('presence', { event: 'sync' }, () => {
-            const state = ch.presenceState();
-            const guestKeys = Object.keys(state).filter(k => !k.startsWith('captain_'));
+            const state = ch.presenceState() as Record<string, any[]>;
+            const guestKeys = Object.keys(state).filter(k => {
+              if (k.startsWith('captain_')) return false;
+              const entries = Array.isArray(state[k]) ? state[k] : [];
+              // Never treat a guest phone left open on the paid Receipt / Thank You screen as "Menu Open"
+              return entries.length === 0 || entries.some((p: any) => p?.viewMode !== 'RECEIPT');
+            });
             setActiveBrowsingTables(prev => {
               if (guestKeys.length > 0) {
                 return { ...prev, [tbl.name]: { count: guestKeys.length, lastActive: Date.now() } };
@@ -505,7 +479,37 @@ export default function CaptainAppPage() {
       });
     };
 
+    OfflineSyncEngine.start();
+
     const loadAppData = async () => {
+      const currentlyOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+      setIsOnline(currentlyOnline);
+
+      // Hydrate instant offline cache first so UI paints immediately even on weak Wi-Fi
+      try {
+        const [cachedTables, cachedOrders, cachedMenu] = await Promise.all([
+          LocalSqliteStore.getTables(restaurant.id),
+          LocalSqliteStore.getLocalOrders(restaurant.id),
+          LocalSqliteStore.getMenuItems(restaurant.id),
+        ]);
+        if (!isUnmounted && cachedTables.length > 0) {
+          setTables(cachedTables as LocationTable[]);
+        }
+        if (!isUnmounted && cachedOrders.length > 0) {
+          const activeLocal = cachedOrders.filter(
+            (o: any) => o.status !== 'CANCELLED' && o.payment_status !== 'PAID'
+          );
+          if (activeLocal.length > 0) {
+            setActiveOrders(activeLocal as TableOrder[]);
+          }
+        }
+        if (!isUnmounted && cachedMenu.length > 0) {
+          setMenuItems(
+            cachedMenu.filter((d: any) => d.is_available !== false && isItemActiveForDaypart(extractCatalogMeta(d).meta.dayparts))
+          );
+        }
+      } catch {}
+
       // 0. Ensure latest tax & QR config is loaded from restaurants
       try {
         const { data: liveRestCfg } = await supabase
@@ -518,11 +522,11 @@ export default function CaptainAppPage() {
         }
       } catch {}
 
-      // 1. Load Tables for this restaurant (or any linked restaurant locations)
+      // 1. Load Tables for this restaurant
       let foundTables: LocationTable[] = [];
 
       try {
-        const { data: locData, error: locErr } = await supabase
+        const { data: locData } = await supabase
           .from('locations')
           .select('id, name')
           .eq('restaurant_id', restaurant.id)
@@ -530,25 +534,69 @@ export default function CaptainAppPage() {
 
         if (locData && locData.length > 0) {
           foundTables = locData;
+          void LocalSqliteStore.saveTables(
+            restaurant.id,
+            locData.map((t: any) => ({ id: t.id, restaurant_id: restaurant.id, name: t.name })),
+            true
+          );
         }
       } catch (err) {
         console.error("Error fetching locations:", err);
       }
 
-      setTables(foundTables);
-      setupTablePresenceListeners(foundTables);
+      if (foundTables.length > 0) {
+        setTables(foundTables);
+        setupTablePresenceListeners(foundTables);
+      }
 
-      // 2. Load Active Orders strictly for this restaurant
-      const { data: ordData } = await supabase
-        .from('orders')
-        .select('*')
-        .eq('restaurant_id', restaurant.id)
-        .neq('payment_status', 'PAID')
-        .neq('status', 'CANCELLED')
-        .order('created_at', { ascending: false });
+      // 2. Load Active Orders strictly for this restaurant (merging any unsynced local/LAN orders)
+      const [{ data: ordData, error: ordErr }, localOrders, lanOrders] = await Promise.all([
+        supabase
+          .from('orders')
+          .select('*')
+          .eq('restaurant_id', restaurant.id)
+          .neq('payment_status', 'PAID')
+          .neq('status', 'CANCELLED')
+          .order('created_at', { ascending: false }),
+        LocalSqliteStore.getLocalOrders(restaurant.id),
+        pullOrdersFromLanRelay(restaurant.id),
+      ]);
 
-      if (ordData) {
-        setActiveOrders(ordData as TableOrder[]);
+      if (!isUnmounted) {
+        const cloudList = (!ordErr && ordData) ? (ordData as TableOrder[]) : [];
+        const unsyncedLocals = (localOrders || []).filter(
+          (o: any) =>
+            o.synced === 0 &&
+            o.status !== 'CANCELLED' &&
+            o.payment_status !== 'PAID' &&
+            !cloudList.some((c) => c.id === o.id)
+        );
+        const mergedBase = cloudList.length > 0 ? [...unsyncedLocals, ...cloudList] : [...unsyncedLocals, ...(lanOrders || [])];
+        if (mergedBase.length > 0 || !ordErr) {
+          setActiveOrders(mergedBase as TableOrder[]);
+          void pushOrdersToLanRelay(restaurant.id, mergedBase);
+        }
+        if (!ordErr && ordData) {
+          void LocalSqliteStore.syncActiveOrders(
+            restaurant.id,
+            ordData.map((ord: any) => ({
+              id: ord.id,
+              restaurant_id: ord.restaurant_id,
+              table_no: ord.table_no,
+              customer_name: ord.customer_name,
+              customer_phone: ord.customer_phone,
+              total: Number(ord.total || 0),
+              items_json: ord.items_json,
+              status: ord.status,
+              payment_status: ord.payment_status,
+              payment_method: ord.payment_method,
+              note: ord.note,
+              created_at: ord.created_at,
+              synced: 1,
+            })),
+            true
+          );
+        }
       }
 
       // 2b. Load Past Orders for Guest Insights (VIP status, visit counts, favorite dishes, and Table PIN sync)
@@ -560,7 +608,7 @@ export default function CaptainAppPage() {
         .order('created_at', { ascending: false })
         .limit(250);
 
-      if (pastData) {
+      if (pastData && !isUnmounted) {
         setPastOrdersHistory(pastData);
       }
 
@@ -572,7 +620,21 @@ export default function CaptainAppPage() {
         .eq('is_available', true)
         .order('name');
 
-      if (scopedMenu) {
+      if (scopedMenu && !isUnmounted) {
+        void LocalSqliteStore.saveMenuItems(
+          restaurant.id,
+          scopedMenu.map((m: any) => ({
+            id: m.id,
+            restaurant_id: m.restaurant_id || restaurant.id,
+            name: m.name,
+            category: m.category || 'Mains',
+            base_price: Number(m.base_price || 0),
+            is_veg: m.is_veg !== false,
+            is_available: m.is_available !== false,
+            description: m.description || '',
+          })),
+          true
+        );
         setMenuItems(
           scopedMenu.filter((d: any) => isItemActiveForDaypart(extractCatalogMeta(d).meta.dayparts))
         );
@@ -584,7 +646,7 @@ export default function CaptainAppPage() {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'menu_items_v2', filter: `restaurant_id=eq.${restaurant.id}` }, (payload: any) => {
           if (payload.eventType === 'INSERT') {
             const newItem = payload.new;
-            if (newItem && newItem.is_available !== false) {
+            if (newItem && newItem.is_available !== false && isItemActiveForDaypart(extractCatalogMeta(newItem).meta.dayparts)) {
               setMenuItems(prev => {
                 if (prev.some(m => m.id === newItem.id)) return prev;
                 return [...prev, newItem].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -593,8 +655,9 @@ export default function CaptainAppPage() {
           } else if (payload.eventType === 'UPDATE') {
             const updatedItem = payload.new;
             if (!updatedItem) return;
+            const visibleNow = updatedItem.is_available !== false && isItemActiveForDaypart(extractCatalogMeta(updatedItem).meta.dayparts);
             setMenuItems(prev => {
-              if (updatedItem.is_available === false) {
+              if (!visibleNow) {
                 return prev.filter(m => m.id !== updatedItem.id);
               }
               const exists = prev.some(m => m.id === updatedItem.id);
@@ -850,10 +913,32 @@ export default function CaptainAppPage() {
         })
         .subscribe();
 
-      // Auto-reconnect / sync when screen wakes up from sleep or tab regains focus
+      // Auto-reconnect / sync when screen wakes up, tab regains focus, or offline LAN relay updates
       const syncCaptainOrders = async () => {
         if (isUnmounted) return;
-        const [{ data: ordData }, { data: freshMenu }] = await Promise.all([
+        const currentlyOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+        setIsOnline(currentlyOnline);
+
+        if (!currentlyOnline) {
+          const [localOrds, lanOrds] = await Promise.all([
+            LocalSqliteStore.getLocalOrders(restaurant.id),
+            pullOrdersFromLanRelay(restaurant.id),
+          ]);
+          const mergedOffline = new Map<string, any>();
+          for (const o of [...(localOrds || []), ...(lanOrds || [])]) {
+            if (!o?.id) continue;
+            if (o.status === 'CANCELLED' || o.payment_status === 'PAID') continue;
+            mergedOffline.set(o.id, o);
+          }
+          const nextOffline = Array.from(mergedOffline.values());
+          if (!isUnmounted && nextOffline.length > 0) {
+            setActiveOrders(nextOffline as TableOrder[]);
+            activeOrdersRef.current = nextOffline as TableOrder[];
+          }
+          return;
+        }
+
+        const [{ data: ordData, error: ordErr }, { data: freshMenu }, localOrds] = await Promise.all([
           supabase
             .from('orders')
             .select('*')
@@ -867,14 +952,26 @@ export default function CaptainAppPage() {
             .eq('restaurant_id', restaurant.id)
             .eq('is_available', true)
             .order('name'),
+          LocalSqliteStore.getLocalOrders(restaurant.id),
         ]);
 
-        if (!isUnmounted && ordData) {
-          setActiveOrders(ordData as TableOrder[]);
-          activeOrdersRef.current = ordData as TableOrder[];
+        if (!isUnmounted && !ordErr && ordData) {
+          const unsyncedLocals = (localOrds || []).filter(
+            (o: any) =>
+              o.synced === 0 &&
+              o.status !== 'CANCELLED' &&
+              o.payment_status !== 'PAID' &&
+              !ordData.some((c: any) => c.id === o.id)
+          );
+          const merged = [...unsyncedLocals, ...ordData];
+          setActiveOrders(merged as TableOrder[]);
+          activeOrdersRef.current = merged as TableOrder[];
+          void pushOrdersToLanRelay(restaurant.id, merged);
         }
         if (!isUnmounted && freshMenu) {
-          setMenuItems(freshMenu);
+          setMenuItems(
+            freshMenu.filter((d: any) => isItemActiveForDaypart(extractCatalogMeta(d).meta.dayparts))
+          );
         }
       };
 
@@ -883,15 +980,33 @@ export default function CaptainAppPage() {
           syncCaptainOrders();
         }
       };
+      const handleOnlineEvent = () => {
+        setIsOnline(true);
+        OfflineSyncEngine.triggerSync();
+        void syncCaptainOrders();
+      };
+      const handleOfflineEvent = () => {
+        setIsOnline(false);
+        void syncCaptainOrders();
+      };
+
+      const lanSyncInterval = setInterval(() => {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          void syncCaptainOrders();
+        }
+      }, 6000);
 
       document.addEventListener('visibilitychange', handleVisibilityChange);
       window.addEventListener('focus', handleVisibilityChange);
-      window.addEventListener('online', syncCaptainOrders);
+      window.addEventListener('online', handleOnlineEvent);
+      window.addEventListener('offline', handleOfflineEvent);
 
       cleanupWindowListeners = () => {
+        clearInterval(lanSyncInterval);
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         window.removeEventListener('focus', handleVisibilityChange);
-        window.removeEventListener('online', syncCaptainOrders);
+        window.removeEventListener('online', handleOnlineEvent);
+        window.removeEventListener('offline', handleOfflineEvent);
       };
     };
 
@@ -1069,8 +1184,6 @@ export default function CaptainAppPage() {
   // Quick Walk-In Order Placement
   const handleOpenOrderModal = (tableNo: string) => {
     setSelectedTable(tableNo);
-    setOrderCart([]);
-    setMenuSearch('');
 
     const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(tableNo));
     // If table already has an active order, prefill existing guest name/phone
@@ -1086,191 +1199,132 @@ export default function CaptainAppPage() {
     setIsOrderModalOpen(true);
   };
 
-  const handleAddDishToCart = (dish: any) => {
-    // Auto-detect course based on category
-    const cat = (dish.category || '').toUpperCase();
-    const defaultCourse = cat.includes('STARTER') || cat.includes('APPETIZER') || cat.includes('SOUP')
-      ? 'STARTER'
-      : cat.includes('BEVERAGE') || cat.includes('DRINK') || cat.includes('BAR') || cat.includes('COFFEE')
-      ? 'BEVERAGE'
-      : cat.includes('DESSERT') || cat.includes('SWEET')
-      ? 'DESSERT'
-      : 'MAIN';
-
-    setOrderCart(prev => {
-      const existing = prev.find(x => x.item.id === dish.id);
-      if (existing) {
-        return prev.map(x => x.item.id === dish.id ? { ...x, count: x.count + 1 } : x);
-      }
-      return [...prev, { item: dish, count: 1, course: defaultCourse }];
-    });
-  };
-
-  const handleCreateQuickMenuItem = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!restaurant?.id) return;
-    setQuickDishError('');
-
-    const trimmedName = quickDishName.trim();
-    const priceNum = Number(quickDishPrice);
-    if (!trimmedName || Number.isNaN(priceNum) || priceNum < 0) {
-      setQuickDishError('Enter a valid dish name and price.');
-      return;
-    }
-
-    setCreatingQuickDish(true);
-    try {
-      // Sync user_metadata.restaurant_id if an authenticated owner session exists on this device
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        const user = sessionData?.session?.user;
-        if (user && user.user_metadata?.restaurant_id !== restaurant.id) {
-          await supabase.auth.updateUser({ data: { restaurant_id: restaurant.id } });
-        }
-      } catch {}
-
-      const taggedDesc = buildTaggedDescription(
-        '',
-        getDefaultVariantsConfig(priceNum),
-        restaurant.id
-      );
-
-      const { data, error } = await supabase
-        .from('menu_items_v2')
-        .insert([
-          {
-            restaurant_id: restaurant.id,
-            name: trimmedName,
-            category: quickDishCategory.trim() || 'Main Course',
-            subcategory: '',
-            base_price: priceNum,
-            description: taggedDesc,
-            is_veg: quickDishVeg,
-            is_available: true,
-          },
-        ])
-        .select('id, name, base_price, category, is_veg, is_available, description, restaurant_id')
-        .single();
-
-      if (error) {
-        const msg = String(error.message || '');
-        if (error.code === '42501' || msg.toLowerCase().includes('row-level security')) {
-          setQuickDishError('Owner sign-in is required on this device to add permanent menu items. Add it from Owner Portal → Menu or POS App.');
-        } else {
-          setQuickDishError(msg || 'Could not create menu item.');
-        }
-        return;
-      }
-
-      if (data) {
-        setMenuItems((prev) =>
-          [...prev.filter((m) => m.id !== data.id), data].sort((a, b) =>
-            (a.name || '').localeCompare(b.name || '')
-          )
-        );
-        handleAddDishToCart(data);
-        setQuickDishName('');
-        setQuickDishPrice('');
-        setQuickDishCategory('Main Course');
-        setQuickDishVeg(true);
-        setShowQuickDishForm(false);
-        setBellNotice(`Added "${data.name}" to menu & table order!`);
-        setTimeout(() => setBellNotice(null), 3500);
-      }
-    } catch (err: any) {
-      setQuickDishError(err?.message || 'Failed to create menu item.');
-    } finally {
-      setCreatingQuickDish(false);
-    }
-  };
-
-  const handleUpdateCartCount = (dishId: string, delta: number) => {
-    setOrderCart(prev => {
-      return prev.map(x => {
-        if (x.item.id === dishId) {
-          const newCount = x.count + delta;
-          return newCount > 0 ? { ...x, count: newCount } : null;
-        }
-        return x;
-      }).filter(Boolean) as Array<{ item: any; count: number; course?: any; note?: string }>;
-    });
-  };
-
-  const handleUpdateCartCourse = (dishId: string, course: 'STARTER' | 'MAIN' | 'BEVERAGE' | 'DESSERT') => {
-    setOrderCart(prev => prev.map(x => x.item.id === dishId ? { ...x, course } : x));
-  };
-
-  const handleUpdateCartNote = (dishId: string, note: string) => {
-    setOrderCart(prev => prev.map(x => x.item.id === dishId ? { ...x, note } : x));
-  };
-
-  const handleSubmitCaptainOrder = async () => {
+  const handleSubmitCaptainOrder = async (cartEntries: CaptainCartEntry[]) => {
     if (submittingOrderRef.current) return;
-    if (!restaurant || !selectedTable || orderCart.length === 0) return;
+    if (!restaurant || !selectedTable || cartEntries.length === 0) return;
     submittingOrderRef.current = true;
     setSubmittingOrder(true);
 
     const idempotencyOrderId = captainOrderIdRef.current || generateBatchUuid();
     captainOrderIdRef.current = idempotencyOrderId;
 
-    try {
-      const itemsPayload: any[] = [];
-      let subtotal = 0;
+    const itemsPayload: any[] = [];
+    cartEntries.forEach(entry => {
+      const portionLabel =
+        entry.portionName && entry.portionName.toLowerCase() !== 'full'
+          ? ` (${entry.portionName})`
+          : '';
+      const displayName = `${entry.item.name}${portionLabel}`;
+      const noteParts: string[] = [];
+      if (entry.prepTags.length > 0) noteParts.push(entry.prepTags.join(', '));
+      if (entry.addons.length > 0) noteParts.push(`Addons: ${entry.addons.map(a => a.name).join(', ')}`);
+      if (entry.note.trim()) noteParts.push(entry.note.trim());
 
-      orderCart.forEach(cartEntry => {
-        const dishPrice = cartEntry.item.base_price || 0;
-        subtotal += dishPrice * cartEntry.count;
-        itemsPayload.push({
-          item: {
-            id: cartEntry.item.id,
-            name: cartEntry.item.name,
-            basePrice: dishPrice,
-            category: cartEntry.item.category
-          },
-          price: dishPrice,
-          quantity: cartEntry.count,
-          course: cartEntry.course || 'MAIN',
-          note: cartEntry.note || ''
-        });
+      itemsPayload.push({
+        item: {
+          id: entry.item.id,
+          name: displayName,
+          basePrice: entry.unitPrice,
+          category: entry.item.category,
+        },
+        price: entry.unitPrice,
+        quantity: entry.count,
+        course: entry.course || 'MAIN',
+        note: noteParts.join(' • '),
+        portionName: entry.portionName,
+        addons: entry.addons,
+        prepTags: entry.prepTags,
+      });
+    });
+
+    const grandTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig);
+    const formattedCustomerName = guestNameInput.trim() || 'Dine-in Guest';
+
+    const compositeNote = [
+      guestSpecialNoteInput.trim() ? `Note: ${guestSpecialNoteInput.trim()}` : null,
+      guestPaxInput ? `[PAX:${guestPaxInput}]` : null,
+      `[Server:${activeStaff?.name || 'Floor Staff'}]`
+    ].filter(Boolean).join(' ');
+
+    const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(selectedTable));
+    const activeTableOrders = activeOrders.filter(o =>
+      matchesTableOrder(o, selectedTable, targetTableObj?.id) &&
+      o.payment_status !== 'PAID' &&
+      o.status !== 'CANCELLED'
+    );
+    const sessionId = activeTableOrders.length > 0
+      ? (extractSessionId(activeTableOrders[0].note) || `sess_${activeTableOrders[0].id}`)
+      : generateSessionId();
+
+    const noteWithSession = attachSessionToNote(compositeNote, sessionId);
+    const taggedWithTable = targetTableObj?.id
+      ? `${noteWithSession} [tid:${targetTableObj.id}]`.trim()
+      : noteWithSession;
+    const finalNote = restaurantConfig.kitchenRoutingMode === 'KOT_ONLY'
+      ? `${taggedWithTable} [KDS_SKIP]`.trim()
+      : taggedWithTable;
+
+    const newOrderRecord: TableOrder = {
+      id: idempotencyOrderId,
+      table_no: selectedTable,
+      total: grandTotal,
+      status: 'PREPARING',
+      items_json: itemsPayload,
+      created_at: new Date().toISOString(),
+      customer_name: formattedCustomerName,
+      customer_phone: guestPhoneInput.trim() || undefined,
+      payment_status: 'PENDING',
+      note: finalNote,
+    };
+
+    const queueOfflineCaptainOrder = async (offlineReason?: string) => {
+      await LocalSqliteStore.saveOrderLocally({
+        id: idempotencyOrderId,
+        restaurant_id: restaurant.id,
+        table_no: selectedTable,
+        customer_name: formattedCustomerName,
+        customer_phone: guestPhoneInput.trim() || undefined,
+        total: grandTotal,
+        items_json: itemsPayload,
+        status: 'PREPARING',
+        payment_status: 'PENDING',
+        note: finalNote,
+        created_at: newOrderRecord.created_at,
+        synced: 0,
       });
 
-      const grandTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig);
-      const formattedCustomerName = guestNameInput.trim() 
-        ? guestNameInput.trim() 
-        : `Captain: ${activeStaff?.name || 'Staff'}`;
-      
-      const compositeNote = [
-        guestSpecialNoteInput.trim() ? `Note: ${guestSpecialNoteInput.trim()}` : null,
-        guestPaxInput ? `Party: ${guestPaxInput} Guests` : null,
-        `Server: ${activeStaff?.name || 'Floor Staff'}`
-      ].filter(Boolean).join(' · ');
+      const nextOrders = [newOrderRecord, ...activeOrdersRef.current.filter(o => o.id !== idempotencyOrderId)];
+      setActiveOrders(nextOrders);
+      activeOrdersRef.current = nextOrders;
+      void pushOrdersToLanRelay(restaurant.id, nextOrders);
+      OfflineSyncEngine.triggerSync();
 
-      const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(selectedTable));
-
-      // Inherit session ID from active table orders if present, or generate a fresh unique one
-      const activeTableOrders = activeOrders.filter(o =>
-        matchesTableOrder(o, selectedTable, targetTableObj?.id) &&
-        o.payment_status !== 'PAID' &&
-        o.status !== 'CANCELLED'
+      captainOrderIdRef.current = null;
+      setIsOrderModalOpen(false);
+      setGuestNameInput('');
+      setGuestPhoneInput('');
+      setGuestSpecialNoteInput('');
+      setBellNotice(
+        offlineReason
+          ? `Offline Mode · Saved ${selectedTable} KOT locally (${offlineReason}). Auto-syncs when Wi-Fi returns.`
+          : `Offline Mode · KOT saved locally for ${selectedTable} & pushed to LAN.`
       );
-      const sessionId = activeTableOrders.length > 0
-        ? (extractSessionId(activeTableOrders[0].note) || `sess_${activeTableOrders[0].id}`)
-        : generateSessionId();
+      setTimeout(() => setBellNotice(null), 5000);
+    };
 
-      const noteWithSession = attachSessionToNote(compositeNote, sessionId);
-      const taggedWithTable = targetTableObj?.id
-        ? `${noteWithSession} [tid:${targetTableObj.id}]`.trim()
-        : noteWithSession;
-      const finalNote = restaurantConfig.kitchenRoutingMode === 'KOT_ONLY'
-        ? `${taggedWithTable} [KDS_SKIP]`.trim()
-        : taggedWithTable;
+    try {
+      const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+      if (!onlineNow) {
+        await queueOfflineCaptainOrder();
+        return;
+      }
 
       const { error } = await supabase.from('orders').insert({
         id: idempotencyOrderId,
         restaurant_id: restaurant.id,
         table_no: selectedTable,
         total: grandTotal,
-        status: 'PREPARING', // Fired directly to kitchen!
+        status: 'PREPARING',
         items_json: itemsPayload,
         customer_name: formattedCustomerName,
         customer_phone: guestPhoneInput.trim() || null,
@@ -1278,133 +1332,223 @@ export default function CaptainAppPage() {
         note: finalNote
       }).select().single();
 
-      if (error && !isDuplicateOrderKeyError(error)) throw error;
+      if (error && !isDuplicateOrderKeyError(error)) {
+        const msg = String(error.message || '').toLowerCase();
+        if (msg.includes('failed to fetch') || msg.includes('network') || msg.includes('fetch')) {
+          await queueOfflineCaptainOrder('network blip');
+          return;
+        }
+        throw error;
+      }
+
+      const nextOrders = [newOrderRecord, ...activeOrdersRef.current.filter(o => o.id !== idempotencyOrderId)];
+      setActiveOrders(nextOrders);
+      activeOrdersRef.current = nextOrders;
+      void pushOrdersToLanRelay(restaurant.id, nextOrders);
+
+      // Fast broadcast to Counter POS so direct Captain KOT auto-prints in <200ms
+      try {
+        const posCh = supabase.channel(`pos_live_orders_${restaurant.id}`);
+        posCh.subscribe((status: string) => {
+          if (status === 'SUBSCRIBED') {
+            posCh.send({
+              type: 'broadcast',
+              event: 'new_captain_order',
+              payload: { order: newOrderRecord, restaurantId: restaurant.id },
+            });
+            setTimeout(() => supabase.removeChannel(posCh), 1200);
+          }
+        });
+      } catch {}
 
       captainOrderIdRef.current = null;
       setIsOrderModalOpen(false);
-      setOrderCart([]);
       setGuestNameInput('');
       setGuestPhoneInput('');
       setGuestSpecialNoteInput('');
       setBellNotice(
         error && isDuplicateOrderKeyError(error)
           ? `Order already synced for ${selectedTable}!`
-          : `KOT fired directly to kitchen for ${selectedTable}!`
+          : `KOT fired to kitchen for ${selectedTable}!`
       );
       setTimeout(() => setBellNotice(null), 4000);
     } catch (err: any) {
-      setBellNotice("❌ Order error: " + err.message);
-      setTimeout(() => setBellNotice(null), 5000);
+      const errMsg = String(err?.message || '');
+      if (/fetch|network|timeout|offline/i.test(errMsg)) {
+        await queueOfflineCaptainOrder('offline');
+      } else {
+        setBellNotice("❌ Order error: " + (errMsg || 'Could not send KOT'));
+        setTimeout(() => setBellNotice(null), 5000);
+      }
     } finally {
       submittingOrderRef.current = false;
       setSubmittingOrder(false);
     }
   };
 
-  // Add water bottle directly to an active table order and update bill
-  const handleAddWaterBottleToTable = async (waterItem: any, tableName: string) => {
+  // Transfer or Merge all active rounds from one table into a vacant or occupied target table
+  const handleMoveTable = async (fromTable: LocationTable, toTable: LocationTable, ordersToMove: TableOrder[], isMerge: boolean = false) => {
+    if (!restaurant?.id || ordersToMove.length === 0) return;
+    setDetailActionLoading(true);
     try {
-      const targetTableObj = tables.find(t => normalizeTableIdentifier(t.name) === normalizeTableIdentifier(tableName));
-      const activeOrder = activeOrders.find(o => matchesTableOrder(o, tableName, targetTableObj?.id));
-      const price = Number(waterItem.base_price) || 20;
+      const targetExistingOrders = activeOrders.filter(o => matchesTableOrder(o, toTable.name, toTable.id));
+      const targetSessionId = targetExistingOrders.length > 0
+        ? (extractSessionId(targetExistingOrders[0].note) || `sess_${targetExistingOrders[0].id}`)
+        : null;
 
-      if (activeOrder) {
-        // Append water bottle into the existing active order
-        const existingItems = Array.isArray(activeOrder.items_json) ? [...activeOrder.items_json] : [];
-        const existingWaterIdx = existingItems.findIndex(it => it.item?.name === waterItem.name);
-        
-        if (existingWaterIdx > -1) {
-          existingItems[existingWaterIdx] = {
-            ...existingItems[existingWaterIdx],
-            quantity: (existingItems[existingWaterIdx].quantity || 1) + 1
-          };
-        } else {
-          existingItems.push({
-            item: {
-              id: waterItem.id,
-              name: waterItem.name,
-              category: waterItem.category || 'Beverages'
-            },
-            price: price,
-            quantity: 1,
-            isReady: true // Water is served directly at table, no kitchen prep delay
-          });
+      for (const ord of ordersToMove) {
+        let nextNote = String(ord.note || '').replace(/\[tid:[^\]]+\]/gi, '').trim();
+        if (isMerge && targetSessionId) {
+          nextNote = attachSessionToNote(nextNote, targetSessionId);
         }
-
-        const newTotal = calculateOrdersItemsTotal(existingItems, restaurantConfig);
-
+        nextNote = [nextNote, `[tid:${toTable.id}]`].filter(Boolean).join(' ').trim();
         const { error } = await supabase
           .from('orders')
-          .update({
-            items_json: existingItems,
-            total: newTotal
-          })
-          .eq('id', activeOrder.id);
-
-        if (error) {
-          setBellNotice("❌ Water error: " + error.message);
-          setTimeout(() => setBellNotice(null), 5000);
-          return;
-        }
-
-        setActiveOrders(prev => prev.map(o => o.id === activeOrder.id ? { ...o, items_json: existingItems, total: newTotal } : o));
-        setBellNotice(`Added ${waterItem.name} (₹${price}) to ${tableName}!`);
-        setTimeout(() => setBellNotice(null), 3000);
-        triggerHaptic([50, 50]);
-      } else if (restaurant?.id) {
-        // Table doesn't have an order yet: create initial order with water
-        const itemsPayload = [{
-          item: {
-            id: waterItem.id,
-            name: waterItem.name,
-            category: waterItem.category || 'Beverages'
-          },
-          price: price,
-          quantity: 1,
-          isReady: true
-        }];
-
-        const activeTableOrders = activeOrders.filter(o =>
-          matchesTableOrder(o, tableName, targetTableObj?.id) &&
-          o.payment_status !== 'PAID' &&
-          o.status !== 'CANCELLED'
-        );
-        const sessionId = activeTableOrders.length > 0
-          ? (extractSessionId(activeTableOrders[0].note) || `sess_${activeTableOrders[0].id}`)
-          : generateSessionId();
-
-        const noteWithSession = attachSessionToNote(`Water served by ${activeStaff?.name || 'Floor Staff'}`, sessionId);
-        const waterNote = targetTableObj?.id
-          ? `${noteWithSession} [tid:${targetTableObj.id}]`.trim()
-          : noteWithSession;
-        const waterTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig);
-
-        const { data, error } = await supabase.from('orders').insert({
-          restaurant_id: restaurant.id,
-          table_no: tableName,
-          total: waterTotal,
-          status: 'SERVED',
-          items_json: itemsPayload,
-          customer_name: 'Dine-in Guest',
-          payment_status: 'PENDING',
-          note: waterNote
-        }).select().single();
-
-        if (error || !data) {
-          setBellNotice("❌ Water error: " + (error?.message || 'Could not add water bottle.'));
-          setTimeout(() => setBellNotice(null), 5000);
-          return;
-        }
-
-        setActiveOrders(prev => [data, ...prev]);
-        setBellNotice(`Added ${waterItem.name} to ${tableName}!`);
-        setTimeout(() => setBellNotice(null), 3000);
-        triggerHaptic([50, 50]);
+          .update({ table_no: toTable.name, note: nextNote })
+          .eq('id', ord.id);
+        if (error) throw error;
       }
+
+      const movedIds = new Set(ordersToMove.map(o => o.id));
+      setActiveOrders(prev => {
+        const next = prev.map(o => {
+          if (!movedIds.has(o.id)) return o;
+          let nextNote = String(o.note || '').replace(/\[tid:[^\]]+\]/gi, '').trim();
+          if (isMerge && targetSessionId) {
+            nextNote = attachSessionToNote(nextNote, targetSessionId);
+          }
+          return {
+            ...o,
+            table_no: toTable.name,
+            note: [nextNote, `[tid:${toTable.id}]`].filter(Boolean).join(' ').trim(),
+          };
+        });
+        activeOrdersRef.current = next;
+        void pushOrdersToLanRelay(restaurant.id, next);
+        return next;
+      });
+
+      setMoveTableModal(null);
+      setDetailTable(toTable);
+      setBellNotice(isMerge ? `Merged ${fromTable.name} into ${toTable.name}` : `Moved ${fromTable.name} → ${toTable.name}`);
+      setTimeout(() => setBellNotice(null), 4000);
+      triggerHaptic([60, 40, 60]);
     } catch (err: any) {
-      console.error("Error adding water:", err);
-      setBellNotice("❌ Water error: " + err.message);
+      setBellNotice(`❌ Could not ${isMerge ? 'merge' : 'move'} table: ${err?.message || 'Unknown error'}`);
       setTimeout(() => setBellNotice(null), 5000);
+    } finally {
+      setDetailActionLoading(false);
+    }
+  };
+
+  // Settle a partial By-Item Split Check while keeping remaining items active on the table
+  const handleSettleSplitItems = async (
+    table: LocationTable,
+    orders: TableOrder[],
+    paymentMethodVal: 'CASH' | 'EDC' | 'UPI_QR'
+  ) => {
+    if (!restaurant?.id || splitSelectedKeys.size === 0) return;
+    setDetailActionLoading(true);
+    try {
+      const plan = buildByItemSplitPlan({
+        orders: orders.map(o => ({
+          id: o.id,
+          table_no: o.table_no,
+          items_json: o.items_json || [],
+          total: Number(o.total || 0),
+          note: o.note,
+          status: o.status,
+        })),
+        selectedKeys: splitSelectedKeys,
+        splitLabel: 'SPLIT_PAID',
+      });
+
+      if (plan.movedItems.length === 0) return;
+
+      // If user selected ALL items on the table, just settle the full table cleanly
+      const totalItemsCount = orders.reduce((s, o) => s + (o.items_json?.length || 0), 0);
+      if (plan.movedItems.length >= totalItemsCount) {
+        setSplitBillModal(null);
+        await executeTableSettlement({
+          order: orders[0],
+          tableName: table.name,
+          paymentMethodVal,
+          successMessage: `✅ ${table.name} settled via ${paymentMethodVal}!`,
+        });
+        return;
+      }
+
+      const splitGrandTotal = calculateOrdersItemsTotal(plan.movedItems, restaurantConfig);
+      const splitOrderId = generateBatchUuid();
+      const leadOrder = orders[0];
+
+      // 1. Insert settled child sub-check order
+      const { error: insErr } = await supabase.from('orders').insert({
+        id: splitOrderId,
+        restaurant_id: restaurant.id,
+        table_no: table.name,
+        total: splitGrandTotal,
+        status: 'COMPLETED',
+        payment_status: 'PAID',
+        payment_method: paymentMethodVal,
+        items_json: plan.movedItems,
+        customer_name: leadOrder?.customer_name || 'Dine-in Guest',
+        customer_phone: leadOrder?.customer_phone || null,
+        note: `[SPLIT_CHECK] [tid:${table.id}] [SettledBy:${activeStaff?.name || 'Captain'}]`,
+      });
+      if (insErr) throw insErr;
+
+      // 2. Shrink or close source orders
+      for (const cancelItem of plan.ordersToCancel) {
+        await supabase.from('orders').update({ status: 'CANCELLED', note: cancelItem.nextNote }).eq('id', cancelItem.id);
+      }
+      for (const shrink of plan.ordersToShrink) {
+        const taxedRemainTotal = calculateOrdersItemsTotal(shrink.remainingItems, restaurantConfig);
+        await supabase.from('orders').update({ items_json: shrink.remainingItems, total: taxedRemainTotal }).eq('id', shrink.id);
+      }
+
+      void persistImmutableInvoice({
+        supabase,
+        restaurantId: restaurant.id,
+        orderId: splitOrderId,
+        tableNo: table.name,
+        channel: 'DINE_IN',
+        customerName: leadOrder?.customer_name || 'Dine-in Guest',
+        customerPhone: leadOrder?.customer_phone || '',
+        paymentMethod: paymentMethodVal,
+        items: plan.movedItems,
+        settings: restaurantConfig.taxSettings,
+      });
+
+      const cancelIds = new Set(plan.ordersToCancel.map(c => c.id));
+      const shrinkMap = new Map(plan.ordersToShrink.map(s => [s.id, s]));
+      setActiveOrders(prev => {
+        const next = prev
+          .filter(o => !cancelIds.has(o.id))
+          .map(o => {
+            const sh = shrinkMap.get(o.id);
+            if (!sh) return o;
+            return {
+              ...o,
+              items_json: sh.remainingItems,
+              total: calculateOrdersItemsTotal(sh.remainingItems, restaurantConfig),
+            };
+          });
+        activeOrdersRef.current = next;
+        void pushOrdersToLanRelay(restaurant.id, next);
+        return next;
+      });
+
+      setSplitSelectedKeys(new Set());
+      setSplitBillModal(null);
+      setBellNotice(`✅ Split check ₹${splitGrandTotal.toFixed(0)} (${paymentMethodVal}) settled on ${table.name}!`);
+      setTimeout(() => setBellNotice(null), 5000);
+      triggerHaptic([80, 40, 80]);
+    } catch (err: any) {
+      setBellNotice(`❌ Split settlement failed: ${err?.message || 'Unknown error'}`);
+      setTimeout(() => setBellNotice(null), 5000);
+    } finally {
+      setDetailActionLoading(false);
     }
   };
 
@@ -1801,8 +1945,17 @@ export default function CaptainAppPage() {
         matchedOrders.find(o => o.id === order.id && o.customer_phone) ||
         matchedOrders.find(o => o.customer_phone) ||
         order;
+      const isValidPayerName = (raw?: string | null) => {
+        const trimmed = (raw || '').trim();
+        return Boolean(trimmed) && !/^(captain:|table\s+|dine-in guest|takeaway guest|table guest|guest$)/i.test(trimmed);
+      };
       const payerPhone = payerOrder?.customer_phone || '';
-      const payerName = payerOrder?.customer_name || '';
+      const rawPayerName = [
+        payerOrder?.customer_name,
+        ...matchedOrders.map(o => o.customer_name),
+        order.customer_name,
+      ].find(isValidPayerName);
+      const payerName = rawPayerName || '';
 
       if (restaurant?.id && tableName) {
         try {
@@ -1878,17 +2031,6 @@ export default function CaptainAppPage() {
 
       const settledIdSet = new Set(targetIds);
       setActiveOrders(prev => prev.filter(o => !settledIdSet.has(o.id) && !matchesTableOrder(o, tableName, targetTableObj?.id)));
-
-      setTableWaterBottles(prev => {
-        const updated = { ...prev };
-        delete updated[order.table_no];
-        delete updated[tableName];
-        if (detailTable) delete updated[detailTable.id];
-        try {
-          localStorage.setItem('tabletapy_floor_water_bottles', JSON.stringify(updated));
-        } catch {}
-        return updated;
-      });
 
       setActiveBrowsingTables(prev => {
         const updated = { ...prev };
@@ -2103,17 +2245,24 @@ export default function CaptainAppPage() {
       (o.note && (o.note.toUpperCase().includes('CALL') || o.note.toUpperCase().includes('WAITER') || o.note.toUpperCase().includes('SERVICE')));
   };
 
+  const showTablePin = restaurantConfig.qrOrderMode === 'PIN_DIRECT_FIRE';
+  const hasKds = restaurantConfig.kitchenRoutingMode !== 'KOT_ONLY';
+  const assignedTables = tables.filter(t => isTableAssignedToStaff(activeStaff, t.name));
+
   const isTableOccupiedOrBrowsing = (table: LocationTable) => {
     const hasOrder = activeOrders.some(o => matchesTableOrder(o, table.name, table.id));
     const isBrowsing = !!activeBrowsingTables[table.name] && activeBrowsingTables[table.name].count > 0;
     return hasOrder || isBrowsing;
   };
 
-  const cashCallOrders = activeOrders.filter(o => o.payment_status === 'CASH_REQUESTED');
-  const waiterCallOrders = activeOrders.filter(o => o.payment_status === 'WAITER_CALLED' || (o.note && o.note.toUpperCase().includes('CALL WAITER')));
-  const foodReadyOrders = activeOrders.filter(o => o.status === 'SERVED');
-  const totalAttentionCount = activeOrders.filter(o => isCallWaiterOrder(o) || o.status === 'SERVED').length;
-  const vacantTablesCount = tables.filter(t => !isTableOccupiedOrBrowsing(t)).length;
+  const seatedTablesCount = assignedTables.filter(t =>
+    activeOrders.some(o => matchesTableOrder(o, t.name, t.id))
+  ).length;
+  const totalAttentionCount = assignedTables.filter(t => {
+    const tableOrds = activeOrders.filter(o => matchesTableOrder(o, t.name, t.id));
+    return tableOrds.some(o => isCallWaiterOrder(o) || (hasKds && o.status === 'SERVED') || o.status === 'NEW');
+  }).length;
+  const vacantTablesCount = assignedTables.filter(t => !isTableOccupiedOrBrowsing(t)).length;
 
   // Helper: compute rich guest intelligence from past orders
   const getCustomerProfile = (order?: TableOrder | null): CustomerProfile | null => {
@@ -2238,6 +2387,18 @@ export default function CaptainAppPage() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <span
+              className={`px-2 py-1 rounded-lg text-[10.5px] font-bold border hidden sm:inline-flex items-center gap-1.5 ${
+                isOnline
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200 animate-pulse'
+              }`}
+              title={isOnline ? 'Connected to cloud & kitchen realtime' : 'Offline — queueing KOTs locally & syncing via LAN'}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+              <span>{isOnline ? 'Live' : 'Offline'}</span>
+            </span>
+
             {/* Quick Switch Restaurant / Staff button */}
             <button
               onClick={() => {
@@ -2310,7 +2471,7 @@ export default function CaptainAppPage() {
                 <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums ${
                   floorFilter === 'ALL' ? 'bg-zinc-100 text-zinc-800' : 'bg-zinc-200/50 text-zinc-400'
                 }`}>
-                  {tables.length}
+                  {assignedTables.length}
                 </span>
               </button>
 
@@ -2353,12 +2514,36 @@ export default function CaptainAppPage() {
               </button>
             </div>
 
-            {/* Quick Floor Status Summary Text */}
-            <div className="text-[12.5px] font-medium text-zinc-500 flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              <span>{activeOrders.length} Seated</span>
-              <span className="text-zinc-300">·</span>
-              <span className="text-zinc-400">{vacantTablesCount} Available</span>
+            {/* Quick Floor Status Summary Text + Quick Table Finder */}
+            <div className="flex items-center justify-between sm:justify-end gap-3 flex-wrap">
+              {assignedTables.length > 6 && (
+                <div className="relative w-36 sm:w-44">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={floorSearch}
+                    onChange={(e) => setFloorSearch(e.target.value)}
+                    placeholder="Find table..."
+                    className="w-full pl-8 pr-6 py-1.5 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium focus:outline-none focus:border-[#E46254]"
+                  />
+                  {floorSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setFloorSearch('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="text-[12.5px] font-medium text-zinc-500 flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                <span>{seatedTablesCount} Seated</span>
+                <span className="text-zinc-300">·</span>
+                <span className="text-zinc-400">{vacantTablesCount} Available</span>
+              </div>
             </div>
           </div>
 
@@ -2375,13 +2560,15 @@ export default function CaptainAppPage() {
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5 sm:gap-4 flex-1 content-start">
-              {tables
-                .filter(table => isTableAssignedToStaff(activeStaff, table.name))
+              {assignedTables
                 .filter(table => {
+                  if (floorSearch.trim() && !table.name.toLowerCase().includes(floorSearch.trim().toLowerCase())) {
+                    return false;
+                  }
                   const tableOrders = activeOrders.filter(o => matchesTableOrder(o, table.name, table.id));
                   const hasTableOrders = tableOrders.length > 0;
                   if (floorFilter === 'ALL') return true;
-                  if (floorFilter === 'ATTENTION') return tableOrders.some(o => isCallWaiterOrder(o) || o.status === 'SERVED' || o.status === 'NEW');
+                  if (floorFilter === 'ATTENTION') return tableOrders.some(o => isCallWaiterOrder(o) || (hasKds && o.status === 'SERVED') || o.status === 'NEW');
                   if (floorFilter === 'VACANT') return !hasTableOrders;
                   return true;
                 })
@@ -2401,14 +2588,14 @@ export default function CaptainAppPage() {
                   const tableOrder = tableOrders[0];
                   const isOccupied = tableOrders.length > 0;
                   const isCashCall = tableOrders.some(o => o.payment_status === 'CASH_REQUESTED');
-                  const isFoodReady = tableOrders.some(o => o.status === 'SERVED');
+                  const isFoodReady = hasKds && tableOrders.some(o => o.status === 'SERVED');
                   const pendingNewOrder = tableOrders.find(o => o.status === 'NEW');
                   const hasNewRequest = Boolean(pendingNewOrder);
                   const servedCount = tableOrders.filter(o => o.status === 'COMPLETED').length;
                   const cookingCount = tableOrders.filter(o => o.status === 'PREPARING').length;
-                  const isMultiRoundMixed = isOccupied && servedCount > 0 && cookingCount > 0 && !isFoodReady && !isCashCall && !hasNewRequest;
-                  const isCooking = !isFoodReady && !isMultiRoundMixed && !hasNewRequest && cookingCount > 0;
-                  const isAllFoodServed = isOccupied && !isFoodReady && !hasNewRequest && cookingCount === 0 && tableOrders.every(o => o.status === 'COMPLETED');
+                  const isMultiRoundMixed = hasKds && isOccupied && servedCount > 0 && cookingCount > 0 && !isFoodReady && !isCashCall && !hasNewRequest;
+                  const isCooking = hasKds && !isFoodReady && !isMultiRoundMixed && !hasNewRequest && cookingCount > 0;
+                  const isAllFoodServed = hasKds && isOccupied && !isFoodReady && !hasNewRequest && cookingCount === 0 && tableOrders.every(o => o.status === 'COMPLETED');
                   const elapsedMins = tableOrder ? Math.max(0, Math.floor((Date.now() - new Date(tableOrder.created_at).getTime()) / 60000)) : 0;
                   const itemCount = tableOrders.reduce((sum, ord) => sum + (ord.items_json?.reduce((s, i) => s + (i.quantity || 1), 0) || 0), 0);
                   const browsingInfo = activeBrowsingTables[table.name];
@@ -2421,8 +2608,14 @@ export default function CaptainAppPage() {
                   return (
                     <div
                       key={table.id}
-                      onClick={() => setDetailTable(table)}
-                      className={`p-3 sm:p-4 rounded-2xl border transition-all flex flex-col justify-between min-h-[160px] sm:min-h-[175px] cursor-pointer active:scale-[0.99] relative bg-white shadow-2xs hover:shadow-md ${
+                      onClick={() => {
+                        if (isOccupied || isBrowsing) {
+                          setDetailTable(table);
+                        }
+                      }}
+                      className={`p-3 sm:p-4 rounded-2xl border transition-all flex flex-col justify-between min-h-[155px] sm:min-h-[170px] relative bg-white shadow-2xs ${
+                        isOccupied || isBrowsing ? 'cursor-pointer active:scale-[0.99] hover:shadow-md' : 'cursor-default'
+                      } ${
                         isCashCall
                           ? 'border-amber-300 ring-2 ring-amber-400/20 bg-amber-50/40'
                           : isFoodReady
@@ -2435,7 +2628,7 @@ export default function CaptainAppPage() {
                           ? 'border-[#E46254]/30'
                           : isOccupied
                           ? 'border-zinc-200/90'
-                          : 'border-zinc-200/60 bg-white/60 hover:bg-white'
+                          : 'border-zinc-200/60 bg-white/70'
                       }`}
                     >
                       <div>
@@ -2446,10 +2639,12 @@ export default function CaptainAppPage() {
                               <h3 className="text-[17px] font-bold text-zinc-900 tracking-tight leading-none">
                                 {table.name}
                               </h3>
-                              <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md bg-zinc-100 text-zinc-700 border border-zinc-200 flex items-center gap-1 shadow-2xs" title="Table Session PIN">
-                                <KeyRound size={9} className="text-[#E46254]" />
-                                <span>{tablePin}</span>
-                              </span>
+                              {showTablePin && (
+                                <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md bg-zinc-100 text-zinc-700 border border-zinc-200 flex items-center gap-1 shadow-2xs" title="Table Session PIN">
+                                  <KeyRound size={9} className="text-[#E46254]" />
+                                  <span>{tablePin}</span>
+                                </span>
+                              )}
                             </div>
                             {table.capacity && (
                               <span className="text-[11px] text-zinc-400 font-medium block mt-1">
@@ -2494,7 +2689,7 @@ export default function CaptainAppPage() {
                                 : isAllFoodServed 
                                 ? 'Dining' 
                                 : isOccupied 
-                                ? 'Seated' 
+                                ? (!hasKds && cookingCount > 0 ? 'KOT Sent' : 'Seated')
                                 : isBrowsing 
                                 ? 'Menu Open' 
                                 : 'Available'}
@@ -2512,7 +2707,6 @@ export default function CaptainAppPage() {
                             : tableOrder.customer_name && !tableOrder.customer_name.startsWith('Captain:')
                             ? tableOrder.customer_name
                             : null;
-                          const waterCount = tableWaterBottles[table.name] || tableWaterBottles[table.id] || 0;
                           const isWaiterCalled = tableOrders.some(o => isCallWaiterOrder(o));
 
                           return (
@@ -2537,7 +2731,7 @@ export default function CaptainAppPage() {
                                 </div>
                               ) : null}
 
-                              {/* Rounds & Water Bottles Indicator */}
+                              {/* Rounds Indicator */}
                               <div className="flex items-center gap-1.5 flex-wrap text-[10.5px]">
                                 {roundsCount > 1 ? (
                                   <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700 font-bold tabular-nums">
@@ -2546,16 +2740,6 @@ export default function CaptainAppPage() {
                                 ) : (
                                   <span className="px-1.5 py-0.5 rounded bg-zinc-100/70 text-zinc-500 font-medium tabular-nums">
                                     Round 1
-                                  </span>
-                                )}
-
-                                {waterCount > 0 ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/80 font-bold flex items-center gap-0.5 tabular-nums">
-                                    <GlassWater size={10} className="text-sky-500" /> {waterCount} Water
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.5 rounded bg-zinc-50 text-zinc-400 font-medium flex items-center gap-0.5">
-                                    <GlassWater size={10} className="text-zinc-300" /> 0 Water
                                   </span>
                                 )}
                               </div>
@@ -2663,14 +2847,18 @@ export default function CaptainAppPage() {
         const order = readyOrder || tableOrders[0];
         const isOccupied = tableOrders.length > 0;
         const isCashCall = tableOrders.some(o => o.payment_status === 'CASH_REQUESTED');
-        const isFoodReady = tableOrders.some(o => o.status === 'SERVED');
+        const isFoodReady = hasKds && tableOrders.some(o => o.status === 'SERVED');
         const servedCount = tableOrders.filter(o => o.status === 'COMPLETED').length;
         const cookingCount = tableOrders.filter(o => o.status === 'PREPARING' || o.status === 'NEW').length;
-        const isMultiRoundMixed = isOccupied && servedCount > 0 && cookingCount > 0 && !isFoodReady && !isCashCall;
-        const isCooking = !isFoodReady && !isMultiRoundMixed && cookingCount > 0;
-        const isAllFoodServed = isOccupied && !isFoodReady && cookingCount === 0 && tableOrders.every(o => o.status === 'COMPLETED');
+        const isMultiRoundMixed = hasKds && isOccupied && servedCount > 0 && cookingCount > 0 && !isFoodReady && !isCashCall;
+        const isCooking = hasKds && !isFoodReady && !isMultiRoundMixed && cookingCount > 0;
+        const isAllFoodServed = hasKds && isOccupied && !isFoodReady && cookingCount === 0 && tableOrders.every(o => o.status === 'COMPLETED');
         const elapsedMins = order ? Math.max(0, Math.floor((Date.now() - new Date(order.created_at).getTime()) / 60000)) : 0;
         const isBillRequested = tableOrders.some(o => o.payment_status === 'CASH_REQUESTED');
+        const detailGuestDisplayName =
+          order?.customer_name && !/^(captain:|table\s+)/i.test(order.customer_name.trim())
+            ? order.customer_name
+            : 'Dine-in Guest';
 
         return (
           <div 
@@ -2693,7 +2881,7 @@ export default function CaptainAppPage() {
                     <h2 className="text-[20px] font-black text-zinc-900 tracking-tight">
                       {detailTable.name}
                     </h2>
-                    {(() => {
+                    {showTablePin && (() => {
                       const normDetail = normalizeTableIdentifier(detailTable.name);
                       const detailPast = pastOrdersHistory.filter(o => normalizeTableIdentifier(o.table_no) === normDetail && o.payment_status === 'PAID');
                       const detailActive = activeOrders.filter(o => normalizeTableIdentifier(o.table_no) === normDetail);
@@ -2738,7 +2926,7 @@ export default function CaptainAppPage() {
                             : isAllFoodServed 
                             ? 'Dining' 
                             : isOccupied 
-                            ? 'Occupied' 
+                            ? (!hasKds ? 'Active · KOT Sent' : 'Occupied')
                             : isBrowsing 
                             ? 'Viewing Menu' 
                             : 'Available'}
@@ -2757,12 +2945,25 @@ export default function CaptainAppPage() {
                   ) : null}
                 </div>
 
-                <button
-                  onClick={() => setDetailTable(null)}
-                  className="w-8 h-8 rounded-full bg-zinc-100 text-zinc-400 hover:text-zinc-700 flex items-center justify-center transition-colors cursor-pointer active:scale-95"
-                >
-                  <X size={16} />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isOccupied && (
+                    <button
+                      type="button"
+                      onClick={() => setMoveTableModal({ fromTable: detailTable, orders: tableOrders })}
+                      title="Move / Transfer Table"
+                      className="px-2.5 py-1.5 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <ArrowLeftRight size={12} />
+                      <span>Move</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setDetailTable(null)}
+                    className="w-8 h-8 rounded-full bg-zinc-100 text-zinc-400 hover:text-zinc-700 flex items-center justify-center transition-colors cursor-pointer active:scale-95"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
               </div>
 
               {/* Sheet Body */}
@@ -2801,21 +3002,21 @@ export default function CaptainAppPage() {
                       );
                     })()}
 
-                    {/* 2. Simplified Clean Table Header (No visit counts, no favorite dishes) */}
+                    {/* 2. Simplified Clean Table Header */}
                     <div className="p-3.5 rounded-2xl bg-zinc-50 border border-zinc-200/80 flex items-center justify-between">
                       <div className="flex items-center gap-2.5 min-w-0">
                         <div className="w-9 h-9 rounded-xl bg-white border border-zinc-200 flex items-center justify-center text-zinc-700 shrink-0 font-bold text-[14px] shadow-2xs">
-                          {order.customer_name ? order.customer_name.slice(0, 1).toUpperCase() : <User size={16} />}
+                          {detailGuestDisplayName !== 'Dine-in Guest' ? detailGuestDisplayName.slice(0, 1).toUpperCase() : <User size={16} />}
                         </div>
                         <div className="min-w-0">
                           <h3 className="text-[14px] font-bold text-zinc-900 truncate">
-                            {order.customer_name || 'Dine-in Guest'}
+                            {detailGuestDisplayName}
                           </h3>
                           <p className="text-[11px] text-zinc-400 mt-0.5 font-medium flex items-center gap-1.5">
                             {order.customer_phone ? (
                               <span><Phone size={10} className="inline mr-1 text-zinc-400" />{order.customer_phone}</span>
                             ) : (
-                              <span>Table {detailTable.name} · Seated</span>
+                              <span>{detailTable.name} · Seated</span>
                             )}
                           </p>
                         </div>
@@ -2838,61 +3039,7 @@ export default function CaptainAppPage() {
                       })()}
                     </div>
 
-                    {/* 3. Quick-Add Water Bottles Directly into Bill & Order */}
-                    {(() => {
-                      // Find configured water bottles from menuItems (or fallback standard options)
-                      const waterMenuItems = menuItems.filter(m => 
-                        (m.name || '').toLowerCase().includes('water') || 
-                        (m.category || '').toLowerCase().includes('water')
-                      );
-
-                      const defaultWaterOptions = waterMenuItems.length > 0 ? waterMenuItems : [
-                        { id: 'water_1l', name: 'Packaged Water (1 Litre)', base_price: 20 },
-                        { id: 'water_500ml', name: 'Packaged Water (500ml)', base_price: 10 }
-                      ];
-
-                      // Count current water bottles ordered on this table
-                      const tableOrders = activeOrders.filter(o => matchesTableOrder(o, detailTable.name, detailTable.id));
-                      const totalWaterOrdered = tableOrders.reduce((sum, ord) => {
-                        return sum + (ord.items_json || []).reduce((subSum, it) => {
-                          const isWater = (it.item?.name || '').toLowerCase().includes('water');
-                          return isWater ? subSum + (it.quantity || 1) : subSum;
-                        }, 0);
-                      }, 0);
-
-                      return (
-                        <div className="p-3.5 rounded-2xl bg-sky-50/70 border border-sky-200/80 space-y-2">
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2">
-                              <GlassWater size={16} className="text-sky-600" />
-                              <span className="text-[12.5px] font-bold text-sky-950">Add Water Bottles to Table</span>
-                            </div>
-                            <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-sky-200/80 text-sky-900">
-                              {totalWaterOrdered} on Bill
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2 pt-1">
-                            {defaultWaterOptions.map((wItem) => (
-                              <button
-                                key={wItem.id || wItem.name}
-                                onClick={() => handleAddWaterBottleToTable(wItem, detailTable.name)}
-                                className="py-2 px-2.5 rounded-xl bg-white hover:bg-sky-100/70 border border-sky-200 text-sky-950 text-[11.5px] font-bold flex items-center justify-between transition-all cursor-pointer shadow-2xs active:scale-95"
-                              >
-                                <span className="truncate pr-1">
-                                  + {wItem.name.replace('Packaged Water', 'Water').replace('Mineral Water', 'Water')}
-                                </span>
-                                <span className="text-sky-700 font-extrabold shrink-0 tabular-nums">
-                                  ₹{wItem.base_price || 20}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    {/* 4. Complete Dish Status Board: Ready at Pass vs Cooking in Kitchen */}
+                    {/* 3. Dish Status Board (KDS-aware: avoids fake "Cooking in Kitchen" when KOT_ONLY / No KDS) */}
                     {(() => {
                       const tableOrders = activeOrders
                         .filter(o => matchesTableOrder(o, detailTable.name, detailTable.id))
@@ -2918,7 +3065,7 @@ export default function CaptainAppPage() {
 
                           if (isRndCompleted || (it as any).isDelivered === true) {
                             servedDishes.push(itemObj);
-                          } else if (isRndReadyAtPass || (it as any).isReady === true) {
+                          } else if (hasKds && (isRndReadyAtPass || (it as any).isReady === true)) {
                             readyDishes.push(itemObj);
                           } else {
                             cookingDishes.push(itemObj);
@@ -2926,126 +3073,164 @@ export default function CaptainAppPage() {
                         });
                       });
 
-                      const totalItemsCount = servedDishes.reduce((s, d) => s + d.qty, 0) + readyDishes.reduce((s, d) => s + d.qty, 0) + cookingDishes.reduce((s, d) => s + d.qty, 0);
+                      const allOrderedDishes = [...readyDishes, ...cookingDishes, ...servedDishes];
+                      const totalItemsCount = allOrderedDishes.reduce((s, d) => s + d.qty, 0);
 
                       return (
                         <div className="space-y-3 pt-1">
                           {/* Dish summary headline */}
                           <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                            <span>Live Kitchen & Pass Status</span>
+                            <span>{hasKds ? 'Live Kitchen & Pass Status' : 'Table Order Summary'}</span>
                             <span>{totalItemsCount} Total Items ({tableOrders.length} {tableOrders.length === 1 ? 'Round' : 'Rounds'})</span>
                           </div>
 
-                          {/* 🟢 Ready at Kitchen Pass (Ready for Waiter to Pick up & Serve) */}
-                          {readyDishes.length > 0 && (
-                            <div className="p-3 rounded-2xl bg-emerald-50/80 border border-emerald-200/90 space-y-2">
-                              <div className="flex items-center justify-between pb-1.5 border-b border-emerald-200/60">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
-                                  <h4 className="text-[12px] font-black text-emerald-950 uppercase tracking-wide">
-                                    Ready at Pass · Pick Up Now ({readyDishes.reduce((s, d) => s + d.qty, 0)})
-                                  </h4>
+                          {!hasKds ? (
+                            allOrderedDishes.length > 0 && (
+                              <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 space-y-2">
+                                <div className="flex items-center justify-between pb-1.5 border-b border-zinc-200/60">
+                                  <div className="flex items-center gap-1.5">
+                                    <CheckCircle2 size={13} className="text-emerald-600" />
+                                    <h4 className="text-[12px] font-bold text-zinc-800 uppercase tracking-wide">
+                                      Ordered Dishes ({totalItemsCount})
+                                    </h4>
+                                  </div>
+                                  <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-700">
+                                    KOT Sent
+                                  </span>
                                 </div>
-                                <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-200 text-emerald-900">
-                                  Plated
-                                </span>
-                              </div>
-
-                              <div className="space-y-1.5">
-                                {readyDishes.map((dish, i) => (
-                                  <div key={i} className="flex items-center justify-between text-[12.5px] bg-white/80 p-2 rounded-xl border border-emerald-100">
-                                    <div className="flex items-center gap-2 min-w-0 pr-2">
-                                      <span className="w-5 h-5 rounded-md bg-emerald-600 text-white flex items-center justify-center text-[11px] font-extrabold shrink-0">
-                                        {dish.qty}×
-                                      </span>
-                                      <span className="font-bold text-zinc-900 truncate">
-                                        {dish.name}
+                                <div className="space-y-1.5">
+                                  {allOrderedDishes.map((dish, i) => (
+                                    <div key={i} className="flex items-center justify-between text-[12.5px] bg-white p-2 rounded-xl border border-zinc-100">
+                                      <div className="flex items-center gap-2 min-w-0 pr-2">
+                                        <span className="w-5 h-5 rounded-md bg-zinc-100 text-zinc-800 flex items-center justify-center text-[11px] font-bold shrink-0">
+                                          {dish.qty}×
+                                        </span>
+                                        <span className="font-semibold text-zinc-800 truncate">
+                                          {dish.name}
+                                        </span>
+                                      </div>
+                                      <span className="text-[10.5px] font-semibold text-zinc-500 bg-zinc-100 px-1.5 py-0.5 rounded shrink-0">
+                                        Round {dish.roundIdx}
                                       </span>
                                     </div>
-                                    <span className="text-[10.5px] font-semibold text-emerald-700 bg-emerald-100/80 px-1.5 py-0.5 rounded shrink-0">
-                                      Round {dish.roundIdx}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {/* 🟡 Actively Cooking in Kitchen */}
-                          {cookingDishes.length > 0 && (
-                            <div className="p-3 rounded-2xl bg-amber-50/70 border border-amber-200/80 space-y-2">
-                              <div className="flex items-center justify-between pb-1.5 border-b border-amber-200/50">
-                                <div className="flex items-center gap-1.5">
-                                  <Flame size={13} className="text-amber-600 animate-pulse" />
-                                  <h4 className="text-[12px] font-black text-amber-950 uppercase tracking-wide">
-                                    Still Cooking in Kitchen ({cookingDishes.reduce((s, d) => s + d.qty, 0)})
-                                  </h4>
+                                  ))}
                                 </div>
-                                <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-200 text-amber-900">
-                                  Cooking
-                                </span>
                               </div>
-
-                              <div className="space-y-1.5">
-                                {cookingDishes.map((dish, i) => (
-                                  <div key={i} className="flex items-center justify-between text-[12.5px] bg-white/80 p-2 rounded-xl border border-amber-100">
-                                    <div className="flex items-center gap-2 min-w-0 pr-2">
-                                      <span className="w-5 h-5 rounded-md bg-amber-100 text-amber-900 flex items-center justify-center text-[11px] font-extrabold shrink-0">
-                                        {dish.qty}×
-                                      </span>
-                                      <span className="font-semibold text-zinc-800 truncate">
-                                        {dish.name}
-                                      </span>
+                            )
+                          ) : (
+                            <>
+                              {/* 🟢 Ready at Kitchen Pass */}
+                              {readyDishes.length > 0 && (
+                                <div className="p-3 rounded-2xl bg-emerald-50/80 border border-emerald-200/90 space-y-2">
+                                  <div className="flex items-center justify-between pb-1.5 border-b border-emerald-200/60">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
+                                      <h4 className="text-[12px] font-black text-emerald-950 uppercase tracking-wide">
+                                        Ready at Pass · Pick Up Now ({readyDishes.reduce((s, d) => s + d.qty, 0)})
+                                      </h4>
                                     </div>
-                                    <span className="text-[10.5px] font-semibold text-amber-700 bg-amber-100/80 px-1.5 py-0.5 rounded shrink-0">
-                                      Round {dish.roundIdx}
+                                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-200 text-emerald-900">
+                                      Plated
                                     </span>
                                   </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
 
-                          {/* 🍽️ Served to Table · Guests Dining */}
-                          {servedDishes.length > 0 && (
-                            <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 space-y-2">
-                              <div className="flex items-center justify-between pb-1.5 border-b border-zinc-200/60">
-                                <div className="flex items-center gap-1.5">
-                                  <CheckCircle2 size={13} className="text-emerald-600" />
-                                  <h4 className="text-[12px] font-bold text-zinc-800 uppercase tracking-wide">
-                                    Served to Table ({servedDishes.reduce((s, d) => s + d.qty, 0)})
-                                  </h4>
+                                  <div className="space-y-1.5">
+                                    {readyDishes.map((dish, i) => (
+                                      <div key={i} className="flex items-center justify-between text-[12.5px] bg-white/80 p-2 rounded-xl border border-emerald-100">
+                                        <div className="flex items-center gap-2 min-w-0 pr-2">
+                                          <span className="w-5 h-5 rounded-md bg-emerald-600 text-white flex items-center justify-center text-[11px] font-extrabold shrink-0">
+                                            {dish.qty}×
+                                          </span>
+                                          <span className="font-bold text-zinc-900 truncate">
+                                            {dish.name}
+                                          </span>
+                                        </div>
+                                        <span className="text-[10.5px] font-semibold text-emerald-700 bg-emerald-100/80 px-1.5 py-0.5 rounded shrink-0">
+                                          Round {dish.roundIdx}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
                                 </div>
-                                <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-700">
-                                  Dining
-                                </span>
-                              </div>
+                              )}
 
-                              <div className="space-y-1.5">
-                                {servedDishes.map((dish, i) => (
-                                  <div key={i} className="flex items-center justify-between text-[12.5px] bg-white p-2 rounded-xl border border-zinc-100">
-                                    <div className="flex items-center gap-2 min-w-0 pr-2">
-                                      <span className="w-5 h-5 rounded-md bg-zinc-100 text-zinc-700 flex items-center justify-center text-[11px] font-bold shrink-0">
-                                        {dish.qty}×
-                                      </span>
-                                      <span className="font-medium text-zinc-700 truncate">
-                                        {dish.name}
-                                      </span>
+                              {/* 🟡 Actively Cooking in Kitchen */}
+                              {cookingDishes.length > 0 && (
+                                <div className="p-3 rounded-2xl bg-amber-50/70 border border-amber-200/80 space-y-2">
+                                  <div className="flex items-center justify-between pb-1.5 border-b border-amber-200/50">
+                                    <div className="flex items-center gap-1.5">
+                                      <Flame size={13} className="text-amber-600 animate-pulse" />
+                                      <h4 className="text-[12px] font-black text-amber-950 uppercase tracking-wide">
+                                        Still Cooking in Kitchen ({cookingDishes.reduce((s, d) => s + d.qty, 0)})
+                                      </h4>
                                     </div>
-                                    <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0 border border-emerald-100">
-                                      Served ✓
+                                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-200 text-amber-900">
+                                      Cooking
                                     </span>
                                   </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
 
-                          {cookingDishes.length === 0 && readyDishes.length === 0 && servedDishes.length > 0 && (
-                            <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200/80 text-emerald-900 text-xs font-semibold flex items-center gap-2 justify-center text-center">
-                              <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
-                              <span>All dishes served! Guests are happily dining.</span>
-                            </div>
+                                  <div className="space-y-1.5">
+                                    {cookingDishes.map((dish, i) => (
+                                      <div key={i} className="flex items-center justify-between text-[12.5px] bg-white/80 p-2 rounded-xl border border-amber-100">
+                                        <div className="flex items-center gap-2 min-w-0 pr-2">
+                                          <span className="w-5 h-5 rounded-md bg-amber-100 text-amber-900 flex items-center justify-center text-[11px] font-extrabold shrink-0">
+                                            {dish.qty}×
+                                          </span>
+                                          <span className="font-semibold text-zinc-800 truncate">
+                                            {dish.name}
+                                          </span>
+                                        </div>
+                                        <span className="text-[10.5px] font-semibold text-amber-700 bg-amber-100/80 px-1.5 py-0.5 rounded shrink-0">
+                                          Round {dish.roundIdx}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* 🍽️ Served to Table */}
+                              {servedDishes.length > 0 && (
+                                <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 space-y-2">
+                                  <div className="flex items-center justify-between pb-1.5 border-b border-zinc-200/60">
+                                    <div className="flex items-center gap-1.5">
+                                      <CheckCircle2 size={13} className="text-emerald-600" />
+                                      <h4 className="text-[12px] font-bold text-zinc-800 uppercase tracking-wide">
+                                        Served to Table ({servedDishes.reduce((s, d) => s + d.qty, 0)})
+                                      </h4>
+                                    </div>
+                                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-700">
+                                      Dining
+                                    </span>
+                                  </div>
+
+                                  <div className="space-y-1.5">
+                                    {servedDishes.map((dish, i) => (
+                                      <div key={i} className="flex items-center justify-between text-[12.5px] bg-white p-2 rounded-xl border border-zinc-100">
+                                        <div className="flex items-center gap-2 min-w-0 pr-2">
+                                          <span className="w-5 h-5 rounded-md bg-zinc-100 text-zinc-700 flex items-center justify-center text-[11px] font-bold shrink-0">
+                                            {dish.qty}×
+                                          </span>
+                                          <span className="font-medium text-zinc-700 truncate">
+                                            {dish.name}
+                                          </span>
+                                        </div>
+                                        <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0 border border-emerald-100">
+                                          Served ✓
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {cookingDishes.length === 0 && readyDishes.length === 0 && servedDishes.length > 0 && (
+                                <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200/80 text-emerald-900 text-xs font-semibold flex items-center gap-2 justify-center text-center">
+                                  <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                                  <span>All dishes served! Guests are happily dining.</span>
+                                </div>
+                              )}
+                            </>
                           )}
 
                           {/* Guest Cooking Instructions Note */}
@@ -3095,7 +3280,7 @@ export default function CaptainAppPage() {
                                         ? 'bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/20'
                                         : 'bg-zinc-100 text-zinc-600'
                                     }`}>
-                                      {isRndReady ? 'Ready' : rnd.status === 'COMPLETED' ? 'Served ✓' : rnd.status === 'PREPARING' ? 'Cooking' : rnd.status === 'NEW' ? 'Verify' : rnd.status}
+                                      {isRndReady && hasKds ? 'Ready' : rnd.status === 'COMPLETED' ? 'Served ✓' : rnd.status === 'PREPARING' ? (hasKds ? 'Cooking' : 'KOT Sent') : rnd.status === 'NEW' ? 'Verify' : rnd.status}
                                     </span>
                                   </div>
 
@@ -3270,53 +3455,58 @@ export default function CaptainAppPage() {
                       </div>
                     )}
 
-                    {/* Add More Items to Table & Full Bill */}
+                    {/* Smart 2x2 Floor Control Dock: Useful Actions Only (Add Items, Full Bill, Request Bill, Settle & Close) */}
                     <div className="grid grid-cols-2 gap-2">
                       <button
+                        type="button"
                         onClick={() => {
                           setDetailTable(null);
                           handleOpenOrderModal(detailTable.name);
                         }}
-                        className="py-3 px-3 rounded-2xl bg-zinc-100 hover:bg-zinc-200 active:bg-zinc-300 text-zinc-800 font-bold text-[12.5px] flex items-center justify-center gap-1.5 transition-colors cursor-pointer active:scale-95"
+                        className="py-3 px-3 rounded-2xl bg-[#E46254] hover:bg-[#d04e41] active:scale-95 text-white font-bold text-[12.5px] flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs"
                       >
                         <Plus size={15} strokeWidth={2.5} />
                         <span>Add Items</span>
                       </button>
 
-                      {/* View Bill Receipt Modal Button */}
                       <button
+                        type="button"
                         onClick={() => setIsViewingBill(true)}
                         className="py-3 px-3 rounded-2xl bg-zinc-900 hover:bg-black active:scale-95 text-white font-bold text-[12.5px] flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs"
                       >
                         <Receipt size={15} />
-                        <span>View Full Bill</span>
+                        <span>Full Bill</span>
                       </button>
-                    </div>
 
-                    {/* Quick Virtual Terminal QR & Clear Table row */}
-                    <div className="grid grid-cols-2 gap-2 pt-0.5">
                       <button
+                        type="button"
+                        disabled={detailActionLoading || isBillRequested}
+                        onClick={() => handleRequestBill(order)}
+                        className={`py-2.5 px-3 rounded-xl border text-[12px] font-bold flex items-center justify-center gap-1.5 transition-colors active:scale-95 ${
+                          isBillRequested
+                            ? 'bg-amber-50 border-amber-200 text-amber-800 cursor-default'
+                            : 'bg-zinc-50 hover:bg-zinc-100 border-zinc-200 text-zinc-700 cursor-pointer'
+                        }`}
+                      >
+                        <BellRing size={13} />
+                        <span>{isBillRequested ? 'Bill Requested ✓' : 'Request Bill'}</span>
+                      </button>
+
+                      <button
+                        type="button"
                         disabled={detailActionLoading}
                         onClick={() => {
-                          const totalBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-                          setDynamicQrTable({
+                          const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+                          setSettleSheetTable({
                             tableName: detailTable.name,
-                            tableBill: totalBill,
-                            orders: tableOrders
+                            tableBill,
+                            orders: tableOrders,
                           });
                         }}
-                        className="py-2.5 px-3 rounded-xl border border-zinc-200 hover:bg-zinc-50 text-zinc-700 text-[12px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer active:scale-95"
+                        className="py-2.5 px-3 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[12px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer active:scale-95"
                       >
-                        <QrCode size={14} className="text-zinc-500" />
-                        <span>Show Table QR</span>
-                      </button>
-
-                      <button
-                        disabled={detailActionLoading}
-                        onClick={() => handleClearTable(order)}
-                        className="py-2.5 px-3 rounded-xl border border-zinc-200 hover:bg-red-50 hover:text-red-600 hover:border-red-200 text-zinc-600 text-[12px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer active:scale-95"
-                      >
-                        <span>Clear Table</span>
+                        <CheckCircle2 size={14} className="text-emerald-600" />
+                        <span>Settle & Close</span>
                       </button>
                     </div>
                   </>
@@ -3421,12 +3611,25 @@ export default function CaptainAppPage() {
                 <div className="pt-3 border-t border-dashed border-zinc-200 space-y-1.5 text-[12px] text-zinc-500">
                   <div className="flex justify-between">
                     <span>Items Subtotal</span>
-                    <span className="tabular-nums font-bold text-zinc-800">₹{subtotal.toFixed(0)}</span>
+                    <span className="tabular-nums font-bold text-zinc-800">₹{subtotal.toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>{billCalc.isInclusive ? 'Incl. Tax & Charges' : 'Tax & Service Charges'}</span>
-                    <span className="tabular-nums font-bold text-zinc-800">₹{totalTaxes.toFixed(0)}</span>
+                    <span className="tabular-nums font-bold text-zinc-800">₹{totalTaxes.toFixed(2)}</span>
                   </div>
+                  {(() => {
+                    const preRound = billCalc.isInclusive ? subtotal : subtotal + totalTaxes;
+                    const roundDiff = Number((grandTotal - preRound).toFixed(2));
+                    if (Math.abs(roundDiff) < 0.01) return null;
+                    return (
+                      <div className="flex justify-between">
+                        <span>Round Off</span>
+                        <span className="tabular-nums font-bold text-zinc-800">
+                          {roundDiff >= 0 ? `+₹${roundDiff.toFixed(2)}` : `-₹${Math.abs(roundDiff).toFixed(2)}`}
+                        </span>
+                      </div>
+                    );
+                  })()}
                   <div className="flex justify-between pt-2 border-t border-zinc-200 text-[15px] font-black text-zinc-950">
                     <span>Total Bill</span>
                     <span className="tabular-nums">₹{grandTotal.toFixed(0)}</span>
@@ -3436,6 +3639,38 @@ export default function CaptainAppPage() {
 
               {/* Receipt Footer Action */}
               <div className="p-3.5 border-t border-zinc-100 bg-zinc-50 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsViewingBill(false);
+                    setSplitMode('ITEM');
+                    setSplitSelectedKeys(new Set());
+                    setSplitWays(2);
+                    setSplitBillModal({
+                      table: detailTable,
+                      orders: tableOrders,
+                    });
+                  }}
+                  className="py-2.5 px-3 rounded-xl bg-white border border-zinc-200 text-zinc-800 text-[12px] font-bold hover:bg-zinc-100 transition-colors cursor-pointer flex items-center gap-1.5"
+                >
+                  <Users size={14} />
+                  <span>Split</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsViewingBill(false);
+                    setDynamicQrTable({
+                      tableName: detailTable.name,
+                      tableBill: grandTotal,
+                      orders: tableOrders,
+                    });
+                  }}
+                  className="py-2.5 px-3 rounded-xl bg-white border border-zinc-200 text-zinc-800 text-[12px] font-bold hover:bg-zinc-100 transition-colors cursor-pointer flex items-center gap-1.5"
+                >
+                  <QrCode size={14} />
+                  <span>Pay QR</span>
+                </button>
                 <button
                   onClick={() => setIsViewingBill(false)}
                   className="flex-1 py-2.5 rounded-xl bg-zinc-900 text-white text-[12.5px] font-bold hover:bg-black transition-colors cursor-pointer text-center"
@@ -3448,357 +3683,27 @@ export default function CaptainAppPage() {
         );
       })()}
 
-      {/* ── MOBILE BOTTOM SHEET: CATEGORY-TABBED QUICK WALK-IN ORDER ── */}
-      {isOrderModalOpen && (() => {
-        // Derive categories dynamically from menuItems
-        const allCategories = ['ALL', ...Array.from(new Set(menuItems.map(m => m.category || 'Mains').filter(Boolean)))];
-
-        return (
-          <div 
-            onClick={() => setIsOrderModalOpen(false)}
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-200"
-          >
-            <div 
-              onClick={e => e.stopPropagation()}
-              className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl h-[92vh] sm:h-[85vh] flex flex-col shadow-2xl overflow-hidden animate-in slide-in-from-bottom sm:zoom-in-95 duration-250 pb-safe"
-            >
-              {/* Drag Handle Bar for mobile */}
-              <div className="w-full flex justify-center pt-3 pb-1 sm:hidden">
-                <div className="w-10 h-1.5 rounded-full bg-zinc-300" />
-              </div>
-
-              {/* Modal Header */}
-              <div className="px-5 py-2.5 border-b border-zinc-100 flex items-center justify-between">
-                <div>
-                  <h3 className="text-[17px] font-black text-zinc-900 tracking-tight leading-none">
-                    Take Order · {selectedTable}
-                  </h3>
-                  <p className="text-[11px] text-zinc-400 mt-1 font-medium">
-                    Direct floor ordering synced to KDS
-                  </p>
-                </div>
-
-                <button
-                  onClick={() => setIsOrderModalOpen(false)}
-                  className="w-8 h-8 rounded-full bg-zinc-100 text-zinc-400 hover:text-zinc-700 flex items-center justify-center transition-colors cursor-pointer active:scale-95"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-
-              {/* Guest Profile & Floor Intelligence Card */}
-              <div className="p-3 bg-zinc-50/90 border-b border-zinc-200/80 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10.5px] font-bold text-zinc-500 uppercase tracking-wider flex items-center gap-1.5">
-                    <User size={12} className="text-zinc-400" />
-                    Guest Profile & Preferences
-                  </span>
-                  {guestNameInput && (
-                    <span className="text-[11px] font-semibold text-[#E46254]">
-                      {guestNameInput}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="relative">
-                    <User size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" />
-                    <input
-                      type="text"
-                      value={guestNameInput}
-                      onChange={e => setGuestNameInput(e.target.value)}
-                      placeholder="Guest Name (e.g. Rahul)"
-                      className="w-full pl-8 pr-2.5 py-1.5 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium placeholder-zinc-400 focus:outline-none focus:border-[#E46254]"
-                    />
-                  </div>
-
-                  <div className="relative">
-                    <Phone size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" />
-                    <input
-                      type="tel"
-                      value={guestPhoneInput}
-                      onChange={e => setGuestPhoneInput(e.target.value)}
-                      placeholder="Phone / WhatsApp"
-                      className="w-full pl-8 pr-2.5 py-1.5 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium placeholder-zinc-400 focus:outline-none focus:border-[#E46254]"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="col-span-2">
-                    <input
-                      type="text"
-                      value={guestSpecialNoteInput}
-                      onChange={e => setGuestSpecialNoteInput(e.target.value)}
-                      placeholder="Guest allergies / preferences..."
-                      className="w-full px-2.5 py-1.5 rounded-xl bg-white border border-zinc-200 text-[11.5px] font-medium placeholder-zinc-400 focus:outline-none focus:border-[#E46254]"
-                    />
-                  </div>
-                  <div>
-                    <select
-                      value={guestPaxInput}
-                      onChange={e => setGuestPaxInput(e.target.value)}
-                      className="w-full px-2 py-1.5 rounded-xl bg-white border border-zinc-200 text-[11.5px] font-semibold text-zinc-700 focus:outline-none focus:border-[#E46254]"
-                    >
-                      <option value="1">1 Guest</option>
-                      <option value="2">2 Guests</option>
-                      <option value="3">3 Guests</option>
-                      <option value="4">4 Guests</option>
-                      <option value="5">5 Guests</option>
-                      <option value="6">6+ Guests</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              {/* Menu Search Bar + Quick New Item */}
-              <div className="p-3 border-b border-zinc-100 bg-white space-y-2.5">
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
-                    <input
-                      type="text"
-                      value={menuSearch}
-                      onChange={e => setMenuSearch(e.target.value)}
-                      placeholder="Search dishes (e.g. Fries, Tikka)..."
-                      className="w-full pl-9 pr-4 py-2.5 rounded-xl bg-zinc-50 border border-zinc-200 text-[13px] focus:outline-none focus:border-[#E46254] font-medium"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuickDishError('');
-                      setShowQuickDishForm(prev => !prev);
-                    }}
-                    className={`px-3 py-2.5 rounded-xl text-[12px] font-bold flex items-center gap-1 shrink-0 cursor-pointer border transition-colors ${
-                      showQuickDishForm
-                        ? 'bg-zinc-900 text-white border-zinc-900'
-                        : 'bg-zinc-50 hover:bg-zinc-100 text-zinc-800 border-zinc-200'
-                    }`}
-                  >
-                    <Plus size={14} />
-                    <span>New Item</span>
-                  </button>
-                </div>
-
-                {showQuickDishForm && (
-                  <form onSubmit={handleCreateQuickMenuItem} className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">Create Menu Item</span>
-                      <button
-                        type="button"
-                        onClick={() => setShowQuickDishForm(false)}
-                        className="text-zinc-400 hover:text-zinc-700 cursor-pointer"
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      <input
-                        type="text"
-                        required
-                        value={quickDishName}
-                        onChange={e => setQuickDishName(e.target.value)}
-                        placeholder="Dish name"
-                        className="col-span-2 px-3 py-2 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium focus:outline-none focus:border-[#E46254]"
-                      />
-                      <input
-                        type="number"
-                        required
-                        min={0}
-                        step="0.01"
-                        value={quickDishPrice}
-                        onChange={e => setQuickDishPrice(e.target.value)}
-                        placeholder="₹ Price"
-                        className="px-3 py-2 rounded-xl bg-white border border-zinc-200 text-[12px] font-bold focus:outline-none focus:border-[#E46254]"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={quickDishCategory}
-                        onChange={e => setQuickDishCategory(e.target.value)}
-                        placeholder="Category (e.g. Main Course)"
-                        className="flex-1 px-3 py-1.5 rounded-xl bg-white border border-zinc-200 text-[12px] font-medium focus:outline-none focus:border-[#E46254]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setQuickDishVeg(v => !v)}
-                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer shrink-0 ${
-                          quickDishVeg
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                            : 'bg-rose-50 text-rose-700 border-rose-200'
-                        }`}
-                      >
-                        {quickDishVeg ? 'Veg' : 'Non-Veg'}
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={creatingQuickDish}
-                        className="px-3.5 py-1.5 rounded-xl bg-[#E46254] hover:bg-[#d04e41] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-50 shrink-0"
-                      >
-                        {creatingQuickDish ? 'Saving...' : 'Save & Add'}
-                      </button>
-                    </div>
-                    {quickDishError && (
-                      <p className="text-[11px] font-semibold text-rose-600">{quickDishError}</p>
-                    )}
-                  </form>
-                )}
-              </div>
-
-              {/* Category Pills Bar */}
-              <div className="px-3.5 py-2 border-b border-zinc-100 bg-white flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                {allCategories.map(cat => (
-                  <button
-                    key={cat}
-                    onClick={() => setSelectedMenuCategory(cat)}
-                    className={`px-3 py-1.5 rounded-xl text-[11.5px] font-bold transition-all cursor-pointer shrink-0 active:scale-95 ${
-                      selectedMenuCategory === cat
-                        ? 'bg-[#E46254] text-white shadow-xs'
-                        : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
-
-              {/* Dishes Selector */}
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 slim-scrollbar">
-                {menuItems
-                  .filter(m => {
-                    const matchesSearch = !menuSearch || m.name.toLowerCase().includes(menuSearch.toLowerCase());
-                    const matchesCategory = selectedMenuCategory === 'ALL' || (m.category || 'Mains').toLowerCase() === selectedMenuCategory.toLowerCase();
-                    return matchesSearch && matchesCategory;
-                  })
-                  .map(dish => {
-                    const inCart = orderCart.find(c => c.item.id === dish.id);
-
-                    return (
-                      <div
-                        key={dish.id}
-                        className={`p-3.5 rounded-2xl border transition-all bg-white shadow-2xs ${
-                          inCart ? 'border-[#E46254]/50 ring-1 ring-[#E46254]/20' : 'border-zinc-200/80 hover:border-zinc-300'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2.5">
-                          <div className="flex items-center gap-2.5 min-w-0 pr-2">
-                            {(dish.img_url || dish.image_url || extractDishImageUrl(dish.description)) && (
-                              <img
-                                src={getOptimizedImageUrl(dish.img_url || dish.image_url || extractDishImageUrl(dish.description), 160)}
-                                alt={dish.name}
-                                loading="lazy"
-                                className="w-10 h-10 rounded-xl object-cover object-center border border-zinc-200 shrink-0 bg-zinc-50"
-                              />
-                            )}
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className={`w-2 h-2 rounded-full shrink-0 ${dish.is_veg === false ? 'bg-red-500' : 'bg-emerald-500'}`} />
-                                <h4 className="text-[14px] font-bold text-zinc-900 leading-snug truncate">
-                                  {dish.name}
-                                </h4>
-                              </div>
-                              <span className="text-[13px] font-extrabold text-[#E46254] tabular-nums mt-0.5 block">
-                                ₹{dish.base_price}
-                              </span>
-                            </div>
-                          </div>
-
-                          {inCart ? (
-                            <div className="flex items-center gap-2 bg-zinc-100 p-1 rounded-xl shrink-0">
-                              <button
-                                onClick={() => handleUpdateCartCount(dish.id, -1)}
-                                className="w-8 h-8 rounded-lg bg-white text-zinc-800 font-black flex items-center justify-center text-[15px] shadow-xs cursor-pointer active:scale-90"
-                              >
-                                -
-                              </button>
-                              <span className="text-[13px] font-black text-zinc-900 w-6 text-center tabular-nums">
-                                {inCart.count}
-                              </span>
-                              <button
-                                onClick={() => handleUpdateCartCount(dish.id, 1)}
-                                className="w-8 h-8 rounded-lg bg-[#E46254] text-white font-black flex items-center justify-center text-[15px] shadow-xs cursor-pointer active:scale-90"
-                              >
-                                +
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              onClick={() => handleAddDishToCart(dish)}
-                              className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-[#E46254] text-white font-black text-[12px] transition-colors cursor-pointer shrink-0 active:scale-95 shadow-2xs"
-                            >
-                              + Add
-                            </button>
-                          )}
-                        </div>
-
-                        {/* When dish is selected: Toast-style Course Selector & Kitchen Modifier Note */}
-                        {inCart && (
-                          <div className="mt-3 pt-2.5 border-t border-zinc-100 space-y-2 animate-in fade-in duration-150">
-                            <div className="flex items-center justify-between gap-1 text-[11px]">
-                              <span className="font-bold text-zinc-400 uppercase tracking-wider">Course:</span>
-                              <div className="flex items-center gap-1">
-                                {(['STARTER', 'MAIN', 'BEVERAGE', 'DESSERT'] as const).map(c => (
-                                  <button
-                                    key={c}
-                                    onClick={() => handleUpdateCartCourse(dish.id, c)}
-                                    className={`px-2 py-0.5 rounded-lg font-black text-[10px] uppercase transition-all cursor-pointer ${
-                                      (inCart.course || 'MAIN') === c
-                                        ? 'bg-[#E46254] text-white shadow-2xs'
-                                        : 'bg-zinc-100 text-zinc-500 hover:bg-zinc-200'
-                                    }`}
-                                  >
-                                    {c === 'STARTER' ? 'Starter' : c === 'MAIN' ? 'Main' : c === 'BEVERAGE' ? 'Drinks' : 'Sweet'}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            <input
-                              type="text"
-                              value={inCart.note || ''}
-                              onChange={e => handleUpdateCartNote(dish.id, e.target.value)}
-                              placeholder="Kitchen instruction (e.g. less spicy, no onion)..."
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-50 border border-zinc-200 text-[11.5px] text-zinc-800 placeholder-zinc-400 focus:outline-none focus:border-[#E46254]"
-                            />
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-              </div>
-
-              {/* Mobile Cart Footer with sticky thumb fire button (Toast Go / Petpooja style) */}
-              {orderCart.length > 0 && (
-                <div className="p-4 border-t border-zinc-200 bg-white space-y-3 shadow-lg">
-                  <div className="flex items-center justify-between text-[13px] px-1">
-                    <div>
-                      <span className="font-bold text-zinc-500 block leading-tight">
-                        {orderCart.reduce((s, x) => s + x.count, 0)} Items Selected
-                      </span>
-                      <span className="text-[11px] text-zinc-400 font-medium">
-                        KOT routes to Starters & Mains automatically
-                      </span>
-                    </div>
-                    <span className="font-black text-zinc-900 text-[20px] tabular-nums">
-                      ₹{orderCart.reduce((s, x) => s + (x.item.base_price * x.count), 0)}
-                    </span>
-                  </div>
-
-                  <button
-                    disabled={submittingOrder}
-                    onClick={handleSubmitCaptainOrder}
-                    className="w-full py-4 px-4 rounded-2xl bg-[#E46254] hover:bg-[#d04e41] active:bg-[#c23b2e] text-white font-black text-[15px] flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 disabled:opacity-50"
-                  >
-                    {submittingOrder ? <Loader2 size={18} className="animate-spin" /> : <span>Send KOT to Kitchen & Bar 🔥</span>}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        );
-      })()}
+      {/* ── MOBILE-FIRST QUICK WALK-IN ORDER PAD (With Portions, Add-ons, Prep Tags & Review Drawer) ── */}
+      {isOrderModalOpen && selectedTable && (
+        <CaptainOrderModal
+          isOpen={isOrderModalOpen}
+          onClose={() => setIsOrderModalOpen(false)}
+          tableName={selectedTable}
+          isOccupied={activeOrders.some(o => matchesTableOrder(o, selectedTable))}
+          menuItems={menuItems}
+          taxSettings={restaurantConfig.taxSettings}
+          guestName={guestNameInput}
+          setGuestName={setGuestNameInput}
+          guestPhone={guestPhoneInput}
+          setGuestPhone={setGuestPhoneInput}
+          guestNote={guestSpecialNoteInput}
+          setGuestNote={setGuestSpecialNoteInput}
+          guestPax={guestPaxInput}
+          setGuestPax={setGuestPaxInput}
+          submitting={submittingOrder}
+          onSubmitOrder={handleSubmitCaptainOrder}
+        />
+      )}
 
       {/* ── MODAL 1: Captain Item Cancellation & Kitchen Hold Alert ── */}
       {captainCancelConfirm && (
@@ -4145,6 +4050,415 @@ export default function CaptainAppPage() {
           </div>
         </div>
       )}
+
+      {/* ── SETTLE & CLOSE TABLE PICKER MODAL ── */}
+      {settleSheetTable && (
+        <div
+          onClick={() => setSettleSheetTable(null)}
+          className="fixed inset-0 z-[125] bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-t-3xl sm:rounded-3xl max-w-sm w-full border border-zinc-200 shadow-2xl p-5 space-y-4 animate-in slide-in-from-bottom sm:zoom-in-95 duration-200"
+          >
+            <div className="flex items-center justify-between pb-2.5 border-b border-zinc-100">
+              <div>
+                <h3 className="font-black text-[16px] text-zinc-900">
+                  Settle · {settleSheetTable.tableName}
+                </h3>
+                <p className="text-[11.5px] text-zinc-500 font-medium">
+                  Collect <strong className="text-zinc-900">₹{settleSheetTable.tableBill.toFixed(0)}</strong> &amp; close table
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettleSheetTable(null)}
+                className="w-8 h-8 flex items-center justify-center rounded-full bg-zinc-100 hover:bg-zinc-200 text-zinc-500 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const lead = settleSheetTable.orders[0];
+                  setSettleSheetTable(null);
+                  if (lead) handleClearTable(lead, 'CASH');
+                }}
+                className="p-3 rounded-2xl border border-zinc-200 hover:border-emerald-400 hover:bg-emerald-50/60 flex flex-col items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Banknote size={20} className="text-emerald-600" />
+                <span className="text-[12px] font-bold text-zinc-900">Cash</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const lead = settleSheetTable.orders[0];
+                  setSettleSheetTable(null);
+                  if (lead) handleClearTable(lead, 'EDC');
+                }}
+                className="p-3 rounded-2xl border border-zinc-200 hover:border-sky-400 hover:bg-sky-50/60 flex flex-col items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <CreditCard size={20} className="text-sky-600" />
+                <span className="text-[12px] font-bold text-zinc-900">Card / EDC</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const snap = settleSheetTable;
+                  setSettleSheetTable(null);
+                  setDynamicQrTable({
+                    tableName: snap.tableName,
+                    tableBill: snap.tableBill,
+                    orders: snap.orders,
+                  });
+                }}
+                className="p-3 rounded-2xl border border-[#E46254]/30 bg-[#E46254]/5 hover:bg-[#E46254]/10 flex flex-col items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <QrCode size={20} className="text-[#E46254]" />
+                <span className="text-[12px] font-bold text-[#E46254]">UPI QR</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const lead = settleSheetTable.orders[0];
+                setSettleSheetTable(null);
+                if (lead) handleClearTable(lead);
+              }}
+              className="w-full py-2.5 rounded-xl border border-zinc-200 hover:bg-zinc-50 text-zinc-500 text-[11.5px] font-semibold cursor-pointer"
+            >
+              Force Clear Table Without Tender
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ── MOVE OR MERGE TABLE MODAL ── */}
+      {moveTableModal && (() => {
+        const otherTables = assignedTables.filter((t) => t.id !== moveTableModal.fromTable.id);
+        const vacantTargets = otherTables.filter((t) => !activeOrders.some((o) => matchesTableOrder(o, t.name, t.id)));
+        const occupiedTargets = otherTables.filter((t) => activeOrders.some((o) => matchesTableOrder(o, t.name, t.id)));
+
+        return (
+          <div
+            onClick={() => setMoveTableModal(null)}
+            className="fixed inset-0 z-[125] bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-t-3xl sm:rounded-3xl max-w-sm w-full border border-zinc-200 shadow-2xl p-5 space-y-4 max-h-[82vh] flex flex-col animate-in slide-in-from-bottom sm:zoom-in-95 duration-200"
+            >
+              <div className="flex items-center justify-between pb-2.5 border-b border-zinc-100 shrink-0">
+                <div>
+                  <h3 className="font-black text-[16px] text-zinc-900">
+                    Move or Merge · {moveTableModal.fromTable.name}
+                  </h3>
+                  <p className="text-[11.5px] text-zinc-500 font-medium">
+                    Transfer to a vacant table or combine bills with another
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMoveTableModal(null)}
+                  className="w-8 h-8 flex items-center justify-center rounded-full bg-zinc-100 hover:bg-zinc-200 text-zinc-500 cursor-pointer"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className="overflow-y-auto slim-scrollbar space-y-4 flex-1">
+                {vacantTargets.length > 0 && (
+                  <div className="space-y-2">
+                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400 block">
+                      Move to Available Table
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {vacantTargets.map((targetTbl) => (
+                        <button
+                          key={targetTbl.id}
+                          type="button"
+                          disabled={detailActionLoading}
+                          onClick={() => handleMoveTable(moveTableModal.fromTable, targetTbl, moveTableModal.orders, false)}
+                          className="p-3 rounded-xl border border-zinc-200 hover:border-[#E46254] hover:bg-[#E46254]/5 text-left transition-colors cursor-pointer"
+                        >
+                          <span className="text-[13.5px] font-bold text-zinc-900 block">
+                            {targetTbl.name}
+                          </span>
+                          <span className="text-[10.5px] text-emerald-600 font-semibold">
+                            Available →
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {occupiedTargets.length > 0 && (
+                  <div className="space-y-2">
+                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400 block">
+                      Merge Into Occupied Table (Combine Bill)
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {occupiedTargets.map((targetTbl) => {
+                        const tBill = activeOrders
+                          .filter((o) => matchesTableOrder(o, targetTbl.name, targetTbl.id))
+                          .reduce((s, o) => s + (Number(o.total) || 0), 0);
+                        return (
+                          <button
+                            key={targetTbl.id}
+                            type="button"
+                            disabled={detailActionLoading}
+                            onClick={() => handleMoveTable(moveTableModal.fromTable, targetTbl, moveTableModal.orders, true)}
+                            className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 hover:bg-amber-50 text-left transition-colors cursor-pointer"
+                          >
+                            <span className="text-[13.5px] font-bold text-zinc-900 block">
+                              {targetTbl.name}
+                            </span>
+                            <span className="text-[10.5px] text-amber-700 font-semibold">
+                              Merge (₹{tBill.toFixed(0)}) →
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {vacantTargets.length === 0 && occupiedTargets.length === 0 && (
+                  <p className="text-center py-8 text-[12.5px] text-zinc-400">
+                    No other tables available on your floor.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── SPLIT BILL MODAL (BY ITEM SETTLEMENT & EQUAL SPLIT) ── */}
+      {splitBillModal && (() => {
+        const tableBillTotal = splitBillModal.orders.reduce((s, o) => s + (Number(o.total) || 0), 0);
+        const flatItems: Array<{ key: string; name: string; qty: number; price: number }> = [];
+        splitBillModal.orders.forEach((ord) => {
+          (ord.items_json || []).forEach((it: any, idx: number) => {
+            const qty = Number(it?.quantity || 1);
+            const price = Number(it?.price ?? it?.item?.basePrice ?? 0);
+            flatItems.push({
+              key: `${ord.id}-${idx}`,
+              name: it?.item?.name || 'Dish Item',
+              qty,
+              price,
+            });
+          });
+        });
+
+        const selectedPlan = buildByItemSplitPlan({
+          orders: splitBillModal.orders.map(o => ({
+            id: o.id,
+            table_no: o.table_no,
+            items_json: o.items_json || [],
+            total: Number(o.total || 0),
+            note: o.note,
+            status: o.status,
+          })),
+          selectedKeys: splitSelectedKeys,
+        });
+        const selectedGrandTotal =
+          selectedPlan.movedItems.length > 0
+            ? calculateOrdersItemsTotal(selectedPlan.movedItems, restaurantConfig)
+            : 0;
+        const evenShares = splitAmountEvenly(tableBillTotal, splitWays);
+
+        return (
+          <div
+            onClick={() => setSplitBillModal(null)}
+            className="fixed inset-0 z-[125] bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-t-3xl sm:rounded-3xl max-w-sm w-full border border-zinc-200 shadow-2xl p-5 space-y-4 max-h-[86vh] flex flex-col animate-in slide-in-from-bottom sm:zoom-in-95 duration-200"
+            >
+              <div className="flex items-center justify-between pb-2.5 border-b border-zinc-100 shrink-0">
+                <div>
+                  <h3 className="font-black text-[16px] text-zinc-900">
+                    Split Bill · {splitBillModal.table.name}
+                  </h3>
+                  <p className="text-[11.5px] text-zinc-500 font-medium">
+                    Table Total: <strong className="text-zinc-900">₹{tableBillTotal.toFixed(0)}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSplitBillModal(null)}
+                  className="w-8 h-8 flex items-center justify-center rounded-full bg-zinc-100 hover:bg-zinc-200 text-zinc-500 cursor-pointer"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 p-1 bg-zinc-100 rounded-xl shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSplitMode('ITEM')}
+                  className={`py-1.5 rounded-lg text-[12px] font-bold cursor-pointer transition-all ${
+                    splitMode === 'ITEM' ? 'bg-white text-zinc-900 shadow-2xs' : 'text-zinc-500'
+                  }`}
+                >
+                  By Item
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSplitMode('EQUAL')}
+                  className={`py-1.5 rounded-lg text-[12px] font-bold cursor-pointer transition-all ${
+                    splitMode === 'EQUAL' ? 'bg-white text-zinc-900 shadow-2xs' : 'text-zinc-500'
+                  }`}
+                >
+                  Split Equally
+                </button>
+              </div>
+
+              {splitMode === 'ITEM' ? (
+                <>
+                  <div className="overflow-y-auto slim-scrollbar space-y-1.5 flex-1">
+                    {flatItems.map((fi) => {
+                      const checked = splitSelectedKeys.has(fi.key);
+                      return (
+                        <button
+                          key={fi.key}
+                          type="button"
+                          onClick={() => {
+                            setSplitSelectedKeys((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(fi.key)) next.delete(fi.key);
+                              else next.add(fi.key);
+                              return next;
+                            });
+                          }}
+                          className={`w-full p-2.5 rounded-xl border flex items-center justify-between text-left cursor-pointer transition-colors ${
+                            checked
+                              ? 'border-[#E46254] bg-[#E46254]/5'
+                              : 'border-zinc-200 bg-white hover:bg-zinc-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0 pr-2">
+                            <span
+                              className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
+                                checked ? 'bg-[#E46254] border-[#E46254] text-white' : 'border-zinc-300 bg-white'
+                              }`}
+                            >
+                              {checked && <Check size={11} strokeWidth={3} />}
+                            </span>
+                            <span className="text-[12.5px] font-semibold text-zinc-900 truncate">
+                              {fi.qty}× {fi.name}
+                            </span>
+                          </div>
+                          <span className="text-[12.5px] font-bold text-zinc-800 tabular-nums shrink-0">
+                            ₹{(fi.price * fi.qty).toFixed(0)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="pt-2 border-t border-zinc-100 space-y-2.5 shrink-0">
+                    <div className="flex items-center justify-between text-[13px]">
+                      <span className="text-zinc-500 font-medium">
+                        Selected Share ({splitSelectedKeys.size} {splitSelectedKeys.size === 1 ? 'row' : 'rows'})
+                      </span>
+                      <span className="text-[17px] font-black text-zinc-950 tabular-nums">
+                        ₹{selectedGrandTotal.toFixed(0)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={detailActionLoading || selectedGrandTotal <= 0}
+                        onClick={() => handleSettleSplitItems(splitBillModal.table, splitBillModal.orders, 'CASH')}
+                        className="py-2.5 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-zinc-900 text-[11.5px] font-bold cursor-pointer disabled:opacity-40"
+                      >
+                        Settle Cash
+                      </button>
+                      <button
+                        type="button"
+                        disabled={detailActionLoading || selectedGrandTotal <= 0}
+                        onClick={() => handleSettleSplitItems(splitBillModal.table, splitBillModal.orders, 'EDC')}
+                        className="py-2.5 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-zinc-900 text-[11.5px] font-bold cursor-pointer disabled:opacity-40"
+                      >
+                        Card / EDC
+                      </button>
+                      <button
+                        type="button"
+                        disabled={detailActionLoading || selectedGrandTotal <= 0}
+                        onClick={() => handleSettleSplitItems(splitBillModal.table, splitBillModal.orders, 'UPI_QR')}
+                        className="py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d04e41] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-40"
+                      >
+                        UPI Settled
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-4 py-1">
+                  <div className="flex items-center justify-between gap-2">
+                    {[2, 3, 4, 5].map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => setSplitWays(w)}
+                        className={`flex-1 py-2.5 rounded-xl text-[13px] font-black border cursor-pointer transition-all ${
+                          splitWays === w
+                            ? 'bg-zinc-900 text-white border-zinc-900'
+                            : 'bg-zinc-50 text-zinc-700 border-zinc-200'
+                        }`}
+                      >
+                        ÷ {w}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-zinc-50 border border-zinc-200 text-center space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 block">
+                      Per Guest Share
+                    </span>
+                    <p className="text-[28px] font-black text-zinc-950 tabular-nums">
+                      ₹{evenShares[0]?.toFixed(0)}
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      {evenShares.map((amt, i) => `G${i + 1}: ₹${amt.toFixed(0)}`).join(' · ')}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const shareAmt = evenShares[0] || tableBillTotal;
+                      const ordersSnap = splitBillModal.orders;
+                      const tName = splitBillModal.table.name;
+                      setSplitBillModal(null);
+                      setDynamicQrTable({
+                        tableName: `${tName} (1/${splitWays} Share)`,
+                        tableBill: shareAmt,
+                        orders: ordersSnap,
+                      });
+                    }}
+                    className="w-full py-3 rounded-2xl bg-[#E46254] hover:bg-[#d04e41] text-white font-bold text-[13px] flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <QrCode size={15} />
+                    <span>Show ₹{evenShares[0]?.toFixed(0)} Split UPI QR</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

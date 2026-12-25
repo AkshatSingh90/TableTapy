@@ -28,6 +28,7 @@ import { useEffect, useState, useRef } from "react";
 import { WaterBottleSetupModal } from "@/components/WaterBottleSetupModal";
 import { DashboardAlertBox } from "@/components/DashboardAlertBox";
 import { AdminPinGate } from "@/components/AdminPinGate";
+import { DesktopUpdaterPill } from "@/components/DesktopUpdaterPill";
 import {
   ADMIN_PIN_UPDATED_EVENT,
   isAdminPinProtectedPath,
@@ -491,7 +492,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             items: [
               { name: "Kitchen (KDS)", href: "/dashboard/kds", icon: UtensilsCrossed },
               { name: "Staffs", href: "/dashboard/staffs", icon: Users },
-              { name: "Table Orders", href: "/dashboard/locations", icon: QrCode },
               { name: "Menu Availability", href: "/dashboard/menu", icon: Menu },
             ],
           },
@@ -729,8 +729,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </div>
         )}
 
-        {/* Right Side: Live Status & Sign Out */}
+        {/* Right Side: Desktop Updater, Live Status & Sign Out */}
         <div className="flex items-center gap-2 sm:gap-2.5">
+          <DesktopUpdaterPill />
           <div className="flex items-center gap-2 px-3 py-1 bg-zinc-100/70 border border-transparent rounded-full text-[12px] text-zinc-600 font-semibold select-none">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
             <span className="hidden xs:inline">Live</span>

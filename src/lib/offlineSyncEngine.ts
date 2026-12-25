@@ -616,7 +616,7 @@ class OfflineSyncManager {
         try {
           const parsedBg = typeof restRec.bg_image === "string" ? JSON.parse(restRec.bg_image) : restRec.bg_image;
           if (parsedBg?.tableZones && typeof parsedBg.tableZones === "object") {
-            mergedZoneMap = { ...mergedZoneMap, ...parsedBg.tableZones };
+            mergedZoneMap = { ...parsedBg.tableZones };
             if (typeof window !== "undefined") {
               localStorage.setItem(`tabletapy_table_zones_${restaurantId}`, JSON.stringify(mergedZoneMap));
             }
@@ -627,12 +627,19 @@ class OfflineSyncManager {
         } catch {}
       }
 
-      if (tables && tables.length > 0) {
+      if (tables) {
+        const pendingMut = await LocalSqliteStore.getPendingMutations(restaurantId).catch(() => []);
+        const pendingDeletes = new Set(
+          (pendingMut || [])
+            .filter((m) => m.entity === "TABLE" && m.action === "DELETE" && m.payload?.id)
+            .map((m) => String(m.payload.id))
+        );
+        const filteredTables = tables.filter((t: any) => !pendingDeletes.has(t.id));
         const prevLocalTables = await LocalSqliteStore.getTables(restaurantId).catch(() => []);
         const prevTableMap = new Map(prevLocalTables.map((lt) => [lt.id, lt]));
         await LocalSqliteStore.saveTables(
           restaurantId,
-          tables.map((t: any) => ({
+          filteredTables.map((t: any) => ({
             id: t.id,
             restaurant_id: restaurantId,
             name: t.name,
@@ -640,7 +647,7 @@ class OfflineSyncManager {
             zone: mergedZoneMap[t.id] || prevTableMap.get(t.id)?.zone || "Main Floor",
             is_active: true,
           })),
-          true // replaceAll = true to flush out old stale/demo tables
+          true // replaceAll = true to flush out deleted/stale tables (including when 0 remain)
         );
       }
     } catch (inboundErr) {

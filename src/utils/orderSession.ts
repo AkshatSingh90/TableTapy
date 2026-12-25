@@ -39,15 +39,29 @@ export function attachSessionToNote(note: string | null | undefined, sessionId: 
 }
 
 /**
- * Strips all internal system tags ([SESSION:...], [UPI VERIFICATION REQUESTED...], [CASH REQUESTED...])
+ * Strips all internal system tags ([SESSION:...], [tid:...], [KDS_SKIP], [VOID_...], etc.)
  * and returns only the customer's actual cooking instructions / notes.
  */
 export function extractUserNote(rawNote?: string | null): string {
   if (!rawNote) return '';
   return rawNote
-    .replace(/\[SESSION:[^\]]+\]/gi, '')
-    .replace(/\[PIN:[^\]]+\]/gi, '')
-    .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED)[^\]]*\]/gi, '')
+    .replace(/\[SESSION:[^\]]+\]/gi, ' ')
+    .replace(/\[PIN:[^\]]+\]/gi, ' ')
+    .replace(/\[tid:[^\]]+\]/gi, ' ')
+    .replace(/\[PAX:[^\]]+\]/gi, ' ')
+    .replace(/\[Server:[^\]]+\]/gi, ' ')
+    .replace(/\[KDS_SKIP\]/gi, ' ')
+    .replace(/\[QR_PENDING_APPROVAL\]/gi, ' ')
+    .replace(/\[VOID_ITEM:[^\]]+\]/gi, ' ')
+    .replace(/\[VOID_ROUND:[^\]]+\]/gi, ' ')
+    .replace(/\[REJECT_REASON:[^\]]+\]/gi, ' ')
+    .replace(/\[SettledBy:[^\]]+\]/gi, ' ')
+    .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED)[^\]]*\]/gi, ' ')
+    .replace(/(?:^|[\s·]+)Party:\s*\d+\+?\s*Guests?/gi, ' ')
+    .replace(/(?:^|[\s·]+)Server:\s*[^·\n]+/gi, ' ')
+    .replace(/^\s*Note:\s*/i, '')
+    .replace(/^[\s·]+|[\s·]+$/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 

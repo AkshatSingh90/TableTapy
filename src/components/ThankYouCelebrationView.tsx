@@ -152,9 +152,20 @@ export function ThankYouCelebrationView({
       ? settlement.previousCoins
       : Math.max(0, totalStars - (isPayer ? earnedStars : 0));
 
+  const sanitizeGuestDisplayName = (raw?: string | null): string => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    if (/^(captain:|table\s+|dine-in guest|takeaway guest|table guest|guest$)/i.test(trimmed)) {
+      return '';
+    }
+    return trimmed;
+  };
+
   const cleanPhone = (settlement.customerPhone || '').replace(/\D/g, '');
   const payerCleanPhone = (settlement.payerPhone || settlement.customerPhone || '').replace(/\D/g, '');
-  const payerDisplayName = settlement.payerName || settlement.customerName || 'Table Guest';
+  const cleanCustomerName = sanitizeGuestDisplayName(settlement.customerName);
+  const payerDisplayName =
+    sanitizeGuestDisplayName(settlement.payerName) || cleanCustomerName || 'Table Guest';
 
   const maskedPhone = cleanPhone.length >= 4 ? `+91 •••• ${cleanPhone.slice(-4)}` : '';
   const maskedPayerPhone = payerCleanPhone.length >= 4 ? `+91 •••• ${payerCleanPhone.slice(-4)}` : '';
@@ -261,9 +272,9 @@ export function ThankYouCelebrationView({
               {/* Concise Personalized Greeting */}
               <p className="mt-3 text-[12.5px] text-zinc-600 leading-relaxed max-w-xs mx-auto">
                 {isPayer ? (
-                  settlement.customerName ? (
+                  cleanCustomerName ? (
                     <>
-                      Thank you, <strong className="text-zinc-900 font-semibold">{settlement.customerName}</strong>! It was lovely serving Table {settlement.tableNo}.
+                      Thank you, <strong className="text-zinc-900 font-semibold">{cleanCustomerName}</strong>! It was lovely serving Table {settlement.tableNo}.
                     </>
                   ) : (
                     <>Thank you for dining with us at Table {settlement.tableNo}. Hope to see you again!</>

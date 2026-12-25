@@ -2,6 +2,11 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/utils/supabase/server";
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
+import { createCorsPreflightResponse, jsonWithCors } from "@/utils/cors";
+
+export async function OPTIONS(req: NextRequest) {
+  return createCorsPreflightResponse(req);
+}
 
 const MAX_ATTEMPTS = 5;
 const LOCK_MS = 10 * 60 * 1000;
@@ -23,7 +28,7 @@ export async function POST(req: NextRequest) {
     const pin = String(body?.pin || "").trim();
 
     if (!restaurantId || !/^\d{4}$/.test(pin)) {
-      return NextResponse.json({ valid: false, error: "Invalid PIN format" }, { status: 400 });
+      return jsonWithCors(req, { valid: false, error: "Invalid PIN format" }, { status: 400 });
     }
 
     const key = getClientKey(req, restaurantId);
@@ -31,7 +36,7 @@ export async function POST(req: NextRequest) {
     const tracker = attemptMap.get(key);
     if (tracker && tracker.resetAt > now && tracker.count >= MAX_ATTEMPTS) {
       const mins = Math.max(1, Math.ceil((tracker.resetAt - now) / 60000));
-      return NextResponse.json(
+      return jsonWithCors(req,
         { valid: false, error: `Too many failed Admin PIN attempts. Wait ${mins} minute(s).` },
         { status: 429 }
       );
@@ -45,7 +50,7 @@ export async function POST(req: NextRequest) {
       .maybeSingle();
 
     if (!rest) {
-      return NextResponse.json({ valid: false, error: "Restaurant not found" }, { status: 404 });
+      return jsonWithCors(req, { valid: false, error: "Restaurant not found" }, { status: 404 });
     }
 
     let parsedBg: any = {};
@@ -70,13 +75,13 @@ export async function POST(req: NextRequest) {
     if (!isValid) {
       const cur = !tracker || tracker.resetAt <= now ? { count: 1, resetAt: now + LOCK_MS } : { ...tracker, count: tracker.count + 1 };
       attemptMap.set(key, cur);
-      return NextResponse.json({ valid: false, error: "Incorrect Admin PIN. Try again." }, { status: 401 });
+      return jsonWithCors(req, { valid: false, error: "Incorrect Admin PIN. Try again." }, { status: 401 });
     }
 
     attemptMap.delete(key);
-    return NextResponse.json({ valid: true });
+    return jsonWithCors(req, { valid: true });
   } catch (err: any) {
-    return NextResponse.json({ valid: false, error: err?.message || "Verification failed" }, { status: 500 });
+    return jsonWithCors(req, { valid: false, error: err?.message || "Verification failed" }, { status: 500 });
   }
 }
 
@@ -86,7 +91,7 @@ export async function PUT(req: NextRequest) {
     const restaurantId = String(body?.restaurantId || "").trim();
     const pin = String(body?.pin || "").trim();
     if (!restaurantId || !/^\d{4}$/.test(pin)) {
-      return NextResponse.json({ error: "Admin PIN must be 4 digits." }, { status: 400 });
+      return jsonWithCors(req, { error: "Admin PIN must be 4 digits." }, { status: 400 });
     }
 
     const supabase = await createClient();
@@ -102,10 +107,10 @@ export async function PUT(req: NextRequest) {
       },
     });
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
+      return jsonWithCors(req, { error: error.message }, { status: 500 });
     }
-    return NextResponse.json({ ok: true });
+    return jsonWithCors(req, { ok: true });
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message || "Failed to save PIN" }, { status: 500 });
+    return jsonWithCors(req, { error: err?.message || "Failed to save PIN" }, { status: 500 });
   }
 }

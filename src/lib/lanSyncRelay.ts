@@ -8,6 +8,27 @@
 
 const LAN_HUB_URL_KEY = "tabletapy_lan_hub_url";
 const LAN_CHANNEL_NAME = "tabletapy_lan_orders_v1";
+const EMBEDDED_LAN_HUB_PORT = 3942;
+
+function isTauriDesktop(): boolean {
+  return typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__);
+}
+
+export async function getTauriLanHubInfo(): Promise<{
+  ok: boolean;
+  port: number;
+  lanIp: string;
+  url: string;
+} | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const raw = await invoke<string>("get_lan_hub_info");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
 
 export function getLanHubUrl(): string {
   if (typeof window === "undefined") return "";
@@ -35,6 +56,10 @@ function getEndpoint(path: string): string | null {
   const custom = getLanHubUrl();
   if (custom && /^https?:\/\//i.test(custom)) {
     return `${custom}${path}`;
+  }
+  // When running inside TableTapy Windows Tauri Desktop, use the embedded Rust LAN Hub directly
+  if (isTauriDesktop()) {
+    return `http://127.0.0.1:${EMBEDDED_LAN_HUB_PORT}${path}`;
   }
   const host = window.location.hostname;
   const isLocalHost =
