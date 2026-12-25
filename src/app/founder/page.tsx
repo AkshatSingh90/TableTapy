@@ -53,7 +53,14 @@ export default function FounderConsolePage() {
   // FamApp SaaS Billing Links State
   const [selectedPlanByRest, setSelectedPlanByRest] = useState<Record<string, string>>({});
   const [creatingLinkFor, setCreatingLinkFor] = useState<string | null>(null);
-  const [lastCreatedLink, setLastCreatedLink] = useState<{ restaurantName: string; url: string; amount: number } | null>(null);
+  const [lastCreatedLink, setLastCreatedLink] = useState<{
+    restaurantId: string;
+    restaurantName: string;
+    url: string;
+    amount: number;
+  } | null>(null);
+  const [quickLinkRestId, setQuickLinkRestId] = useState<string>("");
+  const [quickLinkPlanId, setQuickLinkPlanId] = useState<string>("test_1");
   const [copiedToken, setCopiedToken] = useState<string>("");
   const [billingLoading, setBillingLoading] = useState(false);
   const [billingSyncing, setBillingSyncing] = useState(false);
@@ -65,7 +72,7 @@ export default function FounderConsolePage() {
 
   const showBanner = (msg: string) => {
     setBannerMsg(msg);
-    setTimeout(() => setBannerMsg(null), 4500);
+    setTimeout(() => setBannerMsg(null), 8500);
   };
 
   const loadConsoleData = async () => {
@@ -149,9 +156,10 @@ export default function FounderConsolePage() {
     }
   };
 
-  const handleGeneratePayLink = async (rest: any) => {
-    const planId = selectedPlanByRest[rest.id] || "test_1";
+  const handleGeneratePayLink = async (rest: any, overridePlanId?: string) => {
+    const planId = overridePlanId || selectedPlanByRest[rest.id] || "test_1";
     setCreatingLinkFor(rest.id);
+    setBillingErr(null);
     try {
       const res = await fetch("/api/billing/links", {
         method: "POST",
@@ -160,21 +168,26 @@ export default function FounderConsolePage() {
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok || !json?.payPath) {
-        showBanner(json?.error || "Could not create payment link.");
+        const errMsg = json?.error || `Could not create payment link (HTTP ${res.status}).`;
+        setBillingErr(errMsg);
+        showBanner(`Error: ${errMsg}`);
         return;
       }
       const origin = typeof window !== "undefined" ? window.location.origin : "https://tabletapy.online";
       const fullUrl = `${origin}${json.payPath}`;
-      navigator.clipboard?.writeText(fullUrl);
+      navigator.clipboard?.writeText(fullUrl)?.catch?.(() => {});
       setLastCreatedLink({
+        restaurantId: rest.id,
         restaurantName: rest.name,
         url: fullUrl,
         amount: Number(json.link?.amount || 0),
       });
-      showBanner(`Payment link copied for ${rest.name} (₹${json.link?.amount}).`);
+      showBanner(`Payment link ready for ${rest.name} (₹${json.link?.amount}).`);
       void loadBillingData(false);
     } catch (err: any) {
-      showBanner(err?.message || "Failed generating payment link.");
+      const errMsg = err?.message || "Failed generating payment link.";
+      setBillingErr(errMsg);
+      showBanner(`Error: ${errMsg}`);
     } finally {
       setCreatingLinkFor(null);
     }
@@ -587,6 +600,27 @@ export default function FounderConsolePage() {
                       {gate.isLocked && gate.reason && (
                         <p className="text-[12px] text-rose-600 font-medium">{gate.reason}</p>
                       )}
+
+                      {lastCreatedLink && lastCreatedLink.restaurantId === rest.id && (
+                        <div className="mt-2 inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11.5px] text-emerald-950">
+                          <span className="font-semibold">₹{lastCreatedLink.amount} link ready:</span>
+                          <a
+                            href={lastCreatedLink.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-mono underline text-emerald-800 truncate max-w-[220px]"
+                          >
+                            {lastCreatedLink.url}
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard?.writeText(lastCreatedLink.url)?.catch?.(() => {})}
+                            className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold text-emerald-900 cursor-pointer"
+                          >
+                            Copy
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 flex-wrap">
@@ -762,6 +796,56 @@ export default function FounderConsolePage() {
           </div>
         ) : (
           <div className="space-y-5">
+            <div className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 space-y-3">
+              <div>
+                <h2 className="text-[15px] font-bold text-zinc-950">Generate New Payment Link</h2>
+                <p className="text-[12px] text-zinc-500 mt-0.5">
+                  Pick a restaurant and plan to create a hosted FamApp UPI checkout URL.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <select
+                  value={quickLinkRestId || restaurants[0]?.id || ""}
+                  onChange={(e) => setQuickLinkRestId(e.target.value)}
+                  className="flex-1 px-3 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-[13px] font-semibold text-zinc-800 outline-none"
+                >
+                  {restaurants.length === 0 ? (
+                    <option value="">No restaurants found</option>
+                  ) : (
+                    restaurants.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.slug}.tabletapy.online)
+                      </option>
+                    ))
+                  )}
+                </select>
+                <select
+                  value={quickLinkPlanId}
+                  onChange={(e) => setQuickLinkPlanId(e.target.value)}
+                  className="px-3 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-[13px] font-semibold text-zinc-800 outline-none"
+                >
+                  {BILLING_PLAN_LIST.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} · ₹{p.amount}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!restaurants.length || creatingLinkFor !== null}
+                  onClick={() => {
+                    const targetId = quickLinkRestId || restaurants[0]?.id;
+                    const targetRest = restaurants.find((r) => r.id === targetId);
+                    if (targetRest) void handleGeneratePayLink(targetRest, quickLinkPlanId);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {creatingLinkFor ? <Loader2 size={14} className="animate-spin" /> : <CreditCard size={14} />}
+                  <span>Generate Link</span>
+                </button>
+              </div>
+            </div>
+
             <div className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="text-[15px] font-bold text-zinc-950">FamApp Hosted Payment Links &amp; Gmail Sync</h2>
@@ -931,6 +1015,19 @@ export default function FounderConsolePage() {
           </div>
         )}
       </div>
+
+      {bannerMsg && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,34rem)] px-4 py-3 rounded-2xl bg-zinc-950 text-white text-[13px] font-medium flex items-center justify-between gap-3 shadow-2xl border border-zinc-800">
+          <span className="truncate">{bannerMsg}</span>
+          <button
+            type="button"
+            onClick={() => setBannerMsg(null)}
+            className="text-zinc-400 hover:text-white text-xs shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
     </div>
   );
 }
