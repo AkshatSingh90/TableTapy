@@ -23,25 +23,34 @@ export async function GET(req: NextRequest) {
       await expireOverduePaymentOrders(admin);
     }
 
-    const [{ data: links }, { data: orders }, { data: transactions }, { data: stateRow }] =
-      await Promise.all([
-        admin
-          .from("payment_links")
-          .select("*, restaurants(name, slug)")
-          .order("created_at", { ascending: false })
-          .limit(50),
-        admin
-          .from("payment_orders")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .limit(50),
-        admin
-          .from("payment_transactions")
-          .select("*")
-          .order("received_at", { ascending: false })
-          .limit(30),
-        admin.from("gateway_state").select("*").eq("id", 1).maybeSingle(),
-      ]);
+    const [
+      { data: links, error: linksErr },
+      { data: orders, error: ordersErr },
+      { data: transactions, error: txErr },
+      { data: stateRow, error: stateErr },
+    ] = await Promise.all([
+      admin
+        .from("payment_links")
+        .select("*, restaurants(name, slug)")
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("payment_orders")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("payment_transactions")
+        .select("*")
+        .order("received_at", { ascending: false })
+        .limit(30),
+      admin.from("gateway_state").select("*").eq("id", 1).maybeSingle(),
+    ]);
+
+    const firstErr = linksErr || ordersErr || txErr || stateErr;
+    if (firstErr) {
+      throw new Error(firstErr.message);
+    }
 
     return NextResponse.json({
       ok: true,
@@ -78,14 +87,18 @@ export async function POST(req: NextRequest) {
     }
 
     const admin = getSupabaseAdmin();
-    const { data: rest } = await admin
+    const { data: rest, error: restErr } = await admin
       .from("restaurants")
       .select("id, name, slug")
       .eq("id", restaurantId)
       .maybeSingle();
 
+    if (restErr) {
+      throw new Error(restErr.message);
+    }
+
     if (!rest) {
-      return NextResponse.json({ ok: false, error: "Restaurant not found." }, { status: 404 });
+      return NextResponse.json({ ok: false, error: `Restaurant not found (${restaurantId}).` }, { status: 404 });
     }
 
     const plan = resolveBillingPlan(planId, customAmount, customLabel, customDays);

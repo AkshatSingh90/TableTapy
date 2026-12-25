@@ -22,12 +22,13 @@ export async function POST(req: NextRequest) {
     const admin = getSupabaseAdmin();
 
     if (linkId) {
-      const { data: link } = await admin
+      const { data: link, error: linkErr } = await admin
         .from("payment_links")
         .select("*")
         .eq("id", linkId)
         .maybeSingle();
 
+      if (linkErr) throw new Error(linkErr.message);
       if (!link) {
         return NextResponse.json({ ok: false, error: "Payment link not found." }, { status: 404 });
       }

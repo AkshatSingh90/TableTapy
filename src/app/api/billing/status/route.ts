@@ -19,12 +19,13 @@ export async function GET(req: NextRequest) {
 
     let targetOrderId = orderId;
     if (!targetOrderId && token) {
-      const { data: linkRow } = await admin
+      const { data: linkRow, error: linkErr } = await admin
         .from("payment_links")
         .select("id, paid_order_id")
         .eq("token", token)
         .maybeSingle();
 
+      if (linkErr) throw new Error(linkErr.message);
       if (!linkRow) {
         return NextResponse.json({ ok: false, error: "Payment link not found." }, { status: 404 });
       }
@@ -45,12 +46,13 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ ok: false, error: "No checkout session found yet." }, { status: 404 });
     }
 
-    const { data: initialOrder } = await admin
+    const { data: initialOrder, error: initErr } = await admin
       .from("payment_orders")
       .select("*, payment_links(token, plan_label, duration_days, status), restaurants(name, slug)")
       .eq("order_id", targetOrderId)
       .maybeSingle();
 
+    if (initErr) throw new Error(initErr.message);
     if (!initialOrder) {
       return NextResponse.json({ ok: false, error: "Payment order not found." }, { status: 404 });
     }

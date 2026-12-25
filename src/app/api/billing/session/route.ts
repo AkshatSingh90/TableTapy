@@ -22,11 +22,15 @@ export async function POST(req: NextRequest) {
     const upiId = (process.env.FAMAPP_UPI_ID || "9380985390@fam").trim();
     const admin = getSupabaseAdmin();
 
-    const { data: link } = await admin
+    const { data: link, error: linkErr } = await admin
       .from("payment_links")
       .select("*, restaurants(id, name, slug, account_status, subscription_plan)")
       .eq("token", token)
       .maybeSingle();
+
+    if (linkErr) {
+      throw new Error(linkErr.message);
+    }
 
     if (!link) {
       return NextResponse.json({ ok: false, error: "Invalid or unknown payment link." }, { status: 404 });
