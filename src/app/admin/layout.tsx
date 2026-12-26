@@ -7,6 +7,8 @@ import { createClient } from "@/utils/supabase/client";
 import { evaluateRestaurantAccount, isFounderEmail, AccountGateInfo } from "@/utils/accountGate";
 import { resolveOwnerSessionAndRestaurant, loadOwnerRestaurants, switchActiveOutlet, createBranchOutlet } from "@/utils/adminConfig";
 import { AccountLockedScreen } from "@/components/AccountLockedScreen";
+import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
+import { extractLiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
   BarChart3,
   Boxes,
@@ -171,16 +173,26 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     router.refresh();
   };
 
+  const liveBillingPopup = extractLiveBillingPopup(restaurant, "ADMIN");
+
   if (accountGate?.isLocked) {
     return (
-      <AccountLockedScreen
-        restaurantId={restaurant?.id}
-        restaurantName={restaurant?.name}
-        gate={accountGate}
-        onSignOut={handleSignOut}
-        isFounder={isFounderEmail(userEmail)}
-        contextLabel="Owner Admin Portal"
-      />
+      <>
+        <AccountLockedScreen
+          restaurantId={restaurant?.id}
+          restaurantName={restaurant?.name}
+          gate={accountGate}
+          onSignOut={handleSignOut}
+          isFounder={isFounderEmail(userEmail)}
+          contextLabel="Owner Admin Portal"
+        />
+        <LiveBillingQrModal
+          surface="ADMIN"
+          restaurantId={restaurant?.id}
+          restaurantName={restaurant?.name}
+          popup={liveBillingPopup}
+        />
+      </>
     );
   }
 
@@ -792,6 +804,13 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           </div>
         </div>
       )}
+
+      <LiveBillingQrModal
+        surface="ADMIN"
+        restaurantId={restaurant?.id}
+        restaurantName={restaurant?.name}
+        popup={liveBillingPopup}
+      />
     </div>
   );
 }

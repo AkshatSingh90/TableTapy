@@ -33,15 +33,21 @@ export function isDesktopAppRuntime(): boolean {
   return false;
 }
 
+export function normalizeAppPathname(pathname?: string | null): string {
+  if (!pathname) return "/";
+  return pathname.replace(/\/+$/, "") || "/";
+}
+
 /**
  * Routes that belong exclusively to the public marketing website or Owner Web Admin
  * and must never be shown inside the Desktop POS App.
  */
 export function isWebsiteOnlyPath(pathname: string): boolean {
   if (!pathname) return false;
-  if (WEBSITE_ONLY_EXACT_PATHS.has(pathname)) return true;
+  const clean = normalizeAppPathname(pathname);
+  if (WEBSITE_ONLY_EXACT_PATHS.has(clean)) return true;
   return WEBSITE_ONLY_PREFIXES.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+    (prefix) => clean === prefix || clean.startsWith(`${prefix}/`)
   );
 }
 

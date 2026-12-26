@@ -7,6 +7,7 @@ import { createClient } from "@/utils/supabase/client";
 import { evaluateRestaurantAccount, isFounderEmail } from "@/utils/accountGate";
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
 import { BILLING_PLAN_LIST } from "@/lib/billingPlans";
+import { BillingPopupTarget, extractLiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -29,6 +30,10 @@ import {
   Copy,
   Check,
   XCircle,
+  QrCode,
+  Monitor,
+  Sparkles,
+  X,
 } from "lucide-react";
 
 export default function FounderConsolePage() {
@@ -61,6 +66,12 @@ export default function FounderConsolePage() {
   } | null>(null);
   const [quickLinkRestId, setQuickLinkRestId] = useState<string>("");
   const [quickLinkPlanId, setQuickLinkPlanId] = useState<string>("test_1");
+  const [quickPushTarget, setQuickPushTarget] = useState<BillingPopupTarget>("ADMIN");
+  const [qrModalRest, setQrModalRest] = useState<any | null>(null);
+  const [qrModalPlanId, setQrModalPlanId] = useState<string>("test_1");
+  const [qrModalTarget, setQrModalTarget] = useState<BillingPopupTarget>("ADMIN");
+  const [pushingQr, setPushingQr] = useState(false);
+  const [hidingQrFor, setHidingQrFor] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState<string>("");
   const [billingLoading, setBillingLoading] = useState(false);
   const [billingSyncing, setBillingSyncing] = useState(false);
@@ -190,6 +201,91 @@ export default function FounderConsolePage() {
       showBanner(`Error: ${errMsg}`);
     } finally {
       setCreatingLinkFor(null);
+    }
+  };
+
+  const handlePushQrLive = async (rest: any, planId: string, target: BillingPopupTarget) => {
+    setPushingQr(true);
+    setBillingErr(null);
+    try {
+      const res = await fetch("/api/billing/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          restaurantId: rest.id,
+          planId,
+          target,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok || !json?.popup) {
+        const errMsg = json?.error || `Could not push QR (HTTP ${res.status}).`;
+        setBillingErr(errMsg);
+        showBanner(`Error: ${errMsg}`);
+        return;
+      }
+
+      // Update local restaurant cache so Founder shows "Live QR active" badge immediately
+      setRestaurants((prev) =>
+        prev.map((r) => {
+          if (r.id !== rest.id) return r;
+          let bg: Record<string, any> = {};
+          try {
+            bg = typeof r.bg_image === "string" ? JSON.parse(r.bg_image) : r.bg_image || {};
+          } catch {
+            bg = {};
+          }
+          return {
+            ...r,
+            bg_image: JSON.stringify({ ...bg, liveBillingPopup: json.popup }),
+          };
+        })
+      );
+
+      const targetLabel = target === "BOTH" ? "Admin & POS" : target;
+      showBanner(`Live ₹${json.popup.amount.toFixed(2)} QR pushed to ${rest.name} (${targetLabel}) for 5 min!`);
+      setQrModalRest(null);
+      void loadBillingData(false);
+    } catch (err: any) {
+      const errMsg = err?.message || "Failed pushing live QR.";
+      setBillingErr(errMsg);
+      showBanner(`Error: ${errMsg}`);
+    } finally {
+      setPushingQr(false);
+    }
+  };
+
+  const handleHideLiveQr = async (rest: any) => {
+    setHidingQrFor(rest.id);
+    try {
+      const res = await fetch("/api/billing/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restaurantId: rest.id, action: "HIDE" }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        showBanner(json?.error || "Could not hide QR popup.");
+        return;
+      }
+      setRestaurants((prev) =>
+        prev.map((r) => {
+          if (r.id !== rest.id) return r;
+          let bg: Record<string, any> = {};
+          try {
+            bg = typeof r.bg_image === "string" ? JSON.parse(r.bg_image) : r.bg_image || {};
+          } catch {
+            bg = {};
+          }
+          return {
+            ...r,
+            bg_image: JSON.stringify({ ...bg, liveBillingPopup: null }),
+          };
+        })
+      );
+      showBanner(`Live QR hidden for ${rest.name}.`);
+    } finally {
+      setHidingQrFor(null);
     }
   };
 
@@ -563,6 +659,8 @@ export default function FounderConsolePage() {
               {filteredRestaurants.map((rest) => {
                 const { gate } = rest;
                 const isBusy = actionId === rest.id;
+                const livePopup =
+                  extractLiveBillingPopup(rest, "ADMIN") || extractLiveBillingPopup(rest, "POS");
                 return (
                   <div
                     key={rest.id}
@@ -583,6 +681,23 @@ export default function FounderConsolePage() {
                           {gate.status}
                           {gate.status === "TRIAL" && gate.daysLeft !== null ? ` · ${gate.daysLeft}d left` : ""}
                         </span>
+
+                        {livePopup && (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E46254]/10 text-[#C86256] border border-[#E46254]/30 text-[10.5px] font-bold">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
+                            <span>
+                              QR Live ({livePopup.target}) · ₹{livePopup.amount.toFixed(2)}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={hidingQrFor === rest.id}
+                              onClick={() => void handleHideLiveQr(rest)}
+                              className="ml-1 underline hover:text-zinc-900 cursor-pointer"
+                            >
+                              {hidingQrFor === rest.id ? "Hiding..." : "Hide"}
+                            </button>
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-3 text-[12px] text-zinc-500 flex-wrap">
@@ -640,17 +755,30 @@ export default function FounderConsolePage() {
                         </select>
                         <button
                           type="button"
+                          onClick={() => {
+                            setQrModalRest(rest);
+                            setQrModalPlanId(selectedPlanByRest[rest.id] || "test_1");
+                            setQrModalTarget("ADMIN");
+                          }}
+                          className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                          title="Push live 5-min payment QR popup to Admin, POS, or Both"
+                        >
+                          <QrCode size={13} />
+                          <span>Show QR</span>
+                        </button>
+                        <button
+                          type="button"
                           disabled={creatingLinkFor === rest.id}
                           onClick={() => handleGeneratePayLink(rest)}
-                          className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          title="Generate hosted FamApp payment link"
+                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title="Copy shareable hosted link (/pay/...)"
                         >
                           {creatingLinkFor === rest.id ? (
                             <Loader2 size={13} className="animate-spin" />
                           ) : (
                             <CreditCard size={13} />
                           )}
-                          <span>Pay Link</span>
+                          <span>Link</span>
                         </button>
                       </div>
 
@@ -798,12 +926,12 @@ export default function FounderConsolePage() {
           <div className="space-y-5">
             <div className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 space-y-3">
               <div>
-                <h2 className="text-[15px] font-bold text-zinc-950">Generate New Payment Link</h2>
+                <h2 className="text-[15px] font-bold text-zinc-950">Push Live QR or Generate Link</h2>
                 <p className="text-[12px] text-zinc-500 mt-0.5">
-                  Pick a restaurant and plan to create a hosted FamApp UPI checkout URL.
+                  Pop up a 5-minute payment QR directly on the owner&apos;s Admin/POS screen in real time, or generate a link.
                 </p>
               </div>
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-2.5">
                 <select
                   value={quickLinkRestId || restaurants[0]?.id || ""}
                   onChange={(e) => setQuickLinkRestId(e.target.value)}
@@ -830,6 +958,35 @@ export default function FounderConsolePage() {
                     </option>
                   ))}
                 </select>
+                <div className="inline-flex items-center p-1 rounded-xl bg-zinc-100 border border-zinc-200 shrink-0">
+                  {(["ADMIN", "POS", "BOTH"] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setQuickPushTarget(t)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer transition-colors ${
+                        quickPushTarget === t
+                          ? "bg-white text-zinc-950 shadow-2xs"
+                          : "text-zinc-500 hover:text-zinc-800"
+                      }`}
+                    >
+                      {t === "ADMIN" ? "Admin" : t === "POS" ? "POS" : "Both"}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={!restaurants.length || pushingQr}
+                  onClick={() => {
+                    const targetId = quickLinkRestId || restaurants[0]?.id;
+                    const targetRest = restaurants.find((r) => r.id === targetId);
+                    if (targetRest) void handlePushQrLive(targetRest, quickLinkPlanId, quickPushTarget);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {pushingQr ? <Loader2 size={14} className="animate-spin" /> : <QrCode size={14} />}
+                  <span>Push QR Live</span>
+                </button>
                 <button
                   type="button"
                   disabled={!restaurants.length || creatingLinkFor !== null}
@@ -838,10 +995,10 @@ export default function FounderConsolePage() {
                     const targetRest = restaurants.find((r) => r.id === targetId);
                     if (targetRest) void handleGeneratePayLink(targetRest, quickLinkPlanId);
                   }}
-                  className="px-4 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {creatingLinkFor ? <Loader2 size={14} className="animate-spin" /> : <CreditCard size={14} />}
-                  <span>Generate Link</span>
+                  <span>Copy Link</span>
                 </button>
               </div>
             </div>
@@ -1015,6 +1172,103 @@ export default function FounderConsolePage() {
           </div>
         )}
       </div>
+
+      {qrModalRest && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-zinc-200 shadow-2xl overflow-hidden text-zinc-900">
+            <div className="px-6 py-4 bg-[#FCFBFA] border-b border-zinc-100 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#C86256]">
+                  Live 5-Minute QR Popup
+                </p>
+                <h3 className="text-base font-bold text-zinc-950 truncate">{qrModalRest.name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQrModalRest(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              <div>
+                <label className="block text-xs font-bold text-zinc-700 mb-1.5">1. Select Plan</label>
+                <select
+                  value={qrModalPlanId}
+                  onChange={(e) => setQrModalPlanId(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-[#FCFBFA] text-[13px] font-semibold text-zinc-900 outline-none focus:border-[#E46254]"
+                >
+                  {BILLING_PLAN_LIST.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} · ₹{p.amount} ({p.durationDays} days)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-zinc-700 mb-2">
+                  2. Choose Where to Pop Up QR
+                </label>
+                <div className="grid grid-cols-3 gap-2.5">
+                  {[
+                    { id: "ADMIN" as const, label: "Admin", desc: "Owner Portal", icon: ShieldCheck },
+                    { id: "POS" as const, label: "POS App", desc: "Counter Screen", icon: Monitor },
+                    { id: "BOTH" as const, label: "Both", desc: "Admin + POS", icon: Sparkles },
+                  ].map((opt) => {
+                    const selected = qrModalTarget === opt.id;
+                    const Icon = opt.icon;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setQrModalTarget(opt.id)}
+                        className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                          selected
+                            ? "border-[#E46254] bg-[#E46254]/[0.07] ring-2 ring-[#E46254]/20"
+                            : "border-zinc-200 bg-white hover:bg-zinc-50"
+                        }`}
+                      >
+                        <Icon
+                          size={16}
+                          className={selected ? "text-[#E46254]" : "text-zinc-400"}
+                        />
+                        <p className="mt-2 text-xs font-bold text-zinc-950">{opt.label}</p>
+                        <p className="text-[10.5px] text-zinc-500 mt-0.5">{opt.desc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 px-3.5 py-2.5 text-[11.5px] text-zinc-600 leading-relaxed">
+                Pops up immediately on the selected screen(s) for <strong>5 minutes</strong>, listens for FamApp payment automatically, and removes the popup once verified.
+              </div>
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setQrModalRest(null)}
+                  className="px-4 py-2.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={pushingQr}
+                  onClick={() => void handlePushQrLive(qrModalRest, qrModalPlanId, qrModalTarget)}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {pushingQr ? <Loader2 size={14} className="animate-spin" /> : <QrCode size={14} />}
+                  <span>{pushingQr ? "Pushing Live..." : "Push QR Live (5 min)"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {bannerMsg && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,34rem)] px-4 py-3 rounded-2xl bg-zinc-950 text-white text-[13px] font-medium flex items-center justify-between gap-3 shadow-2xl border border-zinc-800">

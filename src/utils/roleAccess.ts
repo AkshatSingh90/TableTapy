@@ -1,5 +1,5 @@
 import { patchRestaurantBgConfig } from "@/utils/adminConfig";
-import { getCloudApiUrl } from "@/utils/appRuntime";
+import { getCloudApiUrl, normalizeAppPathname } from "@/utils/appRuntime";
 
 export type TerminalRole = "OWNER" | "MANAGER" | "CASHIER";
 
@@ -37,9 +37,10 @@ const ADMIN_PIN_PROTECTED_PREFIXES = [
  */
 export function isAdminPinProtectedPath(pathname: string): boolean {
   if (!pathname) return false;
-  if (ADMIN_PIN_PROTECTED_EXACT.has(pathname)) return true;
+  const clean = normalizeAppPathname(pathname);
+  if (ADMIN_PIN_PROTECTED_EXACT.has(clean)) return true;
   return ADMIN_PIN_PROTECTED_PREFIXES.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+    (prefix) => clean === prefix || clean.startsWith(`${prefix}/`)
   );
 }
 
@@ -236,13 +237,14 @@ export function setStoredTerminalRole(role: TerminalRole, restaurantId?: string 
 
 export function canRoleAccessPath(role: TerminalRole, pathname: string): boolean {
   if (role === "OWNER") return true;
+  const clean = normalizeAppPathname(pathname);
 
   if (role === "CASHIER") {
     return (
-      pathname.startsWith("/dashboard/pos") ||
-      pathname.startsWith("/dashboard/kds") ||
-      pathname.startsWith("/dashboard/orders") ||
-      pathname === "/dashboard/preview-header"
+      clean.startsWith("/dashboard/pos") ||
+      clean.startsWith("/dashboard/kds") ||
+      clean.startsWith("/dashboard/orders") ||
+      clean === "/dashboard/preview-header"
     );
   }
 
@@ -255,6 +257,6 @@ export function canRoleAccessPath(role: TerminalRole, pathname: string): boolean
     "/dashboard/staffs",
     "/dashboard/promotions",
   ];
-  if (pathname === "/dashboard") return false;
-  return !managerBlockedPrefixes.some((p) => pathname.startsWith(p));
+  if (clean === "/dashboard") return false;
+  return !managerBlockedPrefixes.some((p) => clean.startsWith(p));
 }

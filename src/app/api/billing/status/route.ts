@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import { expireOverduePaymentOrders, pollGmailOnce } from "@/lib/famappGateway";
+import { billingOptionsResponse, withBillingCors } from "@/lib/billingCors";
 
 export const runtime = "nodejs";
+
+export function OPTIONS(req: NextRequest) {
+  return billingOptionsResponse(req);
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -11,7 +16,10 @@ export async function GET(req: NextRequest) {
     const manual = req.nextUrl.searchParams.get("manual") === "1";
 
     if (!orderId && !token) {
-      return NextResponse.json({ ok: false, error: "Provide orderId or token." }, { status: 400 });
+      return withBillingCors(
+        NextResponse.json({ ok: false, error: "Provide orderId or token." }, { status: 400 }),
+        req
+      );
     }
 
     const admin = getSupabaseAdmin();
@@ -27,7 +35,10 @@ export async function GET(req: NextRequest) {
 
       if (linkErr) throw new Error(linkErr.message);
       if (!linkRow) {
-        return NextResponse.json({ ok: false, error: "Payment link not found." }, { status: 404 });
+        return withBillingCors(
+          NextResponse.json({ ok: false, error: "Payment link not found." }, { status: 404 }),
+          req
+        );
       }
       if (linkRow.paid_order_id) {
         targetOrderId = linkRow.paid_order_id;
@@ -43,7 +54,10 @@ export async function GET(req: NextRequest) {
     }
 
     if (!targetOrderId) {
-      return NextResponse.json({ ok: false, error: "No checkout session found yet." }, { status: 404 });
+      return withBillingCors(
+        NextResponse.json({ ok: false, error: "No checkout session found yet." }, { status: 404 }),
+        req
+      );
     }
 
     const { data: initialOrder, error: initErr } = await admin
@@ -54,7 +68,10 @@ export async function GET(req: NextRequest) {
 
     if (initErr) throw new Error(initErr.message);
     if (!initialOrder) {
-      return NextResponse.json({ ok: false, error: "Payment order not found." }, { status: 404 });
+      return withBillingCors(
+        NextResponse.json({ ok: false, error: "Payment order not found." }, { status: 404 }),
+        req
+      );
     }
 
     let pollResult = null;
@@ -78,29 +95,35 @@ export async function GET(req: NextRequest) {
       txInfo = txRow;
     }
 
-    return NextResponse.json({
-      ok: true,
-      orderId: freshOrder.order_id,
-      status: freshOrder.status,
-      paid: freshOrder.status === "PAID",
-      latePayment: Boolean(freshOrder.late_payment),
-      baseAmount: Number(freshOrder.base_amount),
-      amount: Number(freshOrder.amount),
-      expiresAt: freshOrder.expires_at,
-      paidAt: freshOrder.paid_at,
-      transactionId: freshOrder.transaction_id,
-      utr: txInfo?.utr || null,
-      famTxId: txInfo?.fam_tx_id || null,
-      sender: txInfo?.sender || null,
-      planLabel: freshOrder.payment_links?.plan_label || "TableTapy Subscription",
-      durationDays: Number(freshOrder.payment_links?.duration_days || 30),
-      restaurantName: freshOrder.restaurants?.name || "",
-      pollWarning: pollResult?.error || null,
-    });
+    return withBillingCors(
+      NextResponse.json({
+        ok: true,
+        orderId: freshOrder.order_id,
+        status: freshOrder.status,
+        paid: freshOrder.status === "PAID",
+        latePayment: Boolean(freshOrder.late_payment),
+        baseAmount: Number(freshOrder.base_amount),
+        amount: Number(freshOrder.amount),
+        expiresAt: freshOrder.expires_at,
+        paidAt: freshOrder.paid_at,
+        transactionId: freshOrder.transaction_id,
+        utr: txInfo?.utr || null,
+        famTxId: txInfo?.fam_tx_id || null,
+        sender: txInfo?.sender || null,
+        planLabel: freshOrder.payment_links?.plan_label || "TableTapy Subscription",
+        durationDays: Number(freshOrder.payment_links?.duration_days || 30),
+        restaurantName: freshOrder.restaurants?.name || "",
+        pollWarning: pollResult?.error || null,
+      }),
+      req
+    );
   } catch (err: any) {
-    return NextResponse.json(
-      { ok: false, error: err?.message || "Failed to verify payment status." },
-      { status: 500 }
+    return withBillingCors(
+      NextResponse.json(
+        { ok: false, error: err?.message || "Failed to verify payment status." },
+        { status: 500 }
+      ),
+      req
     );
   }
 }

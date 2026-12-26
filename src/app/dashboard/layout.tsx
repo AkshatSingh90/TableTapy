@@ -29,6 +29,8 @@ import { WaterBottleSetupModal } from "@/components/WaterBottleSetupModal";
 import { DashboardAlertBox } from "@/components/DashboardAlertBox";
 import { AdminPinGate } from "@/components/AdminPinGate";
 import { DesktopUpdaterPill } from "@/components/DesktopUpdaterPill";
+import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
+import { extractLiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
   ADMIN_PIN_UPDATED_EVENT,
   isAdminPinProtectedPath,
@@ -39,7 +41,7 @@ import {
 import { getCanonicalRestaurantId, LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { startPrintQueueAutoDrain, syncPrinterDevicesFromCloud } from "@/lib/thermalPrinterBridge";
-import { APP_DEFAULT_PATH, isDesktopAppRuntime } from "@/utils/appRuntime";
+import { APP_DEFAULT_PATH, isDesktopAppRuntime, normalizeAppPathname } from "@/utils/appRuntime";
 import {
   ActiveShiftSession,
   SHIFT_STATE_EVENT,
@@ -54,7 +56,7 @@ import {
 import { formatStockQty } from "@/utils/inventoryFormat";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const pathname = usePathname();
+  const pathname = normalizeAppPathname(usePathname());
   const router = useRouter();
   const supabase = createClient();
 
@@ -62,6 +64,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [businessType, setBusinessType] = useState("RESTAURANT");
   const [hasRestaurant, setHasRestaurant] = useState<boolean | null>(null);
   const [dashboardRestaurantId, setDashboardRestaurantId] = useState<string>("");
+  const [posRestaurantRow, setPosRestaurantRow] = useState<any>(null);
   const [posMode, setPosMode] = useState<"DINE_IN" | "TAKEAWAY">("DINE_IN");
   const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
   const [adminUnlocked, setAdminUnlocked] = useState(false);
@@ -310,17 +313,51 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         try {
           const { data } = await supabase
             .from("restaurants")
-            .select("business_type")
+            .select("id, name, business_type, account_status, subscription_plan, trial_ends_at, blocked_reason, bg_image")
             .eq("id", restId)
             .single();
-          if (data?.business_type) {
-            setBusinessType(data.business_type);
+          if (data) {
+            setPosRestaurantRow(data);
+            if (data.business_type) {
+              setBusinessType(data.business_type);
+            }
           }
         } catch {}
       }
     };
     fetchUserRestaurant();
   }, []);
+
+  // Realtime listener for live Founder billing QR prompts & account status updates on POS
+  useEffect(() => {
+    if (!dashboardRestaurantId) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+
+    const channel = supabase
+      .channel(`pos_restaurant_billing_${dashboardRestaurantId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "restaurants",
+          filter: `id=eq.${dashboardRestaurantId}`,
+        },
+        (payload: any) => {
+          if (payload?.new) {
+            setPosRestaurantRow(payload.new);
+            if (payload.new.business_type) {
+              setBusinessType(payload.new.business_type);
+            }
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [dashboardRestaurantId]);
 
   // Global Low-Stock Watcher (Persistent across all pages until user clicks X or restocks)
   useEffect(() => {
@@ -918,6 +955,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
       {/* Unified Bottom-Right Alert / Toast Box */}
       <DashboardAlertBox />
+
+      {/* Realtime Founder-Triggered Live QR Billing Modal */}
+      <LiveBillingQrModal
+        surface="POS"
+        restaurantId={dashboardRestaurantId}
+        restaurantName={posRestaurantRow?.name}
+        popup={extractLiveBillingPopup(posRestaurantRow, "POS")}
+      />
     </div>
   );
 }

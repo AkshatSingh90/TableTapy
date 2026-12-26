@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireFounderAuth } from "@/lib/billingAuth";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
+import { setRestaurantLiveBillingPopup } from "@/lib/famappGateway";
 
 export const runtime = "nodejs";
 
@@ -43,15 +44,20 @@ export async function POST(req: NextRequest) {
         .eq("payment_link_id", linkId)
         .eq("status", "PENDING");
 
+      if (link.restaurant_id) {
+        await setRestaurantLiveBillingPopup(admin, link.restaurant_id, null).catch(() => {});
+      }
+
       return NextResponse.json({ ok: true, linkId, status: "CANCELLED" });
     }
 
-    const { data: order } = await admin
+    const { data: order, error: orderErr } = await admin
       .from("payment_orders")
       .select("*")
       .eq("order_id", orderId)
       .maybeSingle();
 
+    if (orderErr) throw new Error(orderErr.message);
     if (!order) {
       return NextResponse.json({ ok: false, error: "Payment order not found." }, { status: 404 });
     }
@@ -60,6 +66,9 @@ export async function POST(req: NextRequest) {
     }
 
     await admin.from("payment_orders").update({ status: "CANCELLED" }).eq("order_id", orderId);
+    if (order.restaurant_id) {
+      await setRestaurantLiveBillingPopup(admin, order.restaurant_id, null).catch(() => {});
+    }
     return NextResponse.json({ ok: true, orderId, status: "CANCELLED" });
   } catch (err: any) {
     return NextResponse.json(

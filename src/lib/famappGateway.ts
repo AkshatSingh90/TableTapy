@@ -1,15 +1,20 @@
 import crypto from "node:crypto";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import {
+  allocateUniquePaiseAmount,
+  buildFamAppUpiLinks,
   isAllowedFamSender,
   parseFamAppCreditEmail,
   ParsedFamAppCredit,
   stripEmailHtml,
 } from "@/lib/famappParser";
+import type { LiveBillingPopup } from "@/lib/liveBillingPopup";
 
 const POLL_THROTTLE_MS = 4000;
 const MANUAL_POLL_THROTTLE_MS = 1800;
 const LATE_RECOVERY_WINDOW_MS = 30 * 60 * 1000;
+export const BILLING_SESSION_EXPIRY_MINUTES = 5;
+export const BILLING_LATE_WINDOW_MINUTES = 35;
 
 interface GmailMessagePart {
   mimeType?: string;
@@ -104,6 +109,136 @@ export async function expireOverduePaymentOrders(admin = getSupabaseAdmin()): Pr
     .lt("expires_at", nowIso);
 }
 
+function parseBgJson(raw: any): Record<string, any> {
+  if (!raw) return {};
+  try {
+    return typeof raw === "string" ? JSON.parse(raw) : raw || {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Stores or clears `liveBillingPopup` inside `restaurants.bg_image` so Supabase
+ * Realtime immediately pushes/hides the QR popup on Admin and/or POS screens.
+ */
+export async function setRestaurantLiveBillingPopup(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  restaurantId: string,
+  popup: LiveBillingPopup | null
+): Promise<void> {
+  const { data: restRow, error: readErr } = await admin
+    .from("restaurants")
+    .select("id, bg_image")
+    .eq("id", restaurantId)
+    .maybeSingle();
+
+  if (readErr) throw new Error(readErr.message);
+  if (!restRow) throw new Error("Restaurant not found.");
+
+  const parsedBg = parseBgJson(restRow.bg_image);
+  const nextBg = {
+    ...parsedBg,
+    liveBillingPopup: popup,
+  };
+
+  const { error: updErr } = await admin
+    .from("restaurants")
+    .update({ bg_image: JSON.stringify(nextBg) })
+    .eq("id", restaurantId);
+
+  if (updErr) throw new Error(updErr.message);
+}
+
+/**
+ * Reuses an unexpired PENDING checkout order for `link`, or creates a new 5-minute
+ * `FAM_XXXXXXXX` order with a collision-free unique paise amount.
+ */
+export async function createOrReusePendingOrderForLink(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  link: any,
+  opts?: { upiId?: string; forceNew?: boolean }
+): Promise<{ order: any; upiLink: string; gpayLink: string; upiId: string }> {
+  const upiId = (opts?.upiId || process.env.FAMAPP_UPI_ID || "8073459074@fam").trim();
+  await expireOverduePaymentOrders(admin);
+  const nowIso = new Date().toISOString();
+
+  if (!opts?.forceNew) {
+    const { data: existingPending } = await admin
+      .from("payment_orders")
+      .select("*")
+      .eq("payment_link_id", link.id)
+      .eq("status", "PENDING")
+      .gt("expires_at", nowIso)
+      .order("created_at", { ascending: false })
+      .limit(1);
+
+    if (existingPending && existingPending.length > 0) {
+      const order = existingPending[0];
+      const links = buildFamAppUpiLinks({
+        upiId,
+        merchantName: "Tabletapy",
+        amount: Number(order.amount),
+        orderId: order.order_id,
+      });
+      return {
+        order,
+        upiLink: links.upiLink,
+        gpayLink: links.gpayLink,
+        upiId,
+      };
+    }
+  }
+
+  const recentCutoffIso = new Date(Date.now() - BILLING_LATE_WINDOW_MINUTES * 60 * 1000).toISOString();
+  const { data: occupiedRows } = await admin
+    .from("payment_orders")
+    .select("amount_paise, status, expires_at")
+    .or(`status.eq.PENDING,and(status.eq.EXPIRED,expires_at.gte.${recentCutoffIso})`);
+
+  const occupiedSet = new Set<number>(
+    (occupiedRows || []).map((r: any) => Number(r.amount_paise)).filter((n) => Number.isFinite(n))
+  );
+
+  const { amount, amountPaise } = allocateUniquePaiseAmount(Number(link.amount), occupiedSet);
+  const orderId = `FAM_${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+  const expiresAt = new Date(Date.now() + BILLING_SESSION_EXPIRY_MINUTES * 60 * 1000).toISOString();
+  const { upiLink, gpayLink } = buildFamAppUpiLinks({
+    upiId,
+    merchantName: "Tabletapy",
+    amount,
+    orderId,
+  });
+
+  const { data: createdOrder, error: orderErr } = await admin
+    .from("payment_orders")
+    .insert({
+      order_id: orderId,
+      payment_link_id: link.id,
+      restaurant_id: link.restaurant_id,
+      base_amount: Number(link.amount),
+      amount,
+      amount_paise: amountPaise,
+      status: "PENDING",
+      late_payment: false,
+      upi_link: upiLink,
+      expires_at: expiresAt,
+    })
+    .select("*")
+    .single();
+
+  if (orderErr) {
+    throw new Error(orderErr.message);
+  }
+
+  return {
+    order: createdOrder,
+    upiLink,
+    gpayLink,
+    upiId,
+  };
+}
+
 async function activateRestaurantSubscription(
   admin: ReturnType<typeof getSupabaseAdmin>,
   restaurantId: string,
@@ -119,18 +254,11 @@ async function activateRestaurantSubscription(
     .eq("id", restaurantId)
     .maybeSingle();
 
-  let parsedBg: Record<string, any> = {};
-  if (restRow?.bg_image) {
-    try {
-      parsedBg =
-        typeof restRow.bg_image === "string" ? JSON.parse(restRow.bg_image) : restRow.bg_image || {};
-    } catch {
-      parsedBg = {};
-    }
-  }
+  const parsedBg = parseBgJson(restRow?.bg_image);
 
   const nextBg = {
     ...parsedBg,
+    liveBillingPopup: null,
     saasAccount: {
       ...(parsedBg.saasAccount || {}),
       status: "ACTIVE",

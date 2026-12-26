@@ -5,6 +5,7 @@ import {
   isAllowedFamSender,
   parseFamAppCreditEmail,
 } from "@/lib/famappParser";
+import { buildPlainUpiQrValue, extractLiveBillingPopup } from "@/lib/liveBillingPopup";
 
 describe("FamApp SaaS Billing Parser & Matching Helpers", () => {
   it("verifies official FamPay sender and rejects spoofed display names", () => {
@@ -50,15 +51,53 @@ describe("FamApp SaaS Billing Parser & Matching Helpers", () => {
     expect(alloc.amount).toBe(1.02);
 
     const links = buildFamAppUpiLinks({
-      upiId: "9380985390@fam",
+      upiId: "8073459074@fam",
       merchantName: "Tabletapy",
       amount: alloc.amount,
       orderId: "FAM_1234ABCD",
     });
     expect(links.upiLink).toContain("upi://pay?");
-    expect(links.upiLink).toContain("pa=9380985390%40fam");
+    expect(links.upiLink).toContain("pa=8073459074%40fam");
     expect(links.upiLink).toContain("am=1.02");
     expect(links.upiLink).toContain("tn=FAM_1234ABCD");
     expect(links.gpayLink).toContain("tez://upi/pay?");
+  });
+
+  it("extracts live billing popup only for matching target surface and valid recovery window", () => {
+    const future = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const past = new Date(Date.now() - 60 * 1000).toISOString();
+
+    const makeRow = (target: "ADMIN" | "POS" | "BOTH", recoveryUntil = future) => ({
+      bg_image: JSON.stringify({
+        liveBillingPopup: {
+          token: "tok123",
+          orderId: "FAM_ABCD1234",
+          planId: "test_1",
+          planLabel: "Test ₹1",
+          durationDays: 30,
+          baseAmount: 1,
+          amount: 1.01,
+          upiId: "8073459074@fam",
+          upiLink: "upi://pay?pa=8073459074%40fam&am=1.01",
+          plainQrValue: buildPlainUpiQrValue("8073459074@fam"),
+          target,
+          pushedAt: new Date().toISOString(),
+          expiresAt: future,
+          recoveryUntil,
+        },
+      }),
+    });
+
+    expect(extractLiveBillingPopup(makeRow("ADMIN"), "ADMIN")?.orderId).toBe("FAM_ABCD1234");
+    expect(extractLiveBillingPopup(makeRow("ADMIN"), "POS")).toBeNull();
+    expect(extractLiveBillingPopup(makeRow("POS"), "POS")?.orderId).toBe("FAM_ABCD1234");
+    expect(extractLiveBillingPopup(makeRow("POS"), "ADMIN")).toBeNull();
+    expect(extractLiveBillingPopup(makeRow("BOTH"), "ADMIN")).not.toBeNull();
+    expect(extractLiveBillingPopup(makeRow("BOTH"), "POS")).not.toBeNull();
+    expect(extractLiveBillingPopup(makeRow("BOTH", past), "ADMIN")).toBeNull();
+
+    const plainQr = buildPlainUpiQrValue("8073459074@fam");
+    expect(plainQr).toContain("pa=8073459074%40fam");
+    expect(plainQr).not.toContain("am=");
   });
 });

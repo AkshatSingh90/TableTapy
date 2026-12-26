@@ -22,18 +22,19 @@ interface AdminPinGateProps {
 }
 
 function resolvePageLabel(pathname: string): string {
-  if (pathname === "/dashboard") return "Admin Dashboard";
-  if (pathname.startsWith("/dashboard/reports")) return "Reports & Register Audit";
-  if (pathname.startsWith("/dashboard/invoices")) return "Invoices & Bills";
-  if (pathname.startsWith("/dashboard/menu")) return "Menu Availability & Pricing";
-  if (pathname.startsWith("/designer_app")) return "Menu Designer";
-  if (pathname.startsWith("/dashboard/inventory")) return "Inventory & Stock";
-  if (pathname.startsWith("/dashboard/customers")) return "Customers CRM";
-  if (pathname.startsWith("/dashboard/promotions")) return "Promotions & Loyalty";
-  if (pathname.startsWith("/dashboard/locations")) return "Tables & QRs";
-  if (pathname.startsWith("/dashboard/staffs")) return "Staff & Terminal PINs";
-  if (pathname.startsWith("/dashboard/settings")) return "Store Settings";
-  if (pathname.startsWith("/dashboard/studio")) return "Hardware Studio";
+  const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  if (clean === "/dashboard") return "Admin Dashboard";
+  if (clean.startsWith("/dashboard/reports")) return "Reports & Register Audit";
+  if (clean.startsWith("/dashboard/invoices")) return "Invoices & Bills";
+  if (clean.startsWith("/dashboard/menu")) return "Menu Availability & Pricing";
+  if (clean.startsWith("/designer_app")) return "Menu Designer";
+  if (clean.startsWith("/dashboard/inventory")) return "Inventory & Stock";
+  if (clean.startsWith("/dashboard/customers")) return "Customers CRM";
+  if (clean.startsWith("/dashboard/promotions")) return "Promotions & Loyalty";
+  if (clean.startsWith("/dashboard/locations")) return "Tables & QRs";
+  if (clean.startsWith("/dashboard/staffs")) return "Staff & Terminal PINs";
+  if (clean.startsWith("/dashboard/settings")) return "Store Settings";
+  if (clean.startsWith("/dashboard/studio")) return "Hardware Studio";
   return "Protected Admin Area";
 }
 

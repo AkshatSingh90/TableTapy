@@ -67,6 +67,7 @@ export default function HostedSubscriptionPayPage() {
   const [checkingManual, setCheckingManual] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string>("");
   const [copiedField, setCopiedField] = useState<string>("");
+  const [usePlainQr, setUsePlainQr] = useState(false);
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -404,44 +405,62 @@ export default function HostedSubscriptionPayPage() {
                     {session?.upiLink && (
                       <div className="flex flex-col items-center">
                         <div className="p-4 rounded-2xl bg-white border-2 border-zinc-100 shadow-xs">
-                          <QRCode value={session.upiLink} size={184} />
+                          <QRCode
+                            value={
+                              usePlainQr
+                                ? `upi://pay?pa=${encodeURIComponent(session.upiId || "8073459074@fam")}&pn=Tabletapy&cu=INR`
+                                : session.upiLink
+                            }
+                            size={184}
+                          />
                         </div>
-                        <div className="mt-3 flex items-center gap-2 text-[11px] text-zinc-500 font-mono">
-                          <span>Ref: {order?.order_id}</span>
-                          <span>·</span>
-                          <button
-                            type="button"
-                            onClick={() => handleCopy("upi", session.upiId || "9380985390@fam")}
-                            className="inline-flex items-center gap-1 text-zinc-700 hover:text-black font-semibold cursor-pointer"
-                          >
-                            <span>{session.upiId || "9380985390@fam"}</span>
-                            {copiedField === "upi" ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setUsePlainQr((v) => !v)}
+                          className="mt-2.5 text-[11px] font-semibold text-zinc-500 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
+                        >
+                          {usePlainQr
+                            ? "Using Plain UPI QR (enter amount manually) · Switch back"
+                            : "Scanner showing bank limit? Switch to Plain UPI QR"}
+                        </button>
                       </div>
                     )}
 
-                    {/* Direct Mobile UPI App Buttons */}
+                    {/* Copy UPI ID & Exact Amount (Zero-Block Fallback) */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {session?.gpayLink && (
-                        <a
-                          href={session.gpayLink}
-                          className="py-3 px-4 rounded-xl bg-zinc-900 hover:bg-black text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-xs"
-                        >
-                          <Smartphone size={14} />
-                          <span>Pay with GPay</span>
-                        </a>
-                      )}
-                      {session?.upiLink && (
-                        <a
-                          href={session.upiLink}
-                          className="py-3 px-4 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-xs"
-                        >
-                          <ExternalLink size={14} />
-                          <span>Pay with Any UPI</span>
-                        </a>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleCopy("upi", session?.upiId || "8073459074@fam")}
+                        className="py-2.5 px-3.5 rounded-xl bg-zinc-900 hover:bg-black text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-xs cursor-pointer"
+                      >
+                        {copiedField === "upi" ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+                        <span>{copiedField === "upi" ? "UPI ID Copied" : `Copy ${session?.upiId || "8073459074@fam"}`}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy("amount", payableAmount.toFixed(2))}
+                        className="py-2.5 px-3.5 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-xs cursor-pointer"
+                      >
+                        {copiedField === "amount" ? <Check size={14} /> : <Copy size={14} />}
+                        <span>{copiedField === "amount" ? "Amount Copied" : `Copy ₹${payableAmount.toFixed(2)}`}</span>
+                      </button>
                     </div>
+
+                    {/* Optional Mobile UPI App Trigger */}
+                    {session?.upiLink && (
+                      <div className="flex items-center justify-center gap-4 text-[11px] text-zinc-500">
+                        <a href={session.upiLink} className="inline-flex items-center gap-1 hover:text-zinc-900 underline underline-offset-2">
+                          <ExternalLink size={11} />
+                          <span>Open UPI App Directly</span>
+                        </a>
+                        {session?.gpayLink && (
+                          <a href={session.gpayLink} className="inline-flex items-center gap-1 hover:text-zinc-900 underline underline-offset-2">
+                            <Smartphone size={11} />
+                            <span>Try GPay</span>
+                          </a>
+                        )}
+                      </div>
+                    )}
 
                     {/* Required Verified Banking Name Note */}
                     <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 px-3.5 py-2.5 text-[11.5px] text-zinc-600 text-center">
