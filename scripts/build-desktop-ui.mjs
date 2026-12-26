@@ -30,30 +30,48 @@ const WEB_ONLY_PATHS = [
 const DESKTOP_ENTRY_PAGE = `"use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
-import { Loader2 } from "lucide-react";
 
 export default function DesktopRootRedirect() {
-  const router = useRouter();
-
   useEffect(() => {
+    let target = "/login/";
     try {
       const restId =
         localStorage.getItem("tabletapy_restaurant_id") ||
         localStorage.getItem("tabletapy_last_active_restaurant_id") ||
         "";
-      router.replace(restId ? "/dashboard/pos" : "/login");
-    } catch {
-      router.replace("/login");
-    }
-  }, [router]);
+      if (restId) target = "/dashboard/pos/";
+    } catch {}
+    window.location.replace(target);
+  }, []);
 
   return (
-    <main className="min-h-screen bg-[#FCFBFA] flex flex-col items-center justify-center gap-3 text-zinc-700">
-      <Loader2 size={24} className="animate-spin text-[#E46254]" />
-      <p className="text-xs font-semibold tracking-wide text-zinc-500">
+    <main
+      style={{
+        minHeight: "100vh",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: "12px",
+        backgroundColor: "#FCFBFA",
+        color: "#52525B",
+        fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+      }}
+    >
+      <div
+        style={{
+          width: "24px",
+          height: "24px",
+          borderRadius: "9999px",
+          border: "2.5px solid #E4E4E7",
+          borderTopColor: "#E46254",
+          animation: "ttspin 0.8s linear infinite",
+        }}
+      />
+      <p style={{ fontSize: "12px", fontWeight: 600, letterSpacing: "0.02em", margin: 0 }}>
         Launching TableTapy POS Terminal...
       </p>
+      <style>{"@keyframes ttspin { to { transform: rotate(360deg); } }"}</style>
     </main>
   );
 }

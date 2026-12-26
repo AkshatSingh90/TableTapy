@@ -5,6 +5,7 @@ import {
   isAllowedFamSender,
   parseFamAppCreditEmail,
 } from "@/lib/famappParser";
+import { isEmailValidForOrder } from "@/lib/famappGateway";
 import { buildPlainUpiQrValue, extractLiveBillingPopup } from "@/lib/liveBillingPopup";
 
 describe("FamApp SaaS Billing Parser & Matching Helpers", () => {
@@ -99,5 +100,35 @@ describe("FamApp SaaS Billing Parser & Matching Helpers", () => {
     const plainQr = buildPlainUpiQrValue("8073459074@fam");
     expect(plainQr).toContain("pa=8073459074%40fam");
     expect(plainQr).not.toContain("am=");
+  });
+
+  it("extracts sender name from real FamX emails, rejects Keeper Vault auto-save, and blocks old pre-order emails", () => {
+    const famXCredit = parseFamAppCreditEmail({
+      subject: "You received ₹1.0 in your FamX account",
+      body: "Hey Akshat Singh, You have successfully received ₹1.0 from Santino Rocio at 11:08 AM IST, 26 December 2026 with transaction id FMPIB7276635683. Your updated balance is ₹5.8. UTR: 228701116132.",
+    });
+    expect(famXCredit?.amountPaise).toBe(100);
+    expect(famXCredit?.sender).toBe("Santino Rocio");
+    expect(famXCredit?.utr).toBe("228701116132");
+
+    const keeperAutoSave = parseFamAppCreditEmail({
+      subject: "Keeper just saved ₹0.2 for you!",
+      body: "Hey Akshat Singh, As per your auto-save instructions, a transaction of amount ₹0.2 is added to your Keeper Vault at 11:16 AM IST with transaction id FMPIB7276679832.",
+    });
+    expect(keeperAutoSave).toBeNull();
+
+    // Order created at 12:25 PM cannot match an email received at 11:16 AM!
+    expect(
+      isEmailValidForOrder("2026-12-26T05:46:32.000Z", {
+        created_at: "2026-12-26T06:55:43.000Z",
+      })
+    ).toBe(false);
+
+    // Order created at 12:25:43 PM matches email received at 12:26:10 PM!
+    expect(
+      isEmailValidForOrder("2026-12-26T06:56:10.000Z", {
+        created_at: "2026-12-26T06:55:43.000Z",
+      })
+    ).toBe(true);
   });
 });

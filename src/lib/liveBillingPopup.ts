@@ -1,6 +1,10 @@
 export type BillingPopupTarget = "ADMIN" | "POS" | "BOTH";
 export type BillingPopupSurface = "ADMIN" | "POS";
 
+export function getBillingPopupTopic(restaurantId: string): string {
+  return `billing_popup_${restaurantId}`;
+}
+
 export interface LiveBillingPopup {
   token: string;
   orderId: string;
@@ -25,6 +29,34 @@ export function buildPlainUpiQrValue(upiId: string, merchantName = "Tabletapy"):
     cu: "INR",
   }).toString();
   return `upi://pay?${query}`;
+}
+
+export function buildLiveBillingPopupObject(params: {
+  link: any;
+  order: any;
+  upiId: string;
+  upiLink: string;
+  target: BillingPopupTarget;
+  lateWindowMinutes?: number;
+}): LiveBillingPopup {
+  const pushedAt = new Date().toISOString();
+  const recoveryMs = (params.lateWindowMinutes || 35) * 60 * 1000;
+  return {
+    token: params.link.token,
+    orderId: params.order.order_id,
+    planId: params.link.plan_id,
+    planLabel: params.link.plan_label,
+    durationDays: Number(params.link.duration_days || 30),
+    baseAmount: Number(params.order.base_amount),
+    amount: Number(params.order.amount),
+    upiId: params.upiId,
+    upiLink: params.upiLink,
+    plainQrValue: buildPlainUpiQrValue(params.upiId, "Tabletapy"),
+    target: params.target,
+    pushedAt,
+    expiresAt: params.order.expires_at,
+    recoveryUntil: new Date(Date.now() + recoveryMs).toISOString(),
+  };
 }
 
 /**

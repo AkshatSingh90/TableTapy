@@ -2,8 +2,11 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { ShieldAlert, LogOut, MessageCircle, Clock, CreditCard, ExternalLink } from "lucide-react";
+import { ShieldAlert, LogOut, MessageCircle, Clock, QrCode, Loader2 } from "lucide-react";
 import { AccountGateInfo } from "@/utils/accountGate";
+import { LiveBillingPopup } from "@/lib/liveBillingPopup";
+import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
+import { getCloudApiUrl } from "@/utils/appRuntime";
 
 interface AccountLockedScreenProps {
   restaurantId?: string;
@@ -12,6 +15,7 @@ interface AccountLockedScreenProps {
   onSignOut?: () => void;
   isFounder?: boolean;
   contextLabel?: string;
+  onActivated?: () => void;
 }
 
 export function AccountLockedScreen({
@@ -21,13 +25,19 @@ export function AccountLockedScreen({
   onSignOut,
   isFounder = false,
   contextLabel = "Admin & POS Access",
+  onActivated,
 }: AccountLockedScreenProps) {
-  const [openPayLink, setOpenPayLink] = useState<{ token: string; amount: number; plan_label: string } | null>(null);
+  const [openPayLink, setOpenPayLink] = useState<{ plan_id?: string; token: string; amount: number; plan_label: string } | null>(null);
+  const [openingQr, setOpeningQr] = useState(false);
+  const [localPopup, setLocalPopup] = useState<LiveBillingPopup | null>(null);
+  const [payErr, setPayErr] = useState("");
 
   useEffect(() => {
     if (!restaurantId) return;
     let cancelled = false;
-    fetch(`/api/billing/owner?restaurantId=${encodeURIComponent(restaurantId)}`, { cache: "no-store" })
+    fetch(getCloudApiUrl(`/api/billing/owner?restaurantId=${encodeURIComponent(restaurantId)}`), {
+      cache: "no-store",
+    })
       .then((r) => r.json())
       .then((json) => {
         if (!cancelled && json?.ok && json?.openLink?.token) {
@@ -39,6 +49,33 @@ export function AccountLockedScreen({
       cancelled = true;
     };
   }, [restaurantId]);
+
+  const handlePayViaQrNow = async () => {
+    if (!restaurantId || openingQr) return;
+    setOpeningQr(true);
+    setPayErr("");
+    try {
+      const res = await fetch(getCloudApiUrl("/api/billing/owner"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          restaurantId,
+          planId: openPayLink?.plan_id || "starter_monthly",
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok || !json?.popup) {
+        setPayErr(json?.error || "Could not open UPI QR right now.");
+        return;
+      }
+      setLocalPopup(json.popup);
+    } catch {
+      setPayErr("Network error starting UPI payment.");
+    } finally {
+      setOpeningQr(false);
+    }
+  };
+
   const isExpired = gate.status === "EXPIRED";
   const supportEmail = process.env.NEXT_PUBLIC_SUPPORT_EMAIL || "support@tabletapy.online";
   const supportWhatsapp = process.env.NEXT_PUBLIC_FOUNDER_WHATSAPP || "";
@@ -92,7 +129,7 @@ export function AccountLockedScreen({
           </div>
           {gate.trialEndsAt && (
             <div className="flex justify-between">
-              <span className="text-zinc-400 font-medium">Trial End Date</span>
+              <span className="text-zinc-400 font-medium">Period End Date</span>
               <span className="font-medium text-zinc-700">
                 {new Date(gate.trialEndsAt).toLocaleDateString()}
               </span>
@@ -101,18 +138,23 @@ export function AccountLockedScreen({
         </div>
 
         <div className="mt-6 space-y-2.5">
-          {openPayLink && (
-            <Link
-              href={`/pay/${openPayLink.token}`}
-              className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13.5px] font-semibold flex items-center justify-center gap-2 transition-colors shadow-sm"
+          {restaurantId && (
+            <button
+              type="button"
+              onClick={() => void handlePayViaQrNow()}
+              disabled={openingQr}
+              className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13.5px] font-semibold flex items-center justify-center gap-2 transition-colors shadow-sm cursor-pointer disabled:opacity-60"
             >
-              <CreditCard size={16} />
+              {openingQr ? <Loader2 size={16} className="animate-spin" /> : <QrCode size={16} />}
               <span>
-                Pay {openPayLink.plan_label} (₹{Number(openPayLink.amount).toFixed(0)})
+                {openPayLink
+                  ? `Pay ${openPayLink.plan_label} via QR (₹${Number(openPayLink.amount).toFixed(0)})`
+                  : "Renew Subscription via UPI QR"}
               </span>
-              <ExternalLink size={14} />
-            </Link>
+            </button>
           )}
+          {payErr && <p className="text-xs font-medium text-rose-600">{payErr}</p>}
+
           {isFounder && (
             <Link
               href="/founder"
@@ -152,6 +194,20 @@ export function AccountLockedScreen({
           </div>
         </div>
       </div>
+
+      <LiveBillingQrModal
+        surface="ADMIN"
+        restaurantId={restaurantId}
+        restaurantName={restaurantName}
+        popup={localPopup}
+        onClearPopup={(_orderId, paid) => {
+          setLocalPopup(null);
+          if (paid) {
+            onActivated?.();
+            window.dispatchEvent(new CustomEvent("tabletapy_billing_activated"));
+          }
+        }}
+      />
     </div>
   );
 }

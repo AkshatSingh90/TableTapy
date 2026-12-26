@@ -7,11 +7,11 @@ import {
   BILLING_LATE_WINDOW_MINUTES,
   createOrReusePendingOrderForLink,
   setRestaurantLiveBillingPopup,
+  supersedeOpenBillingForRestaurant,
 } from "@/lib/famappGateway";
 import {
   BillingPopupTarget,
-  buildPlainUpiQrValue,
-  LiveBillingPopup,
+  buildLiveBillingPopupObject,
 } from "@/lib/liveBillingPopup";
 
 export const runtime = "nodejs";
@@ -61,6 +61,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: "Restaurant not found." }, { status: 404 });
     }
 
+    await supersedeOpenBillingForRestaurant(admin, rest.id);
+
     const plan = resolveBillingPlan(planId, customAmount, customLabel, customDays);
     const token = crypto.randomBytes(12).toString("base64url");
 
@@ -85,27 +87,14 @@ export async function POST(req: NextRequest) {
       forceNew: true,
     });
 
-    const pushedAt = new Date().toISOString();
-    const recoveryUntil = new Date(
-      Date.now() + BILLING_LATE_WINDOW_MINUTES * 60 * 1000
-    ).toISOString();
-
-    const popup: LiveBillingPopup = {
-      token: createdLink.token,
-      orderId: order.order_id,
-      planId: plan.id,
-      planLabel: plan.label,
-      durationDays: plan.durationDays,
-      baseAmount: Number(order.base_amount),
-      amount: Number(order.amount),
+    const popup = buildLiveBillingPopupObject({
+      link: createdLink,
+      order,
       upiId,
       upiLink,
-      plainQrValue: buildPlainUpiQrValue(upiId, "Tabletapy"),
       target,
-      pushedAt,
-      expiresAt: order.expires_at,
-      recoveryUntil,
-    };
+      lateWindowMinutes: BILLING_LATE_WINDOW_MINUTES,
+    });
 
     await setRestaurantLiveBillingPopup(admin, rest.id, popup);
 

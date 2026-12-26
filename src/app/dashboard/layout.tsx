@@ -30,7 +30,7 @@ import { DashboardAlertBox } from "@/components/DashboardAlertBox";
 import { AdminPinGate } from "@/components/AdminPinGate";
 import { DesktopUpdaterPill } from "@/components/DesktopUpdaterPill";
 import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
-import { extractLiveBillingPopup } from "@/lib/liveBillingPopup";
+import { extractLiveBillingPopup, getBillingPopupTopic, LiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
   ADMIN_PIN_UPDATED_EVENT,
   isAdminPinProtectedPath,
@@ -225,11 +225,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     OfflineSyncEngine.start();
     const stopPrintQueueDrain = startPrintQueueAutoDrain();
 
-    // Register PWA Service Worker for 100% offline startup in production, or clear in development
+    // Register PWA Service Worker ONLY in cloud web browsers — never on localhost or inside packaged Desktop POS shell
     if (typeof window !== "undefined" && "serviceWorker" in navigator) {
       const isLocalhost = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
-      if (isLocalhost) {
-        // Clear any stale cached bundles on localhost to guarantee live code execution
+      const isBundledDesktop = isDesktopAppRuntime() || window.location.hostname === "tauri.localhost" || window.location.hostname.endsWith(".tauri.localhost");
+      if (isLocalhost || isBundledDesktop) {
         navigator.serviceWorker.getRegistrations().then((registrations) => {
           for (const reg of registrations) {
             reg.unregister();
@@ -328,12 +328,42 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     fetchUserRestaurant();
   }, []);
 
-  // Realtime listener for live Founder billing QR prompts & account status updates on POS
+  // Realtime listener (Broadcast + postgres_changes + focus sync) for live Founder QR prompts & plan status on POS
+  const applyPosLivePopup = (nextPopup: LiveBillingPopup | null) => {
+    setPosRestaurantRow((prev: any) => {
+      const base = prev || { id: dashboardRestaurantId, bg_image: "{}" };
+      let bg: Record<string, any> = {};
+      try {
+        bg = typeof base.bg_image === "string" ? JSON.parse(base.bg_image) : base.bg_image || {};
+      } catch {
+        bg = {};
+      }
+      return {
+        ...base,
+        bg_image: JSON.stringify({ ...bg, liveBillingPopup: nextPopup }),
+      };
+    });
+  };
+
   useEffect(() => {
     if (!dashboardRestaurantId) return;
     if (typeof navigator !== "undefined" && !navigator.onLine) return;
 
-    const channel = supabase
+    const refreshPosRestaurant = async () => {
+      try {
+        const { data } = await supabase
+          .from("restaurants")
+          .select("id, name, business_type, account_status, subscription_plan, trial_ends_at, blocked_reason, bg_image")
+          .eq("id", dashboardRestaurantId)
+          .single();
+        if (data) {
+          setPosRestaurantRow(data);
+          if (data.business_type) setBusinessType(data.business_type);
+        }
+      } catch {}
+    };
+
+    const dbChannel = supabase
       .channel(`pos_restaurant_billing_${dashboardRestaurantId}`)
       .on(
         "postgres_changes",
@@ -354,8 +384,29 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       )
       .subscribe();
 
+    const broadcastChannel = supabase
+      .channel(getBillingPopupTopic(dashboardRestaurantId))
+      .on("broadcast", { event: "popup_update" }, ({ payload }: any) => {
+        applyPosLivePopup(payload?.popup || null);
+        if (payload?.status === "PAID") {
+          void refreshPosRestaurant();
+        }
+      })
+      .subscribe();
+
+    const handleFocusSync = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void refreshPosRestaurant();
+      }
+    };
+    window.addEventListener("focus", handleFocusSync);
+    document.addEventListener("visibilitychange", handleFocusSync);
+
     return () => {
-      supabase.removeChannel(channel);
+      window.removeEventListener("focus", handleFocusSync);
+      document.removeEventListener("visibilitychange", handleFocusSync);
+      supabase.removeChannel(dbChannel);
+      supabase.removeChannel(broadcastChannel);
     };
   }, [dashboardRestaurantId]);
 
@@ -962,6 +1013,19 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         restaurantId={dashboardRestaurantId}
         restaurantName={posRestaurantRow?.name}
         popup={extractLiveBillingPopup(posRestaurantRow, "POS")}
+        onClearPopup={(_orderId, paid) => {
+          applyPosLivePopup(null);
+          if (paid && dashboardRestaurantId && (typeof navigator === "undefined" || navigator.onLine)) {
+            void supabase
+              .from("restaurants")
+              .select("id, name, business_type, account_status, subscription_plan, trial_ends_at, blocked_reason, bg_image")
+              .eq("id", dashboardRestaurantId)
+              .single()
+              .then(({ data }) => {
+                if (data) setPosRestaurantRow(data);
+              });
+          }
+        }}
       />
     </div>
   );

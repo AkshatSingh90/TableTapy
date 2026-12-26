@@ -13,7 +13,6 @@ import {
   Loader2,
   RefreshCw,
   ShieldCheck,
-  Smartphone,
   AlertCircle,
   XCircle,
 } from "lucide-react";
@@ -426,7 +425,7 @@ export default function HostedSubscriptionPayPage() {
                       </div>
                     )}
 
-                    {/* Copy UPI ID & Exact Amount (Zero-Block Fallback) */}
+                    {/* Copy UPI ID & Exact Amount (Zero Bank-Limit Friction) */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <button
                         type="button"
@@ -445,22 +444,6 @@ export default function HostedSubscriptionPayPage() {
                         <span>{copiedField === "amount" ? "Amount Copied" : `Copy ₹${payableAmount.toFixed(2)}`}</span>
                       </button>
                     </div>
-
-                    {/* Optional Mobile UPI App Trigger */}
-                    {session?.upiLink && (
-                      <div className="flex items-center justify-center gap-4 text-[11px] text-zinc-500">
-                        <a href={session.upiLink} className="inline-flex items-center gap-1 hover:text-zinc-900 underline underline-offset-2">
-                          <ExternalLink size={11} />
-                          <span>Open UPI App Directly</span>
-                        </a>
-                        {session?.gpayLink && (
-                          <a href={session.gpayLink} className="inline-flex items-center gap-1 hover:text-zinc-900 underline underline-offset-2">
-                            <Smartphone size={11} />
-                            <span>Try GPay</span>
-                          </a>
-                        )}
-                      </div>
-                    )}
 
                     {/* Required Verified Banking Name Note */}
                     <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 px-3.5 py-2.5 text-[11.5px] text-zinc-600 text-center">

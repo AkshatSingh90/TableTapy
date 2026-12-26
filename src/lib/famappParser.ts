@@ -22,6 +22,9 @@ const DEBIT_OR_REJECT_KEYWORDS = [
   "declined",
   "requested",
   "requesting",
+  "keeper vault",
+  "keeper just saved",
+  "auto-save",
 ];
 
 const CREDIT_KEYWORDS = [
@@ -31,7 +34,6 @@ const CREDIT_KEYWORDS = [
   "credited",
   "sent you",
   "paid you",
-  "added to your",
   "got ₹",
   "got rs",
 ];
@@ -105,7 +107,7 @@ export function parseFamAppCreditEmail(input: {
   if (amountPaise <= 0) return null;
 
   const senderMatch = beforeBalance.match(
-    /\bfrom\s+([A-Za-z0-9 ._-]{2,60}?)(?=\s+(?:Transaction\s*ID|Date|Updated|UTR|Ref|on|via|for)\b|[.!]|$)/i
+    /\bfrom\s+([A-Za-z0-9 ._-]{2,60}?)(?=\s+(?:at\s+\d|with\s+transaction\b|(?:Transaction\s*ID|Date|Updated|Your\s+updated|UTR|Ref|on|via|for)\b)|[.!]|$)/i
   );
   const sender = senderMatch ? senderMatch[1].trim() : null;
 

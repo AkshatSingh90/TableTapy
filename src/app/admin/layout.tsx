@@ -8,7 +8,7 @@ import { evaluateRestaurantAccount, isFounderEmail, AccountGateInfo } from "@/ut
 import { resolveOwnerSessionAndRestaurant, loadOwnerRestaurants, switchActiveOutlet, createBranchOutlet } from "@/utils/adminConfig";
 import { AccountLockedScreen } from "@/components/AccountLockedScreen";
 import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
-import { extractLiveBillingPopup } from "@/lib/liveBillingPopup";
+import { extractLiveBillingPopup, getBillingPopupTopic, LiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
   BarChart3,
   Boxes,
@@ -110,8 +110,37 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     };
   }, []);
 
+  const applyPopupToRestaurantState = (nextPopup: LiveBillingPopup | null) => {
+    setRestaurant((prev: any) => {
+      if (!prev) return prev;
+      let bg: Record<string, any> = {};
+      try {
+        bg = typeof prev.bg_image === "string" ? JSON.parse(prev.bg_image) : prev.bg_image || {};
+      } catch {
+        bg = {};
+      }
+      return {
+        ...prev,
+        bg_image: JSON.stringify({ ...bg, liveBillingPopup: nextPopup }),
+      };
+    });
+  };
+
+  const refreshRestaurantRow = async (restId: string) => {
+    if (!restId) return;
+    try {
+      const { data } = await supabase.from("restaurants").select("*").eq("id", restId).maybeSingle();
+      if (data) {
+        setRestaurant(data);
+        setAccountGate(evaluateRestaurantAccount(data));
+      }
+    } catch {}
+  };
+
   useEffect(() => {
-    let channel: any = null;
+    let dbChannel: any = null;
+    let broadcastChannel: any = null;
+    let activeRestId = "";
     let mounted = true;
 
     const loadOwnerShell = async () => {
@@ -135,11 +164,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         return;
       }
 
+      activeRestId = restaurantId;
       setHasRestaurant(true);
       setRestaurant(restRow);
       setAccountGate(evaluateRestaurantAccount(restRow));
 
-      channel = supabase
+      dbChannel = supabase
         .channel(`admin_shell_rest_${restaurantId}`)
         .on(
           "postgres_changes",
@@ -152,12 +182,40 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           }
         )
         .subscribe();
+
+      broadcastChannel = supabase
+        .channel(getBillingPopupTopic(restaurantId))
+        .on("broadcast", { event: "popup_update" }, ({ payload }: any) => {
+          if (!mounted) return;
+          applyPopupToRestaurantState(payload?.popup || null);
+          if (payload?.status === "PAID") {
+            void refreshRestaurantRow(restaurantId);
+          }
+        })
+        .subscribe();
+    };
+
+    const handleFocusSync = () => {
+      if (activeRestId && (typeof document === "undefined" || document.visibilityState === "visible")) {
+        void refreshRestaurantRow(activeRestId);
+      }
+    };
+    const handleBillingActivated = () => {
+      if (activeRestId) void refreshRestaurantRow(activeRestId);
     };
 
     loadOwnerShell();
+    window.addEventListener("focus", handleFocusSync);
+    document.addEventListener("visibilitychange", handleFocusSync);
+    window.addEventListener("tabletapy_billing_activated", handleBillingActivated);
+
     return () => {
       mounted = false;
-      if (channel) supabase.removeChannel(channel);
+      window.removeEventListener("focus", handleFocusSync);
+      document.removeEventListener("visibilitychange", handleFocusSync);
+      window.removeEventListener("tabletapy_billing_activated", handleBillingActivated);
+      if (dbChannel) supabase.removeChannel(dbChannel);
+      if (broadcastChannel) supabase.removeChannel(broadcastChannel);
     };
   }, []);
 
@@ -174,6 +232,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   };
 
   const liveBillingPopup = extractLiveBillingPopup(restaurant, "ADMIN");
+  const handleClearLivePopup = (_orderId: string, paid: boolean) => {
+    applyPopupToRestaurantState(null);
+    if (paid && restaurant?.id) {
+      void refreshRestaurantRow(restaurant.id);
+    }
+  };
 
   if (accountGate?.isLocked) {
     return (
@@ -185,12 +249,16 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           onSignOut={handleSignOut}
           isFounder={isFounderEmail(userEmail)}
           contextLabel="Owner Admin Portal"
+          onActivated={() => {
+            if (restaurant?.id) void refreshRestaurantRow(restaurant.id);
+          }}
         />
         <LiveBillingQrModal
           surface="ADMIN"
           restaurantId={restaurant?.id}
           restaurantName={restaurant?.name}
           popup={liveBillingPopup}
+          onClearPopup={handleClearLivePopup}
         />
       </>
     );
@@ -810,6 +878,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         restaurantId={restaurant?.id}
         restaurantName={restaurant?.name}
         popup={liveBillingPopup}
+        onClearPopup={handleClearLivePopup}
       />
     </div>
   );

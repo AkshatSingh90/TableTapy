@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireFounderAuth } from "@/lib/billingAuth";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import { resolveBillingPlan } from "@/lib/billingPlans";
-import { expireOverduePaymentOrders, pollGmailOnce } from "@/lib/famappGateway";
+import { expireOverduePaymentOrders, pollGmailOnce, supersedeOpenBillingForRestaurant } from "@/lib/famappGateway";
 
 export const runtime = "nodejs";
 
@@ -100,6 +100,8 @@ export async function POST(req: NextRequest) {
     if (!rest) {
       return NextResponse.json({ ok: false, error: `Restaurant not found (${restaurantId}).` }, { status: 404 });
     }
+
+    await supersedeOpenBillingForRestaurant(admin, rest.id);
 
     const plan = resolveBillingPlan(planId, customAmount, customLabel, customDays);
     const token = crypto.randomBytes(12).toString("base64url");

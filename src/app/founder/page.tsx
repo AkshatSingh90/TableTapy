@@ -53,7 +53,9 @@ export default function FounderConsolePage() {
   const [statusFilter, setStatusFilter] = useState<"ALL" | "TRIAL" | "ACTIVE" | "BLOCKED" | "EXPIRED">("ALL");
   const [actionId, setActionId] = useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
-  const [blockReasonDraft, setBlockReasonDraft] = useState<Record<string, string>>({});
+  const [blockModalRest, setBlockModalRest] = useState<any | null>(null);
+  const [blockReasonInput, setBlockReasonInput] = useState<string>("");
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   // FamApp SaaS Billing Links State
   const [selectedPlanByRest, setSelectedPlanByRest] = useState<Record<string, string>>({});
@@ -132,6 +134,8 @@ export default function FounderConsolePage() {
       }
     };
     checkFounder();
+    const tick = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(tick);
   }, []);
 
   const loadBillingData = async (syncGmail = false) => {
@@ -312,7 +316,8 @@ export default function FounderConsolePage() {
   const updateRestaurantAccount = async (
     rest: any,
     nextStatus: "ACTIVE" | "TRIAL" | "BLOCKED",
-    extraDays: number = 0
+    extraDays: number = 0,
+    customReason?: string
   ) => {
     setActionId(rest.id);
     try {
@@ -335,7 +340,7 @@ export default function FounderConsolePage() {
 
       const reason =
         nextStatus === "BLOCKED"
-          ? (blockReasonDraft[rest.id] || "").trim() || "Account paused by administrator. Contact TableTapy to reactivate."
+          ? (customReason || "").trim() || "Account paused by administrator. Contact TableTapy to reactivate."
           : "";
 
       const plan =
@@ -660,7 +665,13 @@ export default function FounderConsolePage() {
                 const { gate } = rest;
                 const isBusy = actionId === rest.id;
                 const livePopup =
-                  extractLiveBillingPopup(rest, "ADMIN") || extractLiveBillingPopup(rest, "POS");
+                  extractLiveBillingPopup(rest, "ADMIN", nowTick) ||
+                  extractLiveBillingPopup(rest, "POS", nowTick);
+                const liveRemSec = livePopup
+                  ? Math.max(0, Math.floor((new Date(livePopup.expiresAt).getTime() - nowTick) / 1000))
+                  : 0;
+                const liveMins = String(Math.floor(liveRemSec / 60)).padStart(2, "0");
+                const liveSecs = String(liveRemSec % 60).padStart(2, "0");
                 return (
                   <div
                     key={rest.id}
@@ -686,13 +697,22 @@ export default function FounderConsolePage() {
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E46254]/10 text-[#C86256] border border-[#E46254]/30 text-[10.5px] font-bold">
                             <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
                             <span>
-                              QR Live ({livePopup.target}) · ₹{livePopup.amount.toFixed(2)}
+                              QR Live ({livePopup.target}) · ₹{livePopup.amount.toFixed(2)} · {liveMins}:{liveSecs}
                             </span>
+                            <button
+                              type="button"
+                              disabled={billingSyncing}
+                              onClick={() => void loadBillingData(true)}
+                              className="ml-1 underline hover:text-zinc-900 cursor-pointer"
+                            >
+                              {billingSyncing ? "..." : "Verify"}
+                            </button>
+                            <span>·</span>
                             <button
                               type="button"
                               disabled={hidingQrFor === rest.id}
                               onClick={() => void handleHideLiveQr(rest)}
-                              className="ml-1 underline hover:text-zinc-900 cursor-pointer"
+                              className="underline hover:text-zinc-900 cursor-pointer"
                             >
                               {hidingQrFor === rest.id ? "Hiding..." : "Hide"}
                             </button>
@@ -729,111 +749,108 @@ export default function FounderConsolePage() {
                           </a>
                           <button
                             type="button"
-                            onClick={() => navigator.clipboard?.writeText(lastCreatedLink.url)?.catch?.(() => {})}
+                            onClick={() => {
+                              navigator.clipboard?.writeText(lastCreatedLink.url)?.catch?.(() => {});
+                              setCopiedToken(rest.id);
+                              setTimeout(() => setCopiedToken(""), 1800);
+                            }}
                             className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold text-emerald-900 cursor-pointer"
                           >
-                            Copy
+                            {copiedToken === rest.id ? "Copied!" : "Copy"}
                           </button>
                         </div>
                       )}
                     </div>
 
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 flex-wrap">
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          value={selectedPlanByRest[rest.id] || "test_1"}
-                          onChange={(e) =>
-                            setSelectedPlanByRest((prev) => ({ ...prev, [rest.id]: e.target.value }))
-                          }
-                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-zinc-50 text-[12px] font-semibold text-zinc-800 outline-none cursor-pointer"
-                        >
-                          {BILLING_PLAN_LIST.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.label} · ₹{p.amount}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setQrModalRest(rest);
-                            setQrModalPlanId(selectedPlanByRest[rest.id] || "test_1");
-                            setQrModalTarget("ADMIN");
-                          }}
-                          className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
-                          title="Push live 5-min payment QR popup to Admin, POS, or Both"
-                        >
-                          <QrCode size={13} />
-                          <span>Show QR</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={creatingLinkFor === rest.id}
-                          onClick={() => handleGeneratePayLink(rest)}
-                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          title="Copy shareable hosted link (/pay/...)"
-                        >
-                          {creatingLinkFor === rest.id ? (
-                            <Loader2 size={13} className="animate-spin" />
-                          ) : (
-                            <CreditCard size={13} />
-                          )}
-                          <span>Link</span>
-                        </button>
-                      </div>
-
-                      <input
-                        type="text"
-                        value={blockReasonDraft[rest.id] ?? ""}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <select
+                        value={selectedPlanByRest[rest.id] || "test_1"}
                         onChange={(e) =>
-                          setBlockReasonDraft((prev) => ({ ...prev, [rest.id]: e.target.value }))
+                          setSelectedPlanByRest((prev) => ({ ...prev, [rest.id]: e.target.value }))
                         }
-                        placeholder="Optional block reason..."
-                        className="px-3 py-2 rounded-xl border border-zinc-200 text-[12px] bg-zinc-50 focus:bg-white focus:border-[#E46254] outline-none sm:w-44"
-                      />
+                        className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-zinc-50 text-[12px] font-semibold text-zinc-800 outline-none cursor-pointer"
+                      >
+                        {BILLING_PLAN_LIST.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label} · ₹{p.amount}
+                          </option>
+                        ))}
+                      </select>
 
-                      <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQrModalRest(rest);
+                          setQrModalPlanId(selectedPlanByRest[rest.id] || "test_1");
+                          setQrModalTarget("ADMIN");
+                        }}
+                        className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                        title="Push live 5-min payment QR popup to Admin, POS, or Both"
+                      >
+                        <QrCode size={13} />
+                        <span>Show QR</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={creatingLinkFor === rest.id}
+                        onClick={() => handleGeneratePayLink(rest)}
+                        className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        title="Copy shareable hosted link (/pay/...)"
+                      >
+                        {creatingLinkFor === rest.id ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <CreditCard size={13} />
+                        )}
+                        <span>Link</span>
+                      </button>
+
+                      <span className="hidden sm:inline-block w-px h-5 bg-zinc-200 mx-0.5" />
+
+                      <button
+                        disabled={isBusy}
+                        onClick={() => updateRestaurantAccount(rest, "TRIAL", 7)}
+                        className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        title="Add 7 days to trial"
+                      >
+                        <Clock size={13} />
+                        <span>+7d Trial</span>
+                      </button>
+
+                      {gate.status !== "ACTIVE" && (
+                        <button
+                          disabled={isBusy}
+                          onClick={() => updateRestaurantAccount(rest, "ACTIVE")}
+                          className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <CheckCircle2 size={13} />
+                          <span>Activate</span>
+                        </button>
+                      )}
+
+                      {!gate.isLocked ? (
+                        <button
+                          disabled={isBusy}
+                          onClick={() => {
+                            setBlockModalRest(rest);
+                            setBlockReasonInput(rest.blocked_reason || "");
+                          }}
+                          className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Ban size={13} />
+                          <span>Pause</span>
+                        </button>
+                      ) : (
                         <button
                           disabled={isBusy}
                           onClick={() => updateRestaurantAccount(rest, "TRIAL", 7)}
-                          className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          title="Add 7 days to trial"
+                          className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-black text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         >
-                          <Clock size={13} />
-                          <span>+7d Trial</span>
+                          <ShieldCheck size={13} />
+                          <span>Unblock</span>
                         </button>
-
-                        {gate.status !== "ACTIVE" && (
-                          <button
-                            disabled={isBusy}
-                            onClick={() => updateRestaurantAccount(rest, "ACTIVE")}
-                            className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <CheckCircle2 size={13} />
-                            <span>Activate</span>
-                          </button>
-                        )}
-
-                        {!gate.isLocked ? (
-                          <button
-                            disabled={isBusy}
-                            onClick={() => updateRestaurantAccount(rest, "BLOCKED")}
-                            className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <Ban size={13} />
-                            <span>Block</span>
-                          </button>
-                        ) : (
-                          <button
-                            disabled={isBusy}
-                            onClick={() => updateRestaurantAccount(rest, "TRIAL", 7)}
-                            className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-black text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <ShieldCheck size={13} />
-                            <span>Unblock</span>
-                          </button>
-                        )}
-                      </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -1263,6 +1280,65 @@ export default function FounderConsolePage() {
                 >
                   {pushingQr ? <Loader2 size={14} className="animate-spin" /> : <QrCode size={14} />}
                   <span>{pushingQr ? "Pushing Live..." : "Push QR Live (5 min)"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {blockModalRest && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-zinc-200 shadow-2xl overflow-hidden text-zinc-900">
+            <div className="px-6 py-4 bg-[#FCFBFA] border-b border-zinc-100 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600">
+                  Pause Restaurant Access
+                </p>
+                <h3 className="text-base font-bold text-zinc-950 truncate">{blockModalRest.name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBlockModalRest(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-zinc-700 mb-1.5">
+                  Message shown to owner (optional)
+                </label>
+                <input
+                  type="text"
+                  value={blockReasonInput}
+                  onChange={(e) => setBlockReasonInput(e.target.value)}
+                  placeholder="e.g. Monthly subscription renewal pending..."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-[#FCFBFA] text-[13px] outline-none focus:border-rose-500"
+                />
+              </div>
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setBlockModalRest(null)}
+                  className="px-4 py-2.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={actionId === blockModalRest.id}
+                  onClick={async () => {
+                    const target = blockModalRest;
+                    const reason = blockReasonInput;
+                    setBlockModalRest(null);
+                    await updateRestaurantAccount(target, "BLOCKED", 0, reason);
+                  }}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Ban size={14} />
+                  <span>Confirm Pause</span>
                 </button>
               </div>
             </div>

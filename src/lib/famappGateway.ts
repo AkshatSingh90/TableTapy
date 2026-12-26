@@ -8,13 +8,80 @@ import {
   ParsedFamAppCredit,
   stripEmailHtml,
 } from "@/lib/famappParser";
-import type { LiveBillingPopup } from "@/lib/liveBillingPopup";
+import { getBillingPopupTopic, type LiveBillingPopup } from "@/lib/liveBillingPopup";
 
 const POLL_THROTTLE_MS = 4000;
 const MANUAL_POLL_THROTTLE_MS = 1800;
 const LATE_RECOVERY_WINDOW_MS = 30 * 60 * 1000;
+const ORDER_TIME_SKEW_TOLERANCE_MS = 30 * 1000;
 export const BILLING_SESSION_EXPIRY_MINUTES = 5;
 export const BILLING_LATE_WINDOW_MINUTES = 35;
+
+/**
+ * Ensures an email credit was received strictly after the order was created
+ * (with 30s tolerance for clock skew), preventing old emails from confirming unpaid orders.
+ */
+export function isEmailValidForOrder(receivedAtIso: string, order: { created_at?: string | null }): boolean {
+  if (!order?.created_at) return false;
+  const rxMs = new Date(receivedAtIso).getTime();
+  const createdMs = new Date(order.created_at).getTime();
+  if (!Number.isFinite(rxMs) || !Number.isFinite(createdMs)) return false;
+  return rxMs >= createdMs - ORDER_TIME_SKEW_TOLERANCE_MS;
+}
+
+export async function broadcastBillingPopupEvent(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  restaurantId: string,
+  payload: {
+    popup: LiveBillingPopup | null;
+    status?: "LIVE" | "PAID" | "CANCELLED";
+    orderId?: string | null;
+    amount?: number | null;
+    planLabel?: string | null;
+    utr?: string | null;
+    famTxId?: string | null;
+  }
+): Promise<void> {
+  if (!restaurantId) return;
+  try {
+    await admin.channel(getBillingPopupTopic(restaurantId)).httpSend("popup_update", {
+      ...payload,
+      sentAt: new Date().toISOString(),
+    });
+  } catch {
+    // Non-fatal fallback; persisted state in restaurants.bg_image remains intact
+  }
+}
+
+/**
+ * Marks prior OPEN payment_links and PENDING orders for a restaurant as CANCELLED
+ * before creating a fresh checkout link or pushing a live QR.
+ */
+export async function supersedeOpenBillingForRestaurant(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  restaurantId: string,
+  exceptLinkId?: string
+): Promise<void> {
+  let linkQuery = admin
+    .from("payment_links")
+    .update({ status: "CANCELLED" })
+    .eq("restaurant_id", restaurantId)
+    .eq("status", "OPEN");
+  if (exceptLinkId) {
+    linkQuery = linkQuery.neq("id", exceptLinkId);
+  }
+  await linkQuery;
+
+  let orderQuery = admin
+    .from("payment_orders")
+    .update({ status: "CANCELLED" })
+    .eq("restaurant_id", restaurantId)
+    .eq("status", "PENDING");
+  if (exceptLinkId) {
+    orderQuery = orderQuery.neq("payment_link_id", exceptLinkId);
+  }
+  await orderQuery;
+}
 
 interface GmailMessagePart {
   mimeType?: string;
@@ -148,6 +215,12 @@ export async function setRestaurantLiveBillingPopup(
     .eq("id", restaurantId);
 
   if (updErr) throw new Error(updErr.message);
+
+  await broadcastBillingPopupEvent(admin, restaurantId, {
+    popup,
+    status: popup ? "LIVE" : "CANCELLED",
+    orderId: popup?.orderId || null,
+  });
 }
 
 /**
@@ -305,7 +378,7 @@ async function matchOrderAndActivate(
       .eq("amount_paise", parsed.amountPaise)
       .maybeSingle();
 
-    if (directOrder) {
+    if (directOrder && isEmailValidForOrder(receivedAtIso, directOrder)) {
       if (directOrder.status === "PENDING") {
         matchedOrder = directOrder;
         isLate = false;
@@ -316,7 +389,7 @@ async function matchOrderAndActivate(
     }
   }
 
-  // Priority 2: Oldest active PENDING order matching exact uniquePaise amount
+  // Priority 2: Oldest active PENDING order created before this email arrived matching exact uniquePaise amount
   if (!matchedOrder) {
     const { data: pendingMatches } = await admin
       .from("payment_orders")
@@ -324,15 +397,18 @@ async function matchOrderAndActivate(
       .eq("status", "PENDING")
       .eq("amount_paise", parsed.amountPaise)
       .order("created_at", { ascending: true })
-      .limit(1);
+      .limit(10);
 
-    if (pendingMatches && pendingMatches.length > 0) {
-      matchedOrder = pendingMatches[0];
+    const validPending = (pendingMatches || []).find((ord: any) =>
+      isEmailValidForOrder(receivedAtIso, ord)
+    );
+    if (validPending) {
+      matchedOrder = validPending;
       isLate = false;
     }
   }
 
-  // Priority 3: Recently expired order within 30-min late-payment recovery window
+  // Priority 3: Recently expired order within 30-min late-payment recovery window created before this email arrived
   if (!matchedOrder) {
     const { data: lateMatches } = await admin
       .from("payment_orders")
@@ -341,10 +417,13 @@ async function matchOrderAndActivate(
       .eq("amount_paise", parsed.amountPaise)
       .gte("expires_at", lateCutoffIso)
       .order("created_at", { ascending: false })
-      .limit(1);
+      .limit(10);
 
-    if (lateMatches && lateMatches.length > 0) {
-      matchedOrder = lateMatches[0];
+    const validLate = (lateMatches || []).find((ord: any) =>
+      isEmailValidForOrder(receivedAtIso, ord)
+    );
+    if (validLate) {
+      matchedOrder = validLate;
       isLate = true;
     }
   }
@@ -384,12 +463,23 @@ async function matchOrderAndActivate(
     .select("plan_label, duration_days")
     .maybeSingle();
 
+  const planLabel = linkRow?.plan_label || "Pro Active";
   await activateRestaurantSubscription(
     admin,
     matchedOrder.restaurant_id,
-    linkRow?.plan_label || "Pro Active",
+    planLabel,
     Number(linkRow?.duration_days) || 30
   );
+
+  await broadcastBillingPopupEvent(admin, matchedOrder.restaurant_id, {
+    popup: null,
+    status: "PAID",
+    orderId: matchedOrder.order_id,
+    amount: Number(matchedOrder.amount),
+    planLabel,
+    utr: parsed.utr,
+    famTxId: parsed.famTxId,
+  });
 
   return matchedOrder.order_id;
 }
