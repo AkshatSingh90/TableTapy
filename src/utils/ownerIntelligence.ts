@@ -1,6 +1,20 @@
 import { ShiftClosureRecord } from "@/components/ShiftCloseModal";
 import { OrderAuditLogRow } from "@/utils/auditLogger";
-import { calculateBillTaxes, RestaurantConfig } from "@/utils/tax";
+import {
+  calculateBillTaxes,
+  calculateMixedBillTaxes,
+  RestaurantConfig,
+  TaxSlabBreakdown,
+} from "@/utils/tax";
+import { extractCatalogMeta, ItemCatalogMeta } from "@/utils/menuCatalogMeta";
+import { AccountingInvoiceRecord } from "@/utils/accountingExport";
+import {
+  buildMonthlyGstr1Summary,
+  Gstr1CreditNoteInput,
+  Gstr1InvoiceInput,
+  Gstr1SummaryResult,
+} from "@/utils/gstr1Engine";
+import { extractB2BFromOrder } from "@/utils/gstCompliance";
 
 export type TenderKind = "UPI" | "CASH" | "CARD";
 
@@ -38,21 +52,7 @@ export function parseOrderLineItems(
 }
 
 export function extractB2BInfo(ord: any): { gstin: string; company: string } {
-  if (ord?.customer_gstin) {
-    return {
-      gstin: String(ord.customer_gstin).trim().toUpperCase(),
-      company: String(ord.customer_company || "").trim(),
-    };
-  }
-  const note = String(ord?.note || "");
-  const match = note.match(/B2B_GSTIN:([A-Z0-9]{15})(?:\|COMPANY:([^|\n]+))?/i);
-  if (match) {
-    return {
-      gstin: match[1].toUpperCase(),
-      company: (match[2] || "").trim(),
-    };
-  }
-  return { gstin: "", company: "" };
+  return extractB2BFromOrder(ord);
 }
 
 export interface InlineVoidItem {
@@ -663,7 +663,134 @@ export function computeOwnerBrief(params: {
   };
 }
 
-export function buildCaFilingPackRows(paidOrders: any[], restConfig: RestaurantConfig) {
+function resolveOrderTaxAndItems(
+  o: any,
+  restConfig: RestaurantConfig,
+  menuMetaMap: Record<string, ItemCatalogMeta> = {}
+) {
+  const takeaway = isTakeawayOrder(o);
+  const itemsList = Array.isArray(o.items_json) ? o.items_json : [];
+  const lineItems = itemsList.map((it: any) => {
+    const raw = it?.item || it;
+    const name = String(raw?.name || it?.name || "Menu Item");
+    const unitPrice = Number(it?.price ?? it?.basePrice ?? raw?.basePrice ?? 0);
+    const count = Math.max(1, Number(it?.quantity ?? 1));
+    const catMeta = menuMetaMap[name.toLowerCase().trim()];
+    const hsnCode = String(raw?.hsnCode ?? it?.hsnCode ?? catMeta?.hsnCode ?? "996331").trim() || "996331";
+    const gstRate =
+      raw?.gstRate !== undefined && raw?.gstRate !== null
+        ? Number(raw.gstRate)
+        : it?.gstRate !== undefined && it?.gstRate !== null
+          ? Number(it.gstRate)
+          : catMeta?.gstRate ?? null;
+    return {
+      name,
+      hsnCode,
+      gstRate,
+      count,
+      unitPrice,
+      totalPrice: unitPrice * count,
+    };
+  });
+
+  const ordSub = lineItems.reduce((s: number, it: { totalPrice: number }) => s + it.totalPrice, 0);
+  const discountAmount = extractOrderDiscount(o);
+  const hasCustomSlabs = lineItems.some(
+    (it: { gstRate: number | null; hsnCode: string }) =>
+      (it.gstRate !== null && it.gstRate !== undefined) ||
+      (it.hsnCode && it.hsnCode !== "996331")
+  );
+  const mixedCalc =
+    hasCustomSlabs && lineItems.length > 0
+      ? calculateMixedBillTaxes({
+          items: lineItems.map((it: { name: string; count: number; unitPrice: number; gstRate: number | null; hsnCode: string }) => ({
+            name: it.name,
+            quantity: it.count,
+            unitPrice: it.unitPrice,
+            gstRate: it.gstRate,
+            hsnCode: it.hsnCode,
+          })),
+          discountAmount,
+          isDineIn: !takeaway,
+          settings: restConfig.taxSettings,
+        })
+      : null;
+
+  const baseCalc =
+    mixedCalc ||
+    calculateBillTaxes({
+      subtotal: ordSub > 0 ? ordSub : Number(o.total || 0),
+      discountAmount,
+      isDineIn: !takeaway,
+      settings: restConfig.taxSettings,
+    });
+
+  const slabs: TaxSlabBreakdown[] | undefined = mixedCalc?.slabs;
+  const taxRate = Number((baseCalc.effectiveCgstRate + baseCalc.effectiveSgstRate).toFixed(2));
+  return { lineItems, taxCalc: baseCalc, slabs, taxRate, discountAmount };
+}
+
+export function buildAccountingRecordsFromOrders(
+  paidOrders: any[],
+  restConfig: RestaurantConfig,
+  menuMetaMap: Record<string, ItemCatalogMeta> = {},
+  creditNotes: any[] = []
+): AccountingInvoiceRecord[] {
+  const invRecords: AccountingInvoiceRecord[] = paidOrders.map((o, i) => {
+    const b2b = extractB2BInfo(o);
+    const { lineItems, taxCalc } = resolveOrderTaxAndItems(o, restConfig, menuMetaMap);
+    const grand = Number(o.total || 0) || taxCalc.grandTotal;
+    return {
+      invoiceNumber: `TT-${String(o.id).slice(0, 6).toUpperCase()}-${i + 1}`,
+      dateIso: o.created_at,
+      customerName: o.customer_name || "Guest",
+      buyerGstin: b2b.gstin || "",
+      hsnCode: lineItems[0]?.hsnCode || "996331",
+      paymentMethod: classifyTender(o.payment_method),
+      subtotal: taxCalc.subtotal,
+      discountAmount: taxCalc.discountAmount,
+      taxableAmount: taxCalc.taxableAmount,
+      cgstAmount: taxCalc.cgstAmount,
+      sgstAmount: taxCalc.sgstAmount,
+      roundOff: taxCalc.roundOff,
+      grandTotal: grand,
+    };
+  });
+
+  const cnRecords: AccountingInvoiceRecord[] = (creditNotes || []).map((cn) => ({
+    invoiceNumber: cn.credit_note_number || "CN",
+    dateIso: cn.created_at,
+    customerName: "Refund / Credit Note",
+    buyerGstin: cn.buyer_gstin || "",
+    hsnCode: "996331",
+    paymentMethod: cn.refund_method || "UPI",
+    subtotal: Number(cn.refund_total || 0),
+    discountAmount: 0,
+    taxableAmount: Number(cn.refund_taxable || 0),
+    cgstAmount: Number(cn.refund_cgst || 0),
+    sgstAmount: Number(cn.refund_sgst || 0),
+    roundOff: 0,
+    grandTotal: Number(cn.refund_total || 0),
+    isCreditNote: true,
+    reason: cn.reason,
+  }));
+
+  return [...invRecords, ...cnRecords];
+}
+
+export function buildCaFilingPackRows(
+  paidOrders: any[],
+  restConfig: RestaurantConfig,
+  opts?: {
+    menuMetaMap?: Record<string, ItemCatalogMeta>;
+    creditNotes?: any[];
+    supplierGstin?: string;
+    cancelledCount?: number;
+    periodLabel?: string;
+    gstMonth?: string;
+  }
+) {
+  const menuMetaMap = opts?.menuMetaMap || {};
   const b2cByDate = new Map<
     string,
     { date: string; bills: number; taxable: number; cgst: number; sgst: number; service: number; gross: number }
@@ -678,23 +805,33 @@ export function buildCaFilingPackRows(paidOrders: any[], restConfig: RestaurantC
     sgst: number;
     gross: number;
   }> = [];
+  const gstr1Invoices: Gstr1InvoiceInput[] = [];
 
-  paidOrders.forEach((o) => {
+  paidOrders.forEach((o, i) => {
     const dt = new Date(o.created_at);
     const date = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
-    const takeaway = isTakeawayOrder(o);
-    const ordSub = (o.items_json || []).reduce(
-      (s: number, it: any) =>
-        s + Number(it.price ?? it.basePrice ?? it.item?.basePrice ?? 0) * Number(it.quantity ?? 1),
-      0
-    );
-    const taxCalc = calculateBillTaxes({
-      subtotal: ordSub,
-      discountAmount: extractOrderDiscount(o),
-      isDineIn: !takeaway,
-      settings: restConfig.taxSettings,
-    });
+    const invoiceRef = `TT-${String(o.id).slice(0, 6).toUpperCase()}-${i + 1}`;
+    const { lineItems, taxCalc, slabs, taxRate } = resolveOrderTaxAndItems(o, restConfig, menuMetaMap);
     const b2b = extractB2BInfo(o);
+    const grand = Number(o.total || 0) || taxCalc.grandTotal;
+
+    gstr1Invoices.push({
+      invoiceNumber: invoiceRef,
+      settledAt: o.created_at,
+      customerName: o.customer_name || "Guest",
+      b2bGstin: b2b.gstin || "",
+      b2bCompany: b2b.company || o.customer_name || "",
+      taxableValue: taxCalc.taxableAmount,
+      cgstRate: taxCalc.effectiveCgstRate,
+      sgstRate: taxCalc.effectiveSgstRate,
+      taxRate,
+      cgst: taxCalc.cgstAmount,
+      sgst: taxCalc.sgstAmount,
+      grandTotal: grand,
+      isComposition: taxCalc.isComposition,
+      items: lineItems,
+      slabs,
+    });
 
     if (b2b.gstin) {
       b2bRows.push({
@@ -705,7 +842,7 @@ export function buildCaFilingPackRows(paidOrders: any[], restConfig: RestaurantC
         taxable: taxCalc.taxableAmount,
         cgst: taxCalc.cgstAmount,
         sgst: taxCalc.sgstAmount,
-        gross: Number(o.total || 0),
+        gross: grand,
       });
     } else {
       const cur = b2cByDate.get(date) || { date, bills: 0, taxable: 0, cgst: 0, sgst: 0, service: 0, gross: 0 };
@@ -714,16 +851,40 @@ export function buildCaFilingPackRows(paidOrders: any[], restConfig: RestaurantC
       cur.cgst += taxCalc.cgstAmount;
       cur.sgst += taxCalc.sgstAmount;
       cur.service += taxCalc.serviceChargeAmount;
-      cur.gross += Number(o.total || 0);
+      cur.gross += grand;
       b2cByDate.set(date, cur);
     }
+  });
+
+  const cnInputs: Gstr1CreditNoteInput[] = (opts?.creditNotes || []).map((cn: any) => ({
+    creditNoteNumber: cn.credit_note_number || "CN",
+    originalInvoiceNumber: cn.original_invoice_number || "",
+    createdAt: cn.created_at,
+    buyerGstin: cn.buyer_gstin || "",
+    reason: cn.reason || "",
+    refundTaxable: Number(cn.refund_taxable || 0),
+    refundCgst: Number(cn.refund_cgst || 0),
+    refundSgst: Number(cn.refund_sgst || 0),
+    refundTotal: Number(cn.refund_total || 0),
+  }));
+
+  const gstr1Summary: Gstr1SummaryResult = buildMonthlyGstr1Summary({
+    monthLabel: opts?.periodLabel || "Selected Period",
+    gstMonth: opts?.gstMonth || new Date().toISOString().slice(0, 7),
+    supplierGstin: opts?.supplierGstin || restConfig.taxSettings.gstin || "",
+    invoices: gstr1Invoices,
+    creditNotes: cnInputs,
+    cancelledCount: opts?.cancelledCount || 0,
   });
 
   return {
     b2cRows: Array.from(b2cByDate.values()).sort((a, b) => b.date.localeCompare(a.date)),
     b2bRows,
+    gstr1Summary,
   };
 }
+
+export { extractCatalogMeta };
 
 export interface RunningTableCancelAlert {
   tableNo: string;

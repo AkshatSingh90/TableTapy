@@ -27,6 +27,15 @@ import { parseConfigFromRestaurant, calculateBillTaxes, RestaurantConfig, DEFAUL
 import { evaluateRestaurantAccount } from "@/utils/accountGate";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
 import { persistImmutableInvoice } from "@/utils/invoiceLedger";
+import { extractB2BFromOrder, formatB2BNoteTag } from "@/utils/gstCompliance";
+import {
+  buildUpiLinks,
+  computeTablePayableSummary,
+  extractGuestUtrFromNotes,
+  resolveMerchantUpiId,
+  upsertDiscountTag,
+  upsertGuestUtrTag,
+} from "@/utils/paymentHelpers";
 import { extractCatalogMeta, isItemActiveForDaypart } from "@/utils/menuCatalogMeta";
 import { buildByItemSplitPlan, splitAmountEvenly } from "@/utils/posSplitCheck";
 import { LocalSqliteStore } from "@/lib/localSqliteStore";
@@ -241,6 +250,8 @@ export default function CaptainAppPage() {
     order: TableOrder;
     tableName: string;
     tableBill: number;
+    utrLast4?: string;
+    orders?: TableOrder[];
   } | null>(null);
 
   // Dynamic Virtual Terminal QR modal state for captain phone
@@ -824,14 +835,17 @@ export default function CaptainAppPage() {
         })
         .on('broadcast', { event: 'upi_payment_submitted' }, ({ payload }: any) => {
           if (payload?.tableNo) {
-            const msg = `🔔 Table ${payload.tableNo}: Guest submitted UPI payment (₹${Number(payload.amount || 0).toFixed(0)})! Please verify at table!`;
+            const utrSuffix = payload.utrLast4 ? ` · UTR ${payload.utrLast4}` : "";
+            const msg = `🔔 Table ${payload.tableNo}: Guest submitted UPI payment (₹${Number(payload.amount || 0).toFixed(0)}${utrSuffix})! Please verify at table!`;
             setBellNotice(msg);
             setActiveIncomingAlert({
               id: `upi_${payload.tableNo}_${Date.now()}`,
               type: 'UPI_VERIFY',
               tableName: payload.tableNo,
-              message: `Verify UPI at Table ${payload.tableNo} (₹${Number(payload.amount || 0).toFixed(0)})!`,
-              subtext: "Guest submitted UPI payment. Please go to the table to verify the transaction on the guest's phone or soundbox, then confirm.",
+              message: `Verify UPI at Table ${payload.tableNo} (₹${Number(payload.amount || 0).toFixed(0)}${utrSuffix})!`,
+              subtext: payload.utrLast4
+                ? `Guest submitted UPI payment with Ref/UTR ${payload.utrLast4}. Please verify on your soundbox or UPI app, then confirm.`
+                : "Guest submitted UPI payment. Please go to the table to verify the transaction on the guest's phone or soundbox, then confirm.",
               timestamp: new Date()
             });
             playUpiNotificationChime(soundEnabled);
@@ -1481,6 +1495,8 @@ export default function CaptainAppPage() {
       const splitGrandTotal = calculateOrdersItemsTotal(plan.movedItems, restaurantConfig);
       const splitOrderId = generateBatchUuid();
       const leadOrder = orders[0];
+      const splitB2b = orders.map(extractB2BFromOrder).find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
+      const splitB2bTag = splitB2b.gstin ? formatB2BNoteTag(splitB2b.gstin, splitB2b.company) : "";
 
       // 1. Insert settled child sub-check order
       const { error: insErr } = await supabase.from('orders').insert({
@@ -1494,13 +1510,16 @@ export default function CaptainAppPage() {
         items_json: plan.movedItems,
         customer_name: leadOrder?.customer_name || 'Dine-in Guest',
         customer_phone: leadOrder?.customer_phone || null,
-        note: `[SPLIT_CHECK] [tid:${table.id}] [SettledBy:${activeStaff?.name || 'Captain'}]`,
+        note: `[SPLIT_CHECK] [tid:${table.id}] [SettledBy:${activeStaff?.name || 'Captain'}]${splitB2bTag ? ` ${splitB2bTag}` : ''}`,
       });
       if (insErr) throw insErr;
 
       // 2. Shrink or close source orders
       for (const cancelItem of plan.ordersToCancel) {
-        await supabase.from('orders').update({ status: 'CANCELLED', note: cancelItem.nextNote }).eq('id', cancelItem.id);
+        const nextCancelNote = cancelItem.nextNote.includes('[SPLIT_TRANSFERRED]')
+          ? cancelItem.nextNote
+          : `${cancelItem.nextNote} [SPLIT_TRANSFERRED]`.trim();
+        await supabase.from('orders').update({ status: 'CANCELLED', note: nextCancelNote }).eq('id', cancelItem.id);
       }
       for (const shrink of plan.ordersToShrink) {
         const taxedRemainTotal = calculateOrdersItemsTotal(shrink.remainingItems, restaurantConfig);
@@ -1515,6 +1534,7 @@ export default function CaptainAppPage() {
         channel: 'DINE_IN',
         customerName: leadOrder?.customer_name || 'Dine-in Guest',
         customerPhone: leadOrder?.customer_phone || '',
+        buyerGstin: splitB2b.gstin || undefined,
         paymentMethod: paymentMethodVal,
         items: plan.movedItems,
         settings: restaurantConfig.taxSettings,
@@ -1913,9 +1933,12 @@ export default function CaptainAppPage() {
       }
 
       if (restaurant?.id) {
-        const allSettledItems = (matchedOrders.length > 0 ? matchedOrders : [order]).flatMap((o: any) =>
+        const allTargetOrders = matchedOrders.length > 0 ? matchedOrders : [order];
+        const allSettledItems = allTargetOrders.flatMap((o: any) =>
           Array.isArray(o.items_json) ? o.items_json : []
         );
+        const payableSummary = computeTablePayableSummary(allTargetOrders, restaurantConfig.taxSettings);
+        const b2bInfo = allTargetOrders.map(extractB2BFromOrder).find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
         void persistImmutableInvoice({
           supabase,
           restaurantId: restaurant.id,
@@ -1924,6 +1947,8 @@ export default function CaptainAppPage() {
           channel: "DINE_IN",
           customerName: order.customer_name || "Dine-in Guest",
           customerPhone: order.customer_phone || "",
+          buyerGstin: b2bInfo.gstin || undefined,
+          discountAmount: payableSummary.discountAmount > 0 ? payableSummary.discountAmount : undefined,
           paymentMethod: paymentMethodVal,
           items: allSettledItems,
           settings: restaurantConfig.taxSettings,
@@ -2056,8 +2081,9 @@ export default function CaptainAppPage() {
   const handleClearTable = (order: TableOrder, tenderMethod?: 'CASH' | 'EDC' | 'UPI_QR') => {
     const tableName = order.table_no || detailTable?.name || '';
     const tableOrders = getExactTableOrders(tableName, detailTable?.id);
-    const isUnpaid = tableOrders.some(o => o.payment_status !== 'PAID');
-    const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+    const resolvedOrders = tableOrders.length > 0 ? tableOrders : [order];
+    const isUnpaid = resolvedOrders.some(o => o.payment_status !== 'PAID');
+    const tableBill = computeTablePayableSummary(resolvedOrders, restaurantConfig.taxSettings).grandTotal;
 
     setClearTableConfirm({
       order,
@@ -2084,12 +2110,16 @@ export default function CaptainAppPage() {
   const handleVerifyUpiAndSettle = (order: TableOrder) => {
     const tableName = order.table_no || detailTable?.name || '';
     const tableOrders = getExactTableOrders(tableName, detailTable?.id);
-    const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+    const resolvedOrders = tableOrders.length > 0 ? tableOrders : [order];
+    const tableBill = computeTablePayableSummary(resolvedOrders, restaurantConfig.taxSettings).grandTotal;
+    const utrLast4 = extractGuestUtrFromNotes(resolvedOrders);
 
     setVerifyUpiConfirm({
       order,
       tableName,
-      tableBill
+      tableBill,
+      utrLast4: utrLast4 || undefined,
+      orders: resolvedOrders,
     });
   };
 
@@ -2103,6 +2133,51 @@ export default function CaptainAppPage() {
       paymentMethodVal: 'UPI',
       successMessage: `✅ Table ${tableName} UPI payment verified & confirmed!`,
     });
+  };
+
+  const handleRejectPendingUpi = async () => {
+    if (!verifyUpiConfirm) return;
+    const { order, tableName, orders: confirmOrders } = verifyUpiConfirm;
+    setVerifyUpiConfirm(null);
+    setDetailActionLoading(true);
+    try {
+      const targetOrders = confirmOrders && confirmOrders.length > 0 ? confirmOrders : [order];
+      for (const ord of targetOrders) {
+        let nextNote = (ord.note || "")
+          .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, "")
+          .trim();
+        nextNote = upsertGuestUtrTag(nextNote, "");
+        nextNote = upsertDiscountTag(nextNote, 0, 0);
+        await supabase
+          .from("orders")
+          .update({
+            payment_status: "PENDING",
+            payment_method: "PAY_LATER",
+            note: nextNote,
+          })
+          .eq("id", ord.id);
+      }
+      if (restaurant?.id && tableName) {
+        const ch = supabase.channel(`table_session_${restaurant.id}_${encodeURIComponent(tableName)}`);
+        ch.subscribe((status: string) => {
+          if (status === "SUBSCRIBED") {
+            ch.send({
+              type: "broadcast",
+              event: "payment_rejected",
+              payload: { tableNo: tableName, reason: "Payment not received yet on merchant UPI" },
+            });
+            setTimeout(() => supabase.removeChannel(ch), 1500);
+          }
+        });
+      }
+      setBellNotice(`⚠️ Reset UPI request for ${tableName} — guest phone unlocked to retry.`);
+      setTimeout(() => setBellNotice(null), 5000);
+    } catch (err: any) {
+      setBellNotice(`❌ Could not reset UPI request: ${err?.message || "Try again"}`);
+      setTimeout(() => setBellNotice(null), 5000);
+    } finally {
+      setDetailActionLoading(false);
+    }
   };
 
   // ──────────────────────────────────────────────────────────
@@ -2633,10 +2708,13 @@ export default function CaptainAppPage() {
                     >
                       <div>
                         {/* Top Header in Card: Table name + Status indicator */}
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
+                        <div className="flex flex-wrap items-start justify-between gap-1.5">
+                          <div className="min-w-0">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <h3 className="text-[17px] font-bold text-zinc-900 tracking-tight leading-none">
+                              <h3
+                                title={table.name}
+                                className="text-[16px] font-bold text-zinc-900 tracking-tight leading-snug break-words"
+                              >
                                 {table.name}
                               </h3>
                               {showTablePin && (
@@ -2647,7 +2725,7 @@ export default function CaptainAppPage() {
                               )}
                             </div>
                             {table.capacity && (
-                              <span className="text-[11px] text-zinc-400 font-medium block mt-1">
+                              <span className="text-[11px] text-zinc-400 font-medium block mt-0.5">
                                 {table.capacity} Seats
                               </span>
                             )}
@@ -3406,7 +3484,7 @@ export default function CaptainAppPage() {
                           <div className="flex items-center gap-1.5">
                             <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse" />
                             <h4 className="text-[12.5px] font-bold text-amber-950">
-                              Bill Requested · ₹{tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0).toFixed(0)}
+                              Bill Requested · ₹{computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal.toFixed(0)}
                             </h4>
                           </div>
                           <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-amber-200 text-amber-900">
@@ -3439,7 +3517,7 @@ export default function CaptainAppPage() {
                             type="button"
                             disabled={detailActionLoading}
                             onClick={() => {
-                              const totalBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+                              const totalBill = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal;
                               setDynamicQrTable({
                                 tableName: detailTable.name,
                                 tableBill: totalBill,
@@ -3496,7 +3574,7 @@ export default function CaptainAppPage() {
                         type="button"
                         disabled={detailActionLoading}
                         onClick={() => {
-                          const tableBill = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+                          const tableBill = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal;
                           setSettleSheetTable({
                             tableName: detailTable.name,
                             tableBill,
@@ -3543,12 +3621,12 @@ export default function CaptainAppPage() {
         }, 0);
         const billCalc = calculateBillTaxes({
           subtotal,
+          discountAmount: computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).discountAmount,
           isDineIn: true,
           settings: restaurantConfig.taxSettings,
         });
         const totalTaxes = billCalc.totalGst + billCalc.serviceChargeAmount;
-        const storedOrdersTotal = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-        const grandTotal = storedOrdersTotal > 0 ? storedOrdersTotal : billCalc.grandTotal;
+        const grandTotal = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal;
 
         return (
           <div 
@@ -3872,17 +3950,31 @@ export default function CaptainAppPage() {
             <p className="text-[13.5px] text-zinc-600 mt-2 leading-relaxed">
               Verify receipt of <strong className="text-zinc-900 text-[15px]">₹{verifyUpiConfirm.tableBill.toFixed(0)}</strong> for Table {verifyUpiConfirm.tableName}.
             </p>
-            <p className="text-[11.5px] text-zinc-400 mt-1">
+            {verifyUpiConfirm.utrLast4 && (
+              <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-50 border border-emerald-200 text-[12px] font-bold text-emerald-800">
+                <span>Guest Ref / UTR:</span>
+                <span className="font-mono tracking-wider">{verifyUpiConfirm.utrLast4}</span>
+              </div>
+            )}
+            <p className="text-[11.5px] text-zinc-400 mt-1.5">
               This confirms the guest&apos;s digital bill and marks the table settled.
             </p>
 
-            <div className="mt-5 flex items-center gap-2.5">
+            <div className="mt-5 flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setVerifyUpiConfirm(null)}
-                className="flex-1 py-3 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-semibold rounded-2xl text-[12.5px] transition-colors cursor-pointer"
+                className="py-3 px-3.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-semibold rounded-2xl text-[12px] transition-colors cursor-pointer"
               >
                 Cancel
+              </button>
+              <button
+                type="button"
+                disabled={detailActionLoading}
+                onClick={handleRejectPendingUpi}
+                className="py-3 px-3.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold rounded-2xl text-[12px] transition-colors cursor-pointer"
+              >
+                Not Received
               </button>
               <button
                 type="button"
@@ -3900,8 +3992,22 @@ export default function CaptainAppPage() {
 
       {/* ── MODAL 4: TableTapy Virtual Terminal Dynamic Table QR ── */}
       {dynamicQrTable && (() => {
-        const merchantVpa = (restaurant as any)?.upi_id || (restaurant as any)?.upi_vpa || "payments@tabletapy";
-        const upiDeepLink = `upi://pay?pa=${merchantVpa}&pn=${encodeURIComponent(restaurant?.name || 'Restaurant')}&am=${dynamicQrTable.tableBill.toFixed(0)}&cu=INR&tn=${encodeURIComponent(`Table ${dynamicQrTable.tableName} Bill`)}`;
+        const merchantVpa = resolveMerchantUpiId({
+          taxUpiId: restaurantConfig.taxSettings.upiId,
+          rowUpiId: (restaurant as any)?.upi_id,
+          rowVpa: (restaurant as any)?.upi_vpa,
+        });
+        const upiDeepLink = merchantVpa
+          ? buildUpiLinks({
+              vpa: merchantVpa,
+              merchantName: restaurant?.name || 'Restaurant',
+              amount: dynamicQrTable.tableBill,
+              tableNo: dynamicQrTable.tableName,
+              txRef: dynamicQrTable.orders[0]?.id
+                ? dynamicQrTable.orders[0].id.slice(0, 8).toUpperCase()
+                : `VT${Date.now().toString().slice(-6)}`,
+            }).standardUri
+          : '';
 
         return (
           <div 
@@ -3929,13 +4035,22 @@ export default function CaptainAppPage() {
                 </button>
               </div>
 
-              <div className="p-4 bg-white rounded-2xl border border-zinc-200 shadow-sm mt-4">
-                <QRCode 
-                  value={upiDeepLink} 
-                  size={190} 
-                  level="M"
-                />
-              </div>
+              {merchantVpa ? (
+                <div className="p-4 bg-white rounded-2xl border border-zinc-200 shadow-sm mt-4">
+                  <QRCode 
+                    value={upiDeepLink} 
+                    size={190} 
+                    level="M"
+                  />
+                </div>
+              ) : (
+                <div className="mt-4 p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-left space-y-1.5 w-full">
+                  <p className="text-[12.5px] font-bold">Merchant UPI ID not configured</p>
+                  <p className="text-[11.5px] text-amber-800 leading-relaxed">
+                    Add your UPI ID (VPA) in POS Settings → Tax & Billing Rules to generate live table UPI QRs.
+                  </p>
+                </div>
+              )}
 
               <div className="mt-3">
                 <span className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">
@@ -3945,12 +4060,14 @@ export default function CaptainAppPage() {
                   ₹{dynamicQrTable.tableBill.toFixed(0)}
                 </h2>
                 <p className="text-[11.5px] text-zinc-500 mt-0.5">
-                  Pre-filled in GPay, PhonePe, Paytm, BHIM, Cred
+                  {merchantVpa ? `Pay to ${merchantVpa} · GPay, PhonePe, Paytm, BHIM` : 'Settle below via Card, Cash, or External Counter QR'}
                 </p>
               </div>
 
               <p className="text-[11.5px] text-zinc-500 mt-3 bg-zinc-50 border border-zinc-200/70 p-2.5 rounded-xl w-full text-center">
-                Guest scans directly from your phone screen. Once soundbox chimes or payment is verified, tap below.
+                {merchantVpa
+                  ? 'Guest scans directly from your phone screen. Once soundbox chimes or payment is verified, tap below.'
+                  : 'Collect ₹' + dynamicQrTable.tableBill.toFixed(0) + ' via counter QR or Cash/EDC, then tap Confirm & Settle.'}
               </p>
 
               <div className="mt-4 w-full flex items-center gap-2">
@@ -4243,7 +4360,7 @@ export default function CaptainAppPage() {
 
       {/* ── SPLIT BILL MODAL (BY ITEM SETTLEMENT & EQUAL SPLIT) ── */}
       {splitBillModal && (() => {
-        const tableBillTotal = splitBillModal.orders.reduce((s, o) => s + (Number(o.total) || 0), 0);
+        const tableBillTotal = computeTablePayableSummary(splitBillModal.orders, restaurantConfig.taxSettings).grandTotal;
         const flatItems: Array<{ key: string; name: string; qty: number; price: number }> = [];
         splitBillModal.orders.forEach((ord) => {
           (ord.items_json || []).forEach((it: any, idx: number) => {

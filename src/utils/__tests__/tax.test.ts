@@ -4,6 +4,7 @@ import {
   calculateBillTaxes,
   calculateMixedBillTaxes,
   getFinancialYearLabel,
+  parseConfigFromRestaurant,
 } from "../tax";
 
 describe("Tax & Mixed GST Slab Engine", () => {
@@ -41,5 +42,10 @@ describe("Tax & Mixed GST Slab Engine", () => {
   it("handles Indian FY label transition across March 31 and April 1 IST", () => {
     expect(getFinancialYearLabel("2026-03-31T18:20:00Z")).toBe("25-26");
     expect(getFinancialYearLabel("2026-03-31T18:40:00Z")).toBe("26-27");
+  });
+
+  it("parses defaultPosMode safely from restaurant config JSON", () => {
+    expect(parseConfigFromRestaurant({ bg_image: JSON.stringify({ defaultPosMode: "TAKEAWAY" }) }).defaultPosMode).toBe("TAKEAWAY");
+    expect(parseConfigFromRestaurant({ bg_image: JSON.stringify({ defaultPosMode: "INVALID" }) }).defaultPosMode).toBe("DINE_IN");
   });
 });

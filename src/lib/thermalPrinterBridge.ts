@@ -214,13 +214,176 @@ export function isVirtualWindowsPrinter(name?: string): boolean {
   return VIRTUAL_PRINTER_PATTERNS.some((p) => lower.includes(p));
 }
 
+const THERMAL_PRINTER_HINTS = [
+  'epson', 'tm-', 'tvs', 'rp', 'rugtek', 'bixolon', 'xprinter', 'pos',
+  'thermal', 'receipt', '80mm', '58mm', 'bill', 'kot', 'star', 'citizen',
+  'everycom', 'rongta', 'goojprt', 'retsol', 'shreyans', 'bluetooth',
+];
+
+export function isThermalPrinterHint(name?: string): boolean {
+  if (!name) return false;
+  const lower = name.trim().toLowerCase();
+  return THERMAL_PRINTER_HINTS.some((h) => lower.includes(h));
+}
+
+export function normalizeWindowsPrinterName(name?: string): string {
+  if (!name) return '';
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/\s*\(copy\s+\d+\)\s*$/i, '')
+    .replace(/\s+/g, ' ');
+}
+
+export function findMatchingInstalledPrinter(configured: string, installed: string[]): string | null {
+  const trimmed = (configured || '').trim();
+  if (!trimmed || !Array.isArray(installed) || installed.length === 0) return null;
+
+  const exact = installed.find((p) => p.trim().toLowerCase() === trimmed.toLowerCase());
+  if (exact) return exact;
+
+  const physical = installed.filter((p) => !isVirtualWindowsPrinter(p));
+  const normTarget = normalizeWindowsPrinterName(trimmed);
+  if (!normTarget) return null;
+
+  const normMatch = physical.find((p) => normalizeWindowsPrinterName(p) === normTarget);
+  if (normMatch) return normMatch;
+
+  const partial = physical.find((p) => {
+    const normP = normalizeWindowsPrinterName(p);
+    return Boolean(normP) && (normP.includes(normTarget) || normTarget.includes(normP));
+  });
+  return partial || null;
+}
+
+/**
+ * Preserve per-PC local hardware bindings (USB Windows driver / COM serial port) when syncing
+ * shared station rules from Supabase across multiple terminals.
+ */
+export function mergeCloudAndLocalPrinterDevices(
+  cloudDevices: PrinterDevice[],
+  localDevices: PrinterDevice[]
+): PrinterDevice[] {
+  if (!Array.isArray(localDevices) || localDevices.length === 0) {
+    return cloudDevices;
+  }
+  const localById = new Map(localDevices.map((d) => [d.id, d]));
+  const localUsbOnly = localDevices.filter((d) => d.type === 'USB');
+  const cloudUsbOnly = cloudDevices.filter((d) => d.type === 'USB');
+
+  return cloudDevices.map((cloudDev) => {
+    if (cloudDev.type !== 'USB' && cloudDev.type !== 'BLUETOOTH') {
+      return cloudDev;
+    }
+    const matchedLocal =
+      localById.get(cloudDev.id) ||
+      (cloudDev.type === 'USB' && localUsbOnly.length === 1 && cloudUsbOnly.length === 1
+        ? localUsbOnly[0]
+        : undefined);
+
+    if (!matchedLocal || matchedLocal.type !== cloudDev.type) {
+      return cloudDev;
+    }
+
+    const hasLocalBinding = Boolean(
+      (matchedLocal.windowsPrinterName && matchedLocal.windowsPrinterName.trim()) ||
+        (matchedLocal.serialPort && matchedLocal.serialPort.trim())
+    );
+    if (!hasLocalBinding) {
+      return cloudDev;
+    }
+
+    return {
+      ...cloudDev,
+      windowsPrinterName: matchedLocal.windowsPrinterName || '',
+      serialPort: matchedLocal.serialPort,
+      baudRate: matchedLocal.baudRate ?? cloudDev.baudRate,
+      gdiMode: typeof matchedLocal.gdiMode === 'boolean' ? matchedLocal.gdiMode : cloudDev.gdiMode,
+    };
+  });
+}
+
+/**
+ * Reconcile USB printer bindings against the Windows printers & COM ports physically present
+ * on this PC so stale cloud names, "(Copy N)" renames, or blank first-boot defaults bind automatically.
+ */
+export function reconcilePrinterDevicesWithInstalled(
+  devices: PrinterDevice[],
+  installedPrinters: string[],
+  serialPorts: SerialPortInfo[] = []
+): { devices: PrinterDevice[]; changed: boolean; boundLabels: string[] } {
+  if (!Array.isArray(devices) || devices.length === 0) {
+    return { devices: devices || [], changed: false, boundLabels: [] };
+  }
+
+  const physical = sortPrintersThermalFirst(installedPrinters).filter((p) => !isVirtualWindowsPrinter(p));
+  const thermalPhysical = physical.filter((p) => isThermalPrinterHint(p));
+  const usbSerials = serialPorts.filter((sp) => sp.label.toLowerCase().includes('usb'));
+  const singleFallbackPrinter =
+    physical.length === 1
+      ? physical[0]
+      : thermalPhysical.length === 1
+        ? thermalPhysical[0]
+        : '';
+
+  let changed = false;
+  const boundLabels: string[] = [];
+
+  const next = devices.map((dev) => {
+    if (dev.type !== 'USB' || dev.enabled === false) {
+      return dev;
+    }
+
+    if (dev.serialPort && dev.serialPort.trim()) {
+      return dev;
+    }
+
+    const currentWin = (dev.windowsPrinterName || '').trim();
+    const matched = currentWin ? findMatchingInstalledPrinter(currentWin, installedPrinters) : null;
+
+    if (matched) {
+      if (matched !== dev.windowsPrinterName) {
+        changed = true;
+        boundLabels.push(`${dev.name} -> ${matched}`);
+        return { ...dev, windowsPrinterName: matched };
+      }
+      return dev;
+    }
+
+    // Blank / unconfigured default station: auto-bind best physical thermal printer or single USB COM port
+    if (!currentWin) {
+      if (physical.length > 0) {
+        changed = true;
+        boundLabels.push(`${dev.name} -> ${physical[0]}`);
+        return { ...dev, windowsPrinterName: physical[0] };
+      }
+      if (usbSerials.length === 1) {
+        changed = true;
+        boundLabels.push(`${dev.name} -> ${usbSerials[0].port}`);
+        return { ...dev, serialPort: usbSerials[0].port, baudRate: dev.baudRate || 9600 };
+      }
+      return dev;
+    }
+
+    // Stale cloud/other-PC printer name missing on this PC: auto-rescue if unambiguous physical printer exists
+    if (singleFallbackPrinter) {
+      changed = true;
+      boundLabels.push(`${dev.name} -> ${singleFallbackPrinter}`);
+      return { ...dev, windowsPrinterName: singleFallbackPrinter };
+    }
+
+    return dev;
+  });
+
+  return { devices: next, changed, boundLabels };
+}
+
 function sortPrintersThermalFirst(printers: string[]): string[] {
-  const thermalHints = ['epson', 'tm-', 'tvs', 'rp', 'rugtek', 'bixolon', 'xprinter', 'pos', 'thermal', 'receipt', '80mm', '58mm', 'bill', 'kot', 'star', 'citizen', 'everycom', 'rongta'];
   return [...printers].sort((a, b) => {
     const aVirt = isVirtualWindowsPrinter(a) ? 2 : 0;
     const bVirt = isVirtualWindowsPrinter(b) ? 2 : 0;
-    const aTherm = thermalHints.some((h) => a.toLowerCase().includes(h)) ? -1 : 0;
-    const bTherm = thermalHints.some((h) => b.toLowerCase().includes(h)) ? -1 : 0;
+    const aTherm = isThermalPrinterHint(a) ? -1 : 0;
+    const bTherm = isThermalPrinterHint(b) ? -1 : 0;
     return (aVirt + aTherm) - (bVirt + bTherm);
   });
 }
@@ -237,8 +400,10 @@ function getDeviceEndpointKey(device: PrinterDevice): string {
     const port = Math.max(1, Math.min(65535, Math.floor(Number(device.port) || 9100)));
     return `net:${ip}:${port}`;
   }
+  if (device.serialPort && device.serialPort.trim()) {
+    return `com:${device.serialPort.trim().toUpperCase()}`;
+  }
   if (device.type === 'BLUETOOTH') {
-    if (device.serialPort) return `com:${device.serialPort.trim().toUpperCase()}`;
     if (device.windowsPrinterName) return `usb:${device.windowsPrinterName.trim().toLowerCase()}`;
     return `bt:${(device.bluetoothName || device.name || 'ble').trim().toLowerCase()}`;
   }
@@ -477,8 +642,10 @@ export async function syncPrinterDevicesFromCloud(
           (cloudUpdatedAt && (!localUpdatedAt || cloudUpdatedAt > localUpdatedAt));
 
         if (cloudIsNewer) {
-          saveStoredPrinterDevices(cloudDevices, cloudUpdatedAt || new Date().toISOString());
-          return cloudDevices;
+          const merged = mergeCloudAndLocalPrinterDevices(cloudDevices, localDevices);
+          saveStoredPrinterDevices(merged, cloudUpdatedAt || new Date().toISOString());
+          void reconcileLocalUsbPrinters();
+          return merged;
         }
       } else if (localDevices.length > 0) {
         await savePrinterDevicesToCloud(supabase, restaurantId, localDevices);
@@ -488,7 +655,59 @@ export async function syncPrinterDevicesFromCloud(
     console.warn('[Thermal Bridge] Could not hydrate printer devices from Supabase:', err);
   }
 
+  void reconcileLocalUsbPrinters();
   return localDevices.length > 0 ? localDevices : getStoredPrinterDevices();
+}
+
+let activeReconcilePromise: Promise<{
+  devices: PrinterDevice[];
+  changed: boolean;
+  boundLabels: string[];
+}> | null = null;
+
+/**
+ * Inspect Windows printers & COM ports on this PC and repair empty or stale USB bindings locally.
+ */
+export async function reconcileLocalUsbPrinters(
+  devicesInput?: PrinterDevice[]
+): Promise<{ devices: PrinterDevice[]; changed: boolean; boundLabels: string[] }> {
+  const current = devicesInput || getStoredPrinterDevices();
+  if (typeof window === 'undefined' || (!isTauriEnvironment() && !getLocalPrintBridgeUrl())) {
+    const isLocalHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+    if (!isLocalHost) {
+      return { devices: current, changed: false, boundLabels: [] };
+    }
+  }
+
+  if (!devicesInput && activeReconcilePromise) {
+    return activeReconcilePromise;
+  }
+
+  const run = async () => {
+    try {
+      const [installed, ports] = await Promise.all([
+        getInstalledPrinters(),
+        getSerialComPorts(),
+      ]);
+      const result = reconcilePrinterDevicesWithInstalled(current, installed, ports);
+      if (result.changed) {
+        saveStoredPrinterDevices(result.devices);
+      }
+      return result;
+    } catch {
+      return { devices: current, changed: false, boundLabels: [] };
+    } finally {
+      if (!devicesInput) activeReconcilePromise = null;
+    }
+  };
+
+  if (!devicesInput) {
+    activeReconcilePromise = run();
+    return activeReconcilePromise;
+  }
+  return run();
 }
 
 /**
@@ -654,33 +873,103 @@ export async function testPingSpecificDevice(device: PrinterDevice): Promise<{ s
       : { success: false, message: 'Click Pair BLE Printer in Settings first.' };
   }
 
-  // USB: check if Windows driver is reachable in installed printers
+  // USB: check COM port or Windows driver on this PC
+  if (device.serialPort && device.serialPort.trim()) {
+    const ports = await getSerialComPorts();
+    const found = ports.some((p) => p.port.toUpperCase() === device.serialPort?.trim().toUpperCase());
+    return found
+      ? { success: true, message: `USB Serial COM port ${device.serialPort} is ready` }
+      : { success: false, message: `USB COM port ${device.serialPort} is not active. Check USB cable and power.` };
+  }
+
   const installed = await getInstalledPrinters();
   const target = device.windowsPrinterName || '';
-  if (!target) {
-    const firstReal = installed.find((p) => !isVirtualWindowsPrinter(p));
-    if (firstReal) {
-      return { success: true, message: `Physical USB printer detected ("${firstReal}")` };
-    }
-    return { success: false, message: `No physical USB thermal printer detected on Windows. Connect your printer and run Scan USB.` };
-  }
   if (isVirtualWindowsPrinter(target)) {
     return {
       success: false,
       message: `"${target}" is a Windows virtual document printer (not an ESC/POS thermal printer). Select your USB POS printer driver.`,
     };
   }
-  const found = installed.some(p => p.toLowerCase().includes(target.toLowerCase()));
-  if (found) {
-    return { success: true, message: `Connected to Windows printer driver "${target}"` };
+  const physical = sortPrintersThermalFirst(installed).filter((p) => !isVirtualWindowsPrinter(p));
+  if (!target) {
+    if (physical.length > 0) {
+      return { success: true, message: `Physical USB printer detected ("${physical[0]}")` };
+    }
+    return {
+      success: false,
+      message: isTauriEnvironment()
+        ? `No physical USB thermal printer detected in Windows. Install its driver (or Generic / Text Only on USB001) and click Scan USB.`
+        : `USB printer detection requires TableTapy Desktop (.exe) or configuring a Local Print Bridge URL in Settings.`,
+    };
   }
-  return { success: false, message: `Printer "${target}" not found in Windows installed printers. Run Scan USB.` };
+  const matched = findMatchingInstalledPrinter(target, installed);
+  if (matched) {
+    return { success: true, message: `Connected to Windows printer driver "${matched}"` };
+  }
+  if (physical.length === 1) {
+    return { success: true, message: `Fallback physical USB printer ready ("${physical[0]}") — click Scan USB to update binding.` };
+  }
+  return { success: false, message: `Printer "${target}" not found on this PC. Click Scan USB in Settings.` };
 }
 
 /** Check if at least one enabled Kitchen KOT printer is configured */
 export function hasConfiguredKotPrinter(): boolean {
   const devices = getStoredPrinterDevices();
   return devices.some(d => d.enabled && d.roles.includes('KOT'));
+}
+
+function isSpoolerRawRejection(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.includes('writeprinter') ||
+    lower.includes('startdocprinter') ||
+    lower.includes('startpageprinter') ||
+    lower.includes('rejected raw') ||
+    lower.includes('datatype') ||
+    lower.includes('1804')
+  );
+}
+
+async function printViaTauriWinSpoolWithFallback(
+  invoke: <T = any>(cmd: string, args?: Record<string, any>) => Promise<T>,
+  deviceName: string,
+  winName: string,
+  gdiMode: boolean,
+  rawBytes: number[],
+  plainText: string,
+  paperWidth: '80MM' | '58MM',
+  totalCopies: number
+): Promise<void> {
+  if (gdiMode) {
+    await invoke('print_gdi_text', {
+      printerName: winName,
+      plainText,
+      paperWidth,
+      copies: totalCopies,
+    });
+    return;
+  }
+
+  try {
+    await invoke('print_raw_escpos', {
+      printerName: winName,
+      data: rawBytes,
+      copies: totalCopies,
+    });
+  } catch (rawErr: any) {
+    const rawMsg = typeof rawErr === 'string' ? rawErr : rawErr?.message || '';
+    if (isSpoolerRawRejection(rawMsg)) {
+      console.warn(`[Thermal Bridge] RAW rejected by "${deviceName}", falling back natively to Windows GDI...`);
+      await invoke('print_gdi_text', {
+        printerName: winName,
+        plainText,
+        paperWidth,
+        copies: totalCopies,
+      });
+      return;
+    }
+    throw rawErr;
+  }
 }
 
 /**
@@ -712,26 +1001,17 @@ async function attemptPrintOnce(
           return { success: true };
         }
         if (device.windowsPrinterName && device.windowsPrinterName.trim()) {
-          try {
-            await invoke('print_raw_escpos', {
-              printerName: device.windowsPrinterName.trim(),
-              data: rawBytes,
-              copies: totalCopies,
-            });
-            return { success: true };
-          } catch (rawErr: any) {
-            const rawMsg = typeof rawErr === 'string' ? rawErr : rawErr?.message || '';
-            if (rawMsg.includes('rejected RAW') || rawMsg.includes('StartDocPrinter') || rawMsg.includes('WritePrinter')) {
-              await invoke('print_gdi_text', {
-                printerName: device.windowsPrinterName.trim(),
-                plainText,
-                paperWidth,
-                copies: totalCopies,
-              });
-              return { success: true };
-            }
-            throw rawErr;
-          }
+          await printViaTauriWinSpoolWithFallback(
+            invoke,
+            device.name,
+            device.windowsPrinterName.trim(),
+            Boolean(device.gdiMode),
+            rawBytes,
+            plainText,
+            paperWidth,
+            totalCopies
+          );
+          return { success: true };
         }
         return {
           success: false,
@@ -752,7 +1032,7 @@ async function attemptPrintOnce(
     return { ...btRes, transient: false };
   }
 
-  // 1. Native Desktop Tauri Engine (handles RAW ESC/POS, automatic GDI fallback, and Network TCP natively)
+  // 1. Native Desktop Tauri Engine (handles COM Serial USB, RAW ESC/POS, automatic GDI fallback, and Network TCP natively)
   if (isTauriEnvironment()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
@@ -770,44 +1050,29 @@ async function attemptPrintOnce(
         return { success: true };
       }
 
-      const winName = (device.windowsPrinterName || '').trim();
-      if (device.gdiMode) {
-        await invoke('print_gdi_text', {
-          printerName: winName,
-          plainText,
-          paperWidth,
-          copies: totalCopies,
-        });
-        return { success: true };
-      }
-
       const rawBytes = buildEscposByteArray(payloadChit);
-      try {
-        await invoke('print_raw_escpos', {
-          printerName: winName,
+      if (device.serialPort && device.serialPort.trim()) {
+        await invoke('print_serial_escpos', {
+          portName: device.serialPort.trim().toUpperCase(),
+          baudRate: Math.max(1200, Math.floor(Number(device.baudRate) || 9600)),
           data: rawBytes,
           copies: totalCopies,
         });
         return { success: true };
-      } catch (rawErr: any) {
-        const rawMsg = typeof rawErr === 'string' ? rawErr : rawErr?.message || '';
-        const isSpoolerRawReject =
-          rawMsg.includes('WritePrinter') ||
-          rawMsg.includes('StartDocPrinter') ||
-          rawMsg.includes('rejected RAW');
-
-        if (isSpoolerRawReject) {
-          console.warn(`[Thermal Bridge] RAW rejected by "${device.name}", falling back natively to Windows GDI...`);
-          await invoke('print_gdi_text', {
-            printerName: winName,
-            plainText,
-            paperWidth,
-            copies: totalCopies,
-          });
-          return { success: true };
-        }
-        throw rawErr;
       }
+
+      const winName = (device.windowsPrinterName || '').trim();
+      await printViaTauriWinSpoolWithFallback(
+        invoke,
+        device.name,
+        winName,
+        Boolean(device.gdiMode),
+        rawBytes,
+        plainText,
+        paperWidth,
+        totalCopies
+      );
+      return { success: true };
     } catch (err: any) {
       const msg = typeof err === 'string' ? err : err?.message || `Desktop print error for ${device.name}`;
       console.warn(`[Thermal Bridge] Tauri print error for "${device.name}":`, msg);
@@ -1151,6 +1416,7 @@ export async function printThermalChit(
   options?: {
     printerName?: string;
     fallbackCallback?: () => void;
+    allowDesktopDialogFallback?: boolean;
   }
 ): Promise<{ success: boolean; method: 'tauri_direct' | 'web_fallback' | 'failed'; error?: string }> {
   try {
@@ -1335,7 +1601,13 @@ export async function printThermalChit(
       }));
     }
 
-    if (options?.fallbackCallback && !isTauriEnvironment()) {
+    const allowDesktopBackup =
+      options?.allowDesktopDialogFallback === true ||
+      (chit.type !== 'KOT' &&
+        typeof window !== 'undefined' &&
+        localStorage.getItem('tabletapy_desktop_dialog_fallback') === 'true');
+
+    if (options?.fallbackCallback && (!isTauriEnvironment() || allowDesktopBackup)) {
       options.fallbackCallback();
       return { success: true, method: 'web_fallback' };
     }

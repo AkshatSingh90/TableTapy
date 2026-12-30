@@ -4,13 +4,13 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
+  LayoutGrid,
   Menu,
   Settings,
   LogOut,
   QrCode,
   Users,
   UtensilsCrossed,
-  MonitorPlay,
   BarChart3,
   Package,
   Megaphone,
@@ -66,6 +66,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [dashboardRestaurantId, setDashboardRestaurantId] = useState<string>("");
   const [posRestaurantRow, setPosRestaurantRow] = useState<any>(null);
   const [posMode, setPosMode] = useState<"DINE_IN" | "TAKEAWAY">("DINE_IN");
+  const [posNavStats, setPosNavStats] = useState<{
+    floorAlerts: number;
+    occupiedTables: number;
+    takeawayToday: number;
+    takeawayQueue: number;
+  }>({
+    floorAlerts: 0,
+    occupiedTables: 0,
+    takeawayToday: 0,
+    takeawayQueue: 0,
+  });
   const [activeShift, setActiveShift] = useState<ActiveShiftSession | null>(null);
   const [adminUnlocked, setAdminUnlocked] = useState(false);
   const [adminPinSet, setAdminPinSet] = useState(false);
@@ -108,8 +119,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     const onPrintFailed = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
-      const errMsg = String(detail?.error || "Check Settings -> POS & Hardware.").trim();
-      showDashboardAlert(`Print failed: ${errMsg}`, "error", 9000, { alertKey: "print-failed" });
+      const chitType = detail?.chit?.type;
+      const label =
+        chitType === "KOT"
+          ? "Kitchen KOT"
+          : chitType === "BILL" || chitType === "TOKEN"
+            ? "Customer Bill"
+            : "Printer";
+      const errMsg = String(detail?.error || "Open Settings -> Printers -> Scan USB to check printer.").trim();
+      showDashboardAlert(`${label} print failed: ${errMsg}`, "error", 12000, { alertKey: "print-failed" });
     };
     window.addEventListener("tabletapy_print_failed", onPrintFailed);
 
@@ -159,18 +177,37 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     }
   };
 
-  // Sync POS mode from POS terminal events
+  // Sync POS mode & live badge telemetry from POS terminal events
   useEffect(() => {
     const handler = (e: any) => {
-      if (e.detail) setPosMode(e.detail);
+      if (e.detail === "DINE_IN" || e.detail === "TAKEAWAY") {
+        setPosMode(e.detail);
+      }
+    };
+    const statsHandler = (e: any) => {
+      if (e.detail && typeof e.detail === "object") {
+        setPosNavStats({
+          floorAlerts: Number(e.detail.floorAlerts || 0),
+          occupiedTables: Number(e.detail.occupiedTables || 0),
+          takeawayToday: Number(e.detail.takeawayToday || 0),
+          takeawayQueue: Number(e.detail.takeawayQueue || 0),
+        });
+      }
     };
     window.addEventListener("pos_mode_sync", handler);
-    return () => window.removeEventListener("pos_mode_sync", handler);
+    window.addEventListener("pos_nav_stats", statsHandler);
+    return () => {
+      window.removeEventListener("pos_mode_sync", handler);
+      window.removeEventListener("pos_nav_stats", statsHandler);
+    };
   }, []);
 
   const handleSwitchPosMode = (mode: "DINE_IN" | "TAKEAWAY") => {
     setPosMode(mode);
     if (typeof window !== "undefined") {
+      try {
+        sessionStorage.setItem("tabletapy_nav_target_mode", mode);
+      } catch {}
       window.dispatchEvent(new CustomEvent("pos_mode_change", { detail: mode }));
     }
   };
@@ -230,18 +267,30 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       const isLocalhost = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
       const isBundledDesktop = isDesktopAppRuntime() || window.location.hostname === "tauri.localhost" || window.location.hostname.endsWith(".tauri.localhost");
       if (isLocalhost || isBundledDesktop) {
-        navigator.serviceWorker.getRegistrations().then((registrations) => {
-          for (const reg of registrations) {
-            reg.unregister();
-          }
-        });
-        if ("caches" in window) {
-          caches.keys().then((names) => {
-            for (const name of names) {
-              caches.delete(name);
+        const hadController = Boolean(navigator.serviceWorker.controller);
+        void (async () => {
+          let unregisteredAny = false;
+          try {
+            const registrations = await navigator.serviceWorker.getRegistrations();
+            for (const reg of registrations) {
+              if (await reg.unregister()) unregisteredAny = true;
             }
-          });
-        }
+          } catch {}
+          if ("caches" in window) {
+            try {
+              const names = await caches.keys();
+              await Promise.all(names.map((name) => caches.delete(name)));
+            } catch {}
+          }
+          if (
+            (hadController || unregisteredAny) &&
+            typeof sessionStorage !== "undefined" &&
+            !sessionStorage.getItem("tabletapy_sw_purged_reload")
+          ) {
+            sessionStorage.setItem("tabletapy_sw_purged_reload", "1");
+            window.location.reload();
+          }
+        })();
       } else {
         navigator.serviceWorker
           .register("/sw.js")
@@ -582,7 +631,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             title: "OVERVIEW",
             items: [
               { name: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
-              { name: "POS", href: "/dashboard/pos", icon: MonitorPlay },
+              { name: "Floor Map", href: "/dashboard/pos?mode=DINE_IN", icon: LayoutGrid },
+              { name: "Takeaway", href: "/dashboard/pos?mode=TAKEAWAY", icon: ShoppingBag },
             ],
           },
           {
@@ -702,32 +752,52 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </Link>
         </div>
 
-        {/* Center: Dine-In / Takeaway Toggle (ONLY for /dashboard/pos) */}
+        {/* Center: Floor Map / Takeaway Switcher (ONLY for /dashboard/pos) */}
         {pathname === "/dashboard/pos" && (
-          <div className="backdrop-blur-2xl bg-zinc-100/90 p-1 rounded-xl flex items-center gap-1 border border-zinc-200/60">
+          <div className="backdrop-blur-2xl bg-zinc-100/90 p-1 rounded-xl flex items-center gap-1 border border-zinc-200/70 shadow-2xs">
             <button
               type="button"
               onClick={() => handleSwitchPosMode("DINE_IN")}
-              className={`py-1 px-3 rounded-lg flex items-center gap-1.5 text-xs transition-all cursor-pointer ${
+              title="Switch to Floor Map (F2)"
+              className={`py-1.5 px-3 sm:px-3.5 rounded-lg flex items-center gap-1.5 text-xs transition-all cursor-pointer whitespace-nowrap ${
                 posMode === "DINE_IN"
-                  ? "bg-white shadow-xs text-zinc-900 font-bold "
-                  : "text-zinc-500 hover:text-zinc-800 font-medium hover:bg-white/[0.04]"
+                  ? "bg-white shadow-xs text-zinc-950 font-bold"
+                  : "text-zinc-600 hover:text-zinc-900 font-semibold hover:bg-white/60"
               }`}
             >
-              <UtensilsCrossed size={13} className={posMode === "DINE_IN" ? "text-[#E46254] " : "text-zinc-400"} />
-              <span>Dine-In</span>
+              <LayoutGrid size={13} className={posMode === "DINE_IN" ? "text-[#E46254]" : "text-zinc-400"} />
+              <span>Floor Map</span>
+              {posNavStats.floorAlerts > 0 ? (
+                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-[#E46254] text-white text-[10px] font-bold tabular-nums leading-tight">
+                  {posNavStats.floorAlerts}
+                </span>
+              ) : posNavStats.occupiedTables > 0 ? (
+                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-zinc-200/80 text-zinc-700 text-[10px] font-bold tabular-nums leading-tight">
+                  {posNavStats.occupiedTables}
+                </span>
+              ) : null}
             </button>
             <button
               type="button"
               onClick={() => handleSwitchPosMode("TAKEAWAY")}
-              className={`py-1 px-3 rounded-lg flex items-center gap-1.5 text-xs transition-all cursor-pointer ${
+              title="Switch to Takeaway / Parcel Terminal (F2)"
+              className={`py-1.5 px-3 sm:px-3.5 rounded-lg flex items-center gap-1.5 text-xs transition-all cursor-pointer whitespace-nowrap ${
                 posMode === "TAKEAWAY"
-                  ? "bg-white shadow-xs text-zinc-900 font-bold "
-                  : "text-zinc-500 hover:text-zinc-800 font-medium hover:bg-white/[0.04]"
+                  ? "bg-white shadow-xs text-zinc-950 font-bold"
+                  : "text-zinc-600 hover:text-zinc-900 font-semibold hover:bg-white/60"
               }`}
             >
-              <ShoppingBag size={13} className={posMode === "TAKEAWAY" ? "text-[#E46254] " : "text-zinc-400"} />
+              <ShoppingBag size={13} className={posMode === "TAKEAWAY" ? "text-[#E46254]" : "text-zinc-400"} />
               <span>Takeaway</span>
+              {posNavStats.takeawayQueue > 0 ? (
+                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-500 text-white text-[10px] font-bold tabular-nums leading-tight">
+                  {posNavStats.takeawayQueue}
+                </span>
+              ) : posNavStats.takeawayToday > 0 ? (
+                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-zinc-200/80 text-zinc-700 text-[10px] font-bold tabular-nums leading-tight">
+                  {posNavStats.takeawayToday}
+                </span>
+              ) : null}
             </button>
           </div>
         )}
@@ -883,8 +953,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               </h3>
               <div className="space-y-0.5">
                 {group.items.map((item) => {
-                  const isActive = pathname === item.href;
-                  const isDisabled = hasRestaurant === false && item.href !== "/dashboard";
+                  const baseHref = item.href.split("?")[0];
+                  const isPosTarget = baseHref === "/dashboard/pos";
+                  const targetPosMode = item.href.includes("mode=TAKEAWAY") ? "TAKEAWAY" : "DINE_IN";
+                  const isActive = isPosTarget
+                    ? pathname === "/dashboard/pos" && posMode === targetPosMode
+                    : pathname === baseHref;
+                  const isDisabled = hasRestaurant === false && baseHref !== "/dashboard";
 
                   if (isDisabled) {
                     return (
@@ -903,7 +978,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     <Link
                       key={item.name}
                       href={item.href}
-                      onClick={() => setIsOpen(false)}
+                      onClick={(e) => {
+                        if (isPosTarget) {
+                          if (pathname === "/dashboard/pos") {
+                            e.preventDefault();
+                            handleSwitchPosMode(targetPosMode);
+                          } else {
+                            handleSwitchPosMode(targetPosMode);
+                          }
+                        }
+                        setIsOpen(false);
+                      }}
                       className={`group w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition-all duration-150 cursor-pointer text-left relative ${
                         isActive
                           ? "bg-[#E46254]/[0.08] text-[#E46254] font-bold "
@@ -920,7 +1005,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                         }`}
                       />
                       <span>{item.name}</span>
-                      {adminPinSet && !adminUnlocked && isAdminPinProtectedPath(item.href) && (
+                      {adminPinSet && !adminUnlocked && isAdminPinProtectedPath(baseHref) && (
                         <Lock size={11} className="ml-auto text-zinc-300 shrink-0" />
                       )}
                     </Link>

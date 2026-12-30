@@ -10,6 +10,7 @@ export interface AccountingInvoiceRecord {
   dateIso: string;
   customerName: string;
   buyerGstin?: string;
+  hsnCode?: string;
   paymentMethod: string;
   subtotal: number;
   discountAmount: number;
@@ -156,7 +157,7 @@ export function buildZohoBooksCsv(records: AccountingInvoiceRecord[]): string {
       esc(r.customerName || "Walk-in Guest"),
       esc(r.buyerGstin || ""),
       esc(r.paymentMethod),
-      "996331",
+      esc(r.hsnCode || "996331"),
       r.isCreditNote ? -r.taxableAmount.toFixed(2) : r.taxableAmount.toFixed(2),
       r.isCreditNote ? -r.cgstAmount.toFixed(2) : r.cgstAmount.toFixed(2),
       r.isCreditNote ? -r.sgstAmount.toFixed(2) : r.sgstAmount.toFixed(2),

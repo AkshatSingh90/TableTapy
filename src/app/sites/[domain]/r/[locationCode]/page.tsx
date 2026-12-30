@@ -56,6 +56,7 @@ import {
   calculateMixedBillTaxes,
 
 } from "@/utils/tax";
+import { resolveMerchantUpiId } from "@/utils/paymentHelpers";
 import { SyncBus } from "@/utils/syncBus";
 import {
   PromotionsConfig,
@@ -1934,6 +1935,16 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
               activePaymentLockRef.current = null;
 
               setSyncToast('Payment hold released. You can now settle the bill.');
+
+            })
+
+            .on('broadcast', { event: 'payment_rejected' }, ({ payload }: any) => {
+
+              setActivePaymentLock(null);
+
+              activePaymentLockRef.current = null;
+
+              setSyncToast(payload?.reason || 'Counter has not received payment yet. Please retry or pay Cash.');
 
             })
 
@@ -5073,7 +5084,12 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           orders={tableOrders} 
 
-          upiId={restData?.upi_id || restData?.upi_vpa}
+          upiId={resolveMerchantUpiId({
+            taxUpiId: restaurantConfig.taxSettings.upiId,
+            configUpiId: restaurantConfig.upiId,
+            rowUpiId: restData?.upi_id,
+            rowVpa: restData?.upi_vpa,
+          })}
 
           promotionsConfig={promotionsConfig}
 

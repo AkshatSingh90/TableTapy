@@ -8,6 +8,7 @@ import { calculateBillTaxes, DEFAULT_RESTAURANT_CONFIG, parseConfigFromRestauran
 import { OrderAuditLogRow, readLocalAuditLogs } from "@/utils/auditLogger";
 import { ShiftClosureRecord } from "@/components/ShiftCloseModal";
 import {
+  buildAccountingRecordsFromOrders,
   buildCaFilingPackRows,
   buildDaypartBreakdown,
   buildGuestQualityStats,
@@ -18,10 +19,13 @@ import {
   classifyTender,
   computeOwnerBrief,
   evaluateOrdersIntelligence,
+  extractCatalogMeta,
   extractOrderDiscount,
   isTakeawayOrder,
   parseOrderLineItems,
 } from "@/utils/ownerIntelligence";
+import { ItemCatalogMeta } from "@/utils/menuCatalogMeta";
+import { buildGstr1PortalJson } from "@/utils/gstr1Engine";
 import {
   DailySalesVisualAndDayparts,
   MenuEngineeringGrid,
@@ -92,6 +96,7 @@ export default function AdminReportsPage() {
   const [liveUnpaidOrders, setLiveUnpaidOrders] = useState<any[]>([]);
   const [baselineOrders, setBaselineOrders] = useState<any[]>([]);
   const [menuCategoryMap, setMenuCategoryMap] = useState<Record<string, string>>({});
+  const [menuMetaMap, setMenuMetaMap] = useState<Record<string, ItemCatalogMeta>>({});
   const [itemCostMap, setItemCostMap] = useState<Record<string, number>>({});
   const [shifts, setShifts] = useState<ShiftClosureRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<OrderAuditLogRow[]>([]);
@@ -127,7 +132,7 @@ export default function AdminReportsPage() {
             .gte("created_at", start.toISOString())
             .lte("created_at", end.toISOString())
             .order("created_at", { ascending: false }),
-          supabase.from("menu_items_v2").select("id, name, category").eq("restaurant_id", restaurantId),
+          supabase.from("menu_items_v2").select("id, name, category, description").eq("restaurant_id", restaurantId),
           supabase
             .from("shift_closures")
             .select("*")
@@ -163,10 +168,13 @@ export default function AdminReportsPage() {
         setBaselineOrders(matchingWeekdayOrders);
 
         const catMap: Record<string, string> = {};
+        const nextMetaMap: Record<string, ItemCatalogMeta> = {};
         (menuRes.data || []).forEach((m: any) => {
           if (m.name && m.category) catMap[m.name.toLowerCase()] = m.category;
+          if (m.name) nextMetaMap[m.name.toLowerCase().trim()] = extractCatalogMeta(m).meta;
         });
         setMenuCategoryMap(catMap);
+        setMenuMetaMap(nextMetaMap);
 
         try {
           const { data: costRows, error: costErr } = await supabase
@@ -395,7 +403,14 @@ export default function AdminReportsPage() {
       cashTotal: cash,
       voidedTotal,
     });
-    const caPack = buildCaFilingPackRows(paidOrders, restConfig);
+    const caPack = buildCaFilingPackRows(paidOrders, restConfig, {
+      menuMetaMap,
+      creditNotes,
+      supplierGstin: restaurant?.gstin || restConfig.taxSettings.gstin || "",
+      cancelledCount: cancelledOrders.length,
+      periodLabel: dateRange.label,
+      gstMonth: dateRange.start.toISOString().slice(0, 7),
+    });
 
     const flaggedBillCount = paidOrders.filter((o) => billIntel[o.id]?.isFlagged).length;
     const b2bBillCount = paidOrders.filter((o) => Boolean(billIntel[o.id]?.b2b.gstin)).length;
@@ -457,7 +472,7 @@ export default function AdminReportsPage() {
       flaggedBillCount,
       b2bBillCount,
     };
-  }, [allOrders, liveUnpaidOrders, baselineOrders, restConfig, menuCategoryMap, auditLogs, shifts, itemCostMap, restaurant?.name, dateRange]);
+  }, [allOrders, liveUnpaidOrders, baselineOrders, restConfig, menuCategoryMap, menuMetaMap, creditNotes, auditLogs, shifts, itemCostMap, restaurant?.name, restaurant?.gstin, dateRange]);
 
   const filteredBills = useMemo(() => {
     const q = billSearch.trim().toLowerCase();
@@ -1190,6 +1205,7 @@ export default function AdminReportsPage() {
                   </h4>
                   <p className="text-xs text-zinc-500">
                     {analytics.caPack.b2cRows.length} B2C summary days · {analytics.caPack.b2bRows.length} B2B GSTIN invoices ·{" "}
+                    {analytics.caPack.gstr1Summary.hsnB2bRows.length + analytics.caPack.gstr1Summary.hsnB2cRows.length} HSN/SAC lines ·{" "}
                     {analytics.cancelledOrders.length} cancelled bills
                   </p>
                 </div>
@@ -1240,25 +1256,58 @@ export default function AdminReportsPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      const records: AccountingInvoiceRecord[] = analytics.paidOrders.map((o, i) => {
-                        const intel = analytics.billIntel[o.id];
-                        const grand = Number(o.total || 0);
-                        const tax = intel ? calculateBillTaxes({ subtotal: grand, discountAmount: intel.discountAmount, isDineIn: !isTakeawayOrder(o), settings: restConfig.taxSettings }) : null;
-                        return {
-                          invoiceNumber: `TT-${String(o.id).slice(0, 6).toUpperCase()}-${i + 1}`,
-                          dateIso: o.created_at,
-                          customerName: o.customer_name || "Guest",
-                          buyerGstin: intel?.b2b.gstin || "",
-                          paymentMethod: classifyTender(o.payment_method),
-                          subtotal: tax?.subtotal || grand,
-                          discountAmount: intel?.discountAmount || 0,
-                          taxableAmount: tax?.taxableAmount || grand,
-                          cgstAmount: tax?.cgstAmount || 0,
-                          sgstAmount: tax?.sgstAmount || 0,
-                          roundOff: tax?.roundOff || 0,
-                          grandTotal: grand,
-                        };
-                      });
+                      const allHsn = [
+                        ...analytics.caPack.gstr1Summary.hsnB2bRows,
+                        ...analytics.caPack.gstr1Summary.hsnB2cRows,
+                      ];
+                      downloadCsv(
+                        `GSTR1-Table12-HSN-B2B-B2C-${rangeSlug}.csv`,
+                        ["Segment", "HSN/SAC", "Description", "UQC", "Total Qty", "Rate %", "Taxable Value", "IGST", "CGST", "SGST", "Cess", "Total Value"],
+                        allHsn.map((h) => [
+                          h.segment,
+                          h.hsnCode,
+                          h.description,
+                          h.uqc,
+                          h.totalQty,
+                          h.rate,
+                          h.taxableValue.toFixed(2),
+                          h.igst.toFixed(2),
+                          h.cgst.toFixed(2),
+                          h.sgst.toFixed(2),
+                          h.cess.toFixed(2),
+                          h.totalValue.toFixed(2),
+                        ])
+                      );
+                    }}
+                    className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-800 cursor-pointer"
+                  >
+                    Table 12 HSN CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const jsonPayload = buildGstr1PortalJson(analytics.caPack.gstr1Summary);
+                      const blob = new Blob([JSON.stringify(jsonPayload, null, 2)], { type: "application/json;charset=utf-8" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `GSTR1-GSTN-${rangeSlug}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-semibold text-zinc-800 cursor-pointer"
+                  >
+                    GSTR-1 JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const records: AccountingInvoiceRecord[] = buildAccountingRecordsFromOrders(
+                        analytics.paidOrders,
+                        restConfig,
+                        menuMetaMap,
+                        creditNotes
+                      );
                       const xml = buildTallyPrimeXml({ companyName: restaurant?.name || "TableTapy Outlet", records });
                       const blob = new Blob([xml], { type: "application/xml;charset=utf-8" });
                       const url = URL.createObjectURL(blob);
@@ -1275,25 +1324,12 @@ export default function AdminReportsPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      const records: AccountingInvoiceRecord[] = analytics.paidOrders.map((o, i) => {
-                        const intel = analytics.billIntel[o.id];
-                        const grand = Number(o.total || 0);
-                        const tax = intel ? calculateBillTaxes({ subtotal: grand, discountAmount: intel.discountAmount, isDineIn: !isTakeawayOrder(o), settings: restConfig.taxSettings }) : null;
-                        return {
-                          invoiceNumber: `TT-${String(o.id).slice(0, 6).toUpperCase()}-${i + 1}`,
-                          dateIso: o.created_at,
-                          customerName: o.customer_name || "Guest",
-                          buyerGstin: intel?.b2b.gstin || "",
-                          paymentMethod: classifyTender(o.payment_method),
-                          subtotal: tax?.subtotal || grand,
-                          discountAmount: intel?.discountAmount || 0,
-                          taxableAmount: tax?.taxableAmount || grand,
-                          cgstAmount: tax?.cgstAmount || 0,
-                          sgstAmount: tax?.sgstAmount || 0,
-                          roundOff: tax?.roundOff || 0,
-                          grandTotal: grand,
-                        };
-                      });
+                      const records: AccountingInvoiceRecord[] = buildAccountingRecordsFromOrders(
+                        analytics.paidOrders,
+                        restConfig,
+                        menuMetaMap,
+                        creditNotes
+                      );
                       const csv = buildZohoBooksCsv(records);
                       const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
                       const url = URL.createObjectURL(blob);
@@ -1400,6 +1436,70 @@ export default function AdminReportsPage() {
                             </td>
                             <td className="py-2.5 pl-3 text-right tabular-nums font-bold text-zinc-950">
                               {formatInr(b.gross)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* On-Screen Table 12 HSN / SAC B2B & B2C Register */}
+              {(analytics.caPack.gstr1Summary.hsnB2bRows.length > 0 ||
+                analytics.caPack.gstr1Summary.hsnB2cRows.length > 0) && (
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">
+                    GSTR-1 Table 12 — HSN / SAC Summary (B2B &amp; B2C Split)
+                  </h4>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[12.5px]">
+                      <thead>
+                        <tr className="border-b border-zinc-100 text-[11px] uppercase tracking-wider text-zinc-400">
+                          <th className="py-2 pr-3 font-bold">Segment</th>
+                          <th className="py-2 px-3 font-bold">HSN / SAC</th>
+                          <th className="py-2 px-3 font-bold">UQC</th>
+                          <th className="py-2 px-3 font-bold text-right">Qty</th>
+                          <th className="py-2 px-3 font-bold text-right">Rate</th>
+                          <th className="py-2 px-3 font-bold text-right">Taxable</th>
+                          <th className="py-2 px-3 font-bold text-right">CGST+SGST</th>
+                          <th className="py-2 pl-3 font-bold text-right">Total Value</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-100">
+                        {[
+                          ...analytics.caPack.gstr1Summary.hsnB2bRows,
+                          ...analytics.caPack.gstr1Summary.hsnB2cRows,
+                        ].map((h) => (
+                          <tr key={`${h.segment}-${h.hsnCode}-${h.uqc}-${h.rate}`} className="hover:bg-zinc-50/70">
+                            <td className="py-2.5 pr-3">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  h.segment === "B2B"
+                                    ? "bg-indigo-50 text-indigo-700"
+                                    : "bg-zinc-100 text-zinc-700"
+                                }`}
+                              >
+                                {h.segment}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span className="font-mono font-bold text-zinc-900">{h.hsnCode}</span>
+                              <span className="block text-[10.5px] text-zinc-400 truncate max-w-[200px]">
+                                {h.description}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-zinc-600">{h.uqc}</td>
+                            <td className="py-2.5 px-3 text-right tabular-nums text-zinc-700">{h.totalQty}</td>
+                            <td className="py-2.5 px-3 text-right tabular-nums text-zinc-700">{h.rate}%</td>
+                            <td className="py-2.5 px-3 text-right tabular-nums text-zinc-700">
+                              {formatInr(h.taxableValue)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right tabular-nums text-zinc-600">
+                              ₹{(h.cgst + h.sgst).toFixed(2)}
+                            </td>
+                            <td className="py-2.5 pl-3 text-right tabular-nums font-bold text-zinc-950">
+                              {formatInr(h.totalValue)}
                             </td>
                           </tr>
                         ))}

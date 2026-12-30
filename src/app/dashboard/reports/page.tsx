@@ -27,11 +27,13 @@ import {
   Armchair,
   Layers,
   HeartHandshake,
+  Copy,
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { useRouter } from "next/navigation";
 import { groupOrdersIntoSessions, extractUserNote } from "@/utils/orderSession";
 import { showDashboardAlert } from "@/utils/toastAlert";
+import { classifyOrderTenderBreakdown, InvoicePaymentMethod } from "@/utils/paymentHelpers";
 import { getCanonicalRestaurantId } from "@/lib/localSqliteStore";
 import { ShiftCloseModal } from "@/components/ShiftCloseModal";
 import {
@@ -45,13 +47,16 @@ import {
 } from "@/utils/shiftLedger";
 import {
   calculateBillTaxes,
+  calculateMixedBillTaxes,
   DEFAULT_TAX_SETTINGS,
   getStoredRestaurantConfig,
   parseConfigFromRestaurant,
   TaxSettings,
+  TaxSlabBreakdown,
 } from "@/utils/tax";
 import { exportStyledWorkbook } from "@/utils/excelExport";
 import { extractB2BInfo } from "@/utils/ownerIntelligence";
+import { extractCatalogMeta } from "@/utils/menuCatalogMeta";
 import {
   CreditNoteRow,
   fetchAllSettledOrders,
@@ -63,6 +68,15 @@ import {
   buildTallyPrimeXml,
   buildZohoBooksCsv,
 } from "@/utils/accountingExport";
+import {
+  buildGstr1PortalJson,
+  buildMonthlyGstr1Summary,
+} from "@/utils/gstr1Engine";
+import {
+  buildQuarterlyCmp08Summary,
+  buildSoloRegularGstGuide,
+  validateGstin,
+} from "@/utils/gstCompliance";
 
 function getIndianFinancialYearCode(dateInput: string | Date): string {
   const d = new Date(dateInput);
@@ -70,26 +84,6 @@ function getIndianFinancialYearCode(dateInput: string | Date): string {
   const month = d.getMonth();
   const fyStart = month >= 3 ? year : year - 1;
   return `${String(fyStart).slice(2)}-${String(fyStart + 1).slice(2)}`;
-}
-
-const GST_STATE_CODES: Record<string, string> = {
-  "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh",
-  "05": "Uttarakhand", "06": "Haryana", "07": "Delhi", "08": "Rajasthan", "09": "Uttar Pradesh",
-  "10": "Bihar", "11": "Sikkim", "12": "Arunachal Pradesh", "13": "Nagaland", "14": "Manipur",
-  "15": "Mizoram", "16": "Tripura", "17": "Meghalaya", "18": "Assam", "19": "West Bengal",
-  "20": "Jharkhand", "21": "Odisha", "22": "Chhattisgarh", "23": "Madhya Pradesh",
-  "24": "Gujarat", "26": "Dadra & Nagar Haveli and Daman & Diu", "27": "Maharashtra",
-  "29": "Karnataka", "30": "Goa", "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu",
-  "34": "Puducherry", "35": "Andaman & Nicobar", "36": "Telangana", "37": "Andhra Pradesh",
-  "38": "Ladakh",
-};
-
-function resolvePlaceOfSupplyLabel(gstin?: string | null): string {
-  const code = String(gstin || "").trim().slice(0, 2);
-  if (/^\d{2}$/.test(code) && GST_STATE_CODES[code]) {
-    return `${code}-${GST_STATE_CODES[code]}`;
-  }
-  return /^\d{2}$/.test(code) ? code : "Intra-State (Local)";
 }
 
 /* ─── Interfaces ─────────────────────────────────────────── */
@@ -102,6 +96,8 @@ interface OrderItem {
     basePrice?: number;
     price?: number;
     notes?: string;
+    hsnCode?: string;
+    gstRate?: number | null;
   };
   name?: string;
   category?: string;
@@ -110,6 +106,8 @@ interface OrderItem {
   quantity?: number;
   notes?: string;
   isVeg?: boolean;
+  hsnCode?: string;
+  gstRate?: number | null;
 }
 
 interface OrderRecord {
@@ -134,6 +132,7 @@ interface MenuItemV2 {
   category: string;
   is_veg: boolean;
   is_available: boolean;
+  description?: string | null;
 }
 
 interface StaffRecord {
@@ -146,6 +145,8 @@ interface StaffRecord {
 interface GroupedInvoiceItem {
   name: string;
   category: string;
+  hsnCode: string;
+  gstRate?: number | null;
   count: number;
   unitPrice: number;
   totalPrice: number;
@@ -167,6 +168,7 @@ interface Invoice {
   diningDurationMinutes: number;
   roundsCount: number;
   items: GroupedInvoiceItem[];
+  slabs?: TaxSlabBreakdown[];
   subtotal: number;
   serviceCharge: number;
   taxableValue: number;
@@ -180,7 +182,7 @@ interface Invoice {
   isComposition: boolean;
   discountAmount: number;
   grandTotal: number;
-  paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT";
+  paymentMethod: InvoicePaymentMethod;
   cashSplit?: number;
   upiSplit?: number;
   cardSplit?: number;
@@ -264,8 +266,11 @@ export default function ReportsPage() {
   const [shiftBlindClose, setShiftBlindClose] = useState(true);
   const [shiftDefaultFloat, setShiftDefaultFloat] = useState(1500);
 
-  // Integrity Guard Expansion
+  // Integrity Guard & GST Breakdown Expansion
   const [showAnomalyDetails, setShowAnomalyDetails] = useState(false);
+  const [showGstPreview, setShowGstPreview] = useState(false);
+  const [showSoloGstGuide, setShowSoloGstGuide] = useState(false);
+  const [soloGstSchemeOverride, setSoloGstSchemeOverride] = useState<"REGULAR" | "COMPOSITION" | null>(null);
   const [creditNotes, setCreditNotes] = useState<CreditNoteRow[]>([]);
 
   const showToast = (msg: string) => {
@@ -513,9 +518,13 @@ export default function ReportsPage() {
         const isVeg = raw?.isVeg ?? entry?.isVeg ?? true;
 
         const catalogItem = menuLookup.get(name.toLowerCase().trim());
+        const catalogMeta = catalogItem ? extractCatalogMeta(catalogItem as any).meta : {};
         const category = entry?.category || raw?.category || catalogItem?.category || "Mains";
+        const hsnCode = String(raw?.hsnCode ?? entry?.hsnCode ?? catalogMeta.hsnCode ?? "996331").trim() || "996331";
+        const rawGstRate = raw?.gstRate ?? entry?.gstRate ?? catalogMeta.gstRate ?? null;
+        const gstRate = rawGstRate !== null && rawGstRate !== undefined && !Number.isNaN(Number(rawGstRate)) ? Number(rawGstRate) : null;
 
-        const key = `${name}__${unitPrice}`;
+        const key = `${name}__${unitPrice}__${hsnCode}`;
         const existing = itemsMap.get(key);
 
         if (existing) {
@@ -525,6 +534,8 @@ export default function ReportsPage() {
           itemsMap.set(key, {
             name,
             category,
+            hsnCode,
+            gstRate,
             count,
             unitPrice,
             totalPrice: unitPrice * count,
@@ -562,48 +573,48 @@ export default function ReportsPage() {
       (primary.table_no || "").toLowerCase().includes("takeaway") ||
       (primary.table_no || "").toLowerCase().includes("token")
     );
-    const taxCalc = calculateBillTaxes({
-      subtotal,
-      discountAmount,
-      packagingAmount,
-      isDineIn,
-      settings: taxSettings,
-    });
+    const hasMixedMeta = items.some(
+      (it) =>
+        (it.gstRate !== null && it.gstRate !== undefined) ||
+        (it.hsnCode && it.hsnCode !== "996331")
+    );
+    const mixedCalc =
+      hasMixedMeta && items.length > 0
+        ? calculateMixedBillTaxes({
+            items: items.map((it) => ({
+              name: it.name,
+              quantity: it.count,
+              unitPrice: it.unitPrice,
+              gstRate: it.gstRate,
+              hsnCode: it.hsnCode,
+            })),
+            discountAmount,
+            packagingAmount,
+            isDineIn,
+            settings: taxSettings,
+          })
+        : null;
+
+    const taxCalc =
+      mixedCalc ||
+      calculateBillTaxes({
+        subtotal,
+        discountAmount,
+        packagingAmount,
+        isDineIn,
+        settings: taxSettings,
+      });
     const cgst = taxCalc.cgstAmount;
     const sgst = taxCalc.sgstAmount;
     const taxRate = Number((taxCalc.effectiveCgstRate + taxCalc.effectiveSgstRate).toFixed(2));
-    const grandTotal = Math.max(0, orderSum > 0 ? orderSum : taxCalc.grandTotal);
+    const grandTotal = taxCalc.grandTotal > 0 ? taxCalc.grandTotal : Math.max(0, orderSum);
 
-    let paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT" = "CASH";
-    let cashSplit = 0;
-    let upiSplit = 0;
-    const rawMethods = batch.map((o) => String(o.payment_method || "").toUpperCase());
-    const joinedNotes = batch.map((o) => o.note || "").join(" ");
-    const splitMatch =
-      joinedNotes.match(/\[Split:\s*Cash\s*(?:₹|Rs\.?\s*)?([0-9.]+)\s*\+\s*UPI\s*(?:₹|Rs\.?\s*)?([0-9.]+)\]/i) ||
-      rawMethods.join(" ").match(/SPLIT\s*\(\s*Cash\s*(?:Rs\.?\s*|₹)?([0-9.]+)\s*\+\s*UPI\s*(?:Rs\.?\s*|₹)?([0-9.]+)\s*\)/i);
-
-    if (splitMatch) {
-      paymentMethod = "SPLIT";
-      cashSplit = Math.round(Number(splitMatch[1]) || 0);
-      upiSplit = Math.max(0, grandTotal - cashSplit);
-    } else if (rawMethods.some((m) => m.includes("SPLIT"))) {
-      paymentMethod = "SPLIT";
-      cashSplit = Math.round(grandTotal / 2);
-      upiSplit = Math.max(0, grandTotal - cashSplit);
-    } else if (rawMethods.some((m) => m === "CARD")) {
-      paymentMethod = "CARD";
-    } else {
-      const hasUpi = batch.some(
-        (o) =>
-          o.payment_method?.toUpperCase() === "UPI" ||
-          o.payment_status === "UPI_VERIFICATION_PENDING" ||
-          (o.note && o.note.toLowerCase().includes("upi"))
-      );
-      if (hasUpi) {
-        paymentMethod = "UPI";
-      }
-    }
+    const {
+      paymentMethod,
+      upiAmount: upiSplit,
+      cashAmount: cashSplit,
+      cardAmount: cardSplit,
+    } = classifyOrderTenderBreakdown(batch, grandTotal);
 
     let b2bGstin = "";
     let b2bCompany = "";
@@ -616,7 +627,6 @@ export default function ReportsPage() {
       }
     }
 
-    const cardSplit = paymentMethod === "CARD" ? grandTotal : 0;
     const customerName =
       batch.slice().reverse().find((o) => o.customer_name?.trim())?.customer_name || "Dine-in Guest";
     const customerPhone = batch.slice().reverse().find((o) => o.customer_phone?.trim())?.customer_phone;
@@ -637,6 +647,7 @@ export default function ReportsPage() {
       diningDurationMinutes,
       roundsCount: batch.length,
       items,
+      slabs: mixedCalc?.slabs,
       subtotal,
       serviceCharge: taxCalc.serviceChargeAmount,
       taxableValue: taxCalc.taxableAmount,
@@ -651,8 +662,8 @@ export default function ReportsPage() {
       discountAmount,
       grandTotal,
       paymentMethod,
-      cashSplit: paymentMethod === "CASH" ? grandTotal : cashSplit,
-      upiSplit: paymentMethod === "UPI" ? grandTotal : upiSplit,
+      cashSplit,
+      upiSplit,
       cardSplit,
     };
   }
@@ -1111,56 +1122,26 @@ export default function ReportsPage() {
     showToast(`✅ Downloaded ${datePreset} Executive Excel Report!`);
   };
 
-  /* ─── Monthly GST / GSTR-1 Summary (B2CS + B2B + SAC 996331 + Table 13 Serials) ─── */
+  /* ─── Monthly GST / GSTR-1 Summary (B2CS + B2B + HSN/SAC T12 Split + CDNR T9B + Table 13) ─── */
   const monthlyGstSummary = useMemo(() => {
-    const [yrStr, moStr] = (gstMonth || new Date().toISOString().slice(0, 7)).split("-");
+    const activeMonth = gstMonth || new Date().toISOString().slice(0, 7);
+    const [yrStr, moStr] = activeMonth.split("-");
     const targetYear = Number(yrStr) || new Date().getFullYear();
     const targetMonthIdx = Math.max(0, Math.min(11, (Number(moStr) || 1) - 1));
     const monthStart = new Date(targetYear, targetMonthIdx, 1, 0, 0, 0, 0);
     const monthEnd = new Date(targetYear, targetMonthIdx + 1, 0, 23, 59, 59, 999);
     const monthLabel = monthStart.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
-
     const supplierGstin = (restaurant?.gstin || taxSettings.gstin || "").trim().toUpperCase();
-    const placeOfSupply = resolvePlaceOfSupplyLabel(supplierGstin);
 
     const monthInvoices = allInvoices.filter((inv) => {
       const d = new Date(inv.settledAt);
       return d >= monthStart && d <= monthEnd;
     });
 
-    const b2bInvoices = monthInvoices.filter((inv) => Boolean(inv.b2bGstin));
-    const b2cInvoices = monthInvoices.filter((inv) => !inv.b2bGstin);
-
-    const b2csMap = new Map<
-      string,
-      { pos: string; rate: number; taxable: number; cgst: number; sgst: number; grand: number; bills: number }
-    >();
-    b2cInvoices.forEach((inv) => {
-      const rate = inv.isComposition ? 0 : inv.taxRate;
-      const key = `${placeOfSupply}_${rate}`;
-      const cur = b2csMap.get(key) || {
-        pos: placeOfSupply,
-        rate,
-        taxable: 0,
-        cgst: 0,
-        sgst: 0,
-        grand: 0,
-        bills: 0,
-      };
-      cur.taxable += inv.taxableValue;
-      cur.cgst += inv.cgst;
-      cur.sgst += inv.sgst;
-      cur.grand += inv.grandTotal;
-      cur.bills += 1;
-      b2csMap.set(key, cur);
-    });
-    const b2csRows = Array.from(b2csMap.values()).sort((a, b) => a.rate - b.rate);
-
-    const ascInvs = [...monthInvoices].sort((a, b) => a.invoiceNumber.localeCompare(b.invoiceNumber));
-    const fromSerial = ascInvs[0]?.invoiceNumber || "—";
-    const toSerial = ascInvs[ascInvs.length - 1]?.invoiceNumber || "—";
     const cancelledCount = rawOrders.filter((o) => {
       if (o.status !== "CANCELLED" && o.status !== "VOID" && !o.note?.includes("[CANCELLED]")) return false;
+      const noteStr = String(o.note || "");
+      if (noteStr.includes("[SPLIT_TRANSFERRED]") || /\[SPLIT_PAID_/i.test(noteStr)) return false;
       const d = new Date(o.created_at);
       return d >= monthStart && d <= monthEnd;
     }).length;
@@ -1223,40 +1204,76 @@ export default function ReportsPage() {
       const d = new Date(cn.created_at);
       return d >= monthStart && d <= monthEnd;
     });
-    const cnTaxable = monthCreditNotes.reduce((s, c) => s + Number(c.refund_taxable || 0), 0);
-    const cnCgst = monthCreditNotes.reduce((s, c) => s + Number(c.refund_cgst || 0), 0);
-    const cnSgst = monthCreditNotes.reduce((s, c) => s + Number(c.refund_sgst || 0), 0);
-    const cnTotal = monthCreditNotes.reduce((s, c) => s + Number(c.refund_total || 0), 0);
 
-    const totalTaxable = Math.max(0, monthInvoices.reduce((s, i) => s + i.taxableValue, 0) - cnTaxable);
-    const totalCgst = Math.max(0, monthInvoices.reduce((s, i) => s + i.cgst, 0) - cnCgst);
-    const totalSgst = Math.max(0, monthInvoices.reduce((s, i) => s + i.sgst, 0) - cnSgst);
-    const totalGrand = Math.max(0, monthInvoices.reduce((s, i) => s + i.grandTotal, 0) - cnTotal);
-    const b2csTaxable = Math.max(0, b2csRows.reduce((s, r) => s + r.taxable, 0) - cnTaxable);
+    const gstr1 = buildMonthlyGstr1Summary({
+      monthLabel,
+      gstMonth: activeMonth,
+      supplierGstin,
+      invoices: monthInvoices,
+      creditNotes: monthCreditNotes.map((cn) => ({
+        creditNoteNumber: cn.credit_note_number,
+        originalInvoiceNumber: cn.original_invoice_number,
+        createdAt: cn.created_at,
+        reason: cn.reason,
+        refundTaxable: Number(cn.refund_taxable || 0),
+        refundCgst: Number(cn.refund_cgst || 0),
+        refundSgst: Number(cn.refund_sgst || 0),
+        refundTotal: Number(cn.refund_total || 0),
+      })),
+      cancelledCount,
+      historicalInvoices: allInvoices,
+    });
 
     return {
-      monthLabel,
-      supplierGstin,
-      placeOfSupply,
+      ...gstr1,
       monthInvoices,
       monthCreditNotes,
-      b2csRows,
-      b2bInvoices,
       dayRows: Array.from(dayMap.values()),
-      fromSerial,
-      toSerial,
-      cancelledCount,
-      netIssued: monthInvoices.length,
-      totalIssued: monthInvoices.length + cancelledCount,
-      b2csTaxable,
-      totalTaxable,
-      totalCgst,
-      totalSgst,
-      totalGst: totalCgst + totalSgst,
-      totalGrand,
-      cnTotal,
     };
   }, [allInvoices, rawOrders, creditNotes, gstMonth, restaurant, taxSettings]);
+
+  const activeSoloScheme: "REGULAR" | "COMPOSITION" =
+    soloGstSchemeOverride || (taxSettings.gstType === "COMPOSITION" ? "COMPOSITION" : "REGULAR");
+
+  const soloRegularGuide = useMemo(() => {
+    const supplierGstin = (restaurant?.gstin || taxSettings.gstin || "").trim().toUpperCase();
+    return buildSoloRegularGstGuide({
+      gstMonth,
+      supplierGstin,
+      summary: monthlyGstSummary,
+    });
+  }, [gstMonth, restaurant, taxSettings.gstin, monthlyGstSummary]);
+
+  const cmp08Summary = useMemo(() => {
+    const supplierGstin = (restaurant?.gstin || taxSettings.gstin || "").trim().toUpperCase();
+    return buildQuarterlyCmp08Summary({
+      gstMonth,
+      supplierGstin,
+      invoices: allInvoices.map((inv) => ({
+        settledAt: inv.settledAt,
+        grandTotal: inv.grandTotal,
+      })),
+      creditNotes: creditNotes.map((cn) => ({
+        createdAt: cn.created_at,
+        refundTotal: Number(cn.refund_total || 0),
+      })),
+      compositionRate: 5,
+    });
+  }, [gstMonth, restaurant, taxSettings.gstin, allInvoices, creditNotes]);
+
+  const supplierGstinCheck = useMemo(
+    () => validateGstin(restaurant?.gstin || taxSettings.gstin || ""),
+    [restaurant?.gstin, taxSettings.gstin]
+  );
+
+  const copyGstSnippet = async (label: string, val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast(`Copied ${label}: ${val}`);
+    } catch {
+      showToast(`Value: ${val}`);
+    }
+  };
 
   const downloadBlobFile = (filename: string, content: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
@@ -1276,6 +1293,7 @@ export default function ReportsPage() {
       dateIso: inv.settledAt,
       customerName: inv.customerName,
       buyerGstin: inv.b2bGstin,
+      hsnCode: inv.slabs?.[0]?.hsnCode || inv.items?.[0]?.hsnCode || "996331",
       paymentMethod: inv.paymentMethod,
       subtotal: inv.subtotal,
       discountAmount: inv.discountAmount,
@@ -1285,21 +1303,28 @@ export default function ReportsPage() {
       roundOff: inv.roundOff,
       grandTotal: inv.grandTotal,
     }));
-    const cnRecords: AccountingInvoiceRecord[] = monthlyGstSummary.monthCreditNotes.map((cn) => ({
-      invoiceNumber: cn.credit_note_number,
-      dateIso: cn.created_at,
-      customerName: "Refund / Credit Note",
-      paymentMethod: cn.refund_method || "UPI",
-      subtotal: cn.refund_total,
-      discountAmount: 0,
-      taxableAmount: cn.refund_taxable,
-      cgstAmount: cn.refund_cgst,
-      sgstAmount: cn.refund_sgst,
-      roundOff: 0,
-      grandTotal: cn.refund_total,
-      isCreditNote: true,
-      reason: cn.reason,
-    }));
+    const cnByOrig = new Map<string, Invoice>();
+    monthlyGstSummary.monthInvoices.forEach((inv) => cnByOrig.set(inv.invoiceNumber, inv));
+    const cnRecords: AccountingInvoiceRecord[] = monthlyGstSummary.monthCreditNotes.map((cn) => {
+      const orig = cnByOrig.get(cn.original_invoice_number);
+      return {
+        invoiceNumber: cn.credit_note_number,
+        dateIso: cn.created_at,
+        customerName: orig?.b2bCompany || orig?.customerName || "Refund / Credit Note",
+        buyerGstin: orig?.b2bGstin || "",
+        hsnCode: orig?.items?.[0]?.hsnCode || "996331",
+        paymentMethod: cn.refund_method || "UPI",
+        subtotal: cn.refund_total,
+        discountAmount: 0,
+        taxableAmount: cn.refund_taxable,
+        cgstAmount: cn.refund_cgst,
+        sgstAmount: cn.refund_sgst,
+        roundOff: 0,
+        grandTotal: cn.refund_total,
+        isCreditNote: true,
+        reason: cn.reason,
+      };
+    });
     return [...invRecords, ...cnRecords];
   };
 
@@ -1350,20 +1375,32 @@ export default function ReportsPage() {
     }
   };
 
+  const handleExportGstr1Json = () => {
+    if (!monthlyGstSummary.monthInvoices.length) {
+      showToast(`No settled invoices found for ${monthlyGstSummary.monthLabel}!`);
+      return;
+    }
+    const payload = buildGstr1PortalJson(monthlyGstSummary);
+    downloadBlobFile(
+      `GSTR1_GSTN_${gstMonth}_${(restaurant?.name || "TableTapy").replace(/[^a-zA-Z0-9]/g, "_")}.json`,
+      JSON.stringify(payload, null, 2),
+      "application/json;charset=utf-8"
+    );
+    showToast(`Exported GSTN GSTR-1 Offline JSON for ${monthlyGstSummary.monthLabel}!`);
+  };
+
   const handleExportGSTR1 = async () => {
     const {
       monthLabel,
       supplierGstin,
-      placeOfSupply,
       monthInvoices,
       b2csRows,
-      b2bInvoices,
+      b2bRateRows,
+      cdnrRows,
+      hsnB2bRows,
+      hsnB2cRows,
+      docsIssuedRows,
       dayRows,
-      fromSerial,
-      toSerial,
-      cancelledCount,
-      netIssued,
-      totalIssued,
       totalTaxable,
       totalCgst,
       totalSgst,
@@ -1377,40 +1414,78 @@ export default function ReportsPage() {
 
     const restTitle = restaurant?.name || "TableTapy Restaurant";
 
+    const hsnColumns = [
+      { header: "HSN / SAC", key: "hsnCode", minWidth: 14 },
+      { header: "Description", key: "description", minWidth: 34 },
+      { header: "UQC", key: "uqc", minWidth: 9, align: "center" as const },
+      { header: "Total Qty", key: "totalQty", type: "number" as const, minWidth: 12 },
+      { header: "Total Value", key: "totalValue", type: "currency" as const, minWidth: 15 },
+      { header: "Rate (%)", key: "rate", type: "percent" as const, minWidth: 11 },
+      { header: "Taxable Value", key: "taxableValue", type: "currency" as const, minWidth: 16 },
+      { header: "IGST", key: "igst", type: "currency" as const, minWidth: 12 },
+      { header: "CGST", key: "cgst", type: "currency" as const, minWidth: 13 },
+      { header: "SGST", key: "sgst", type: "currency" as const, minWidth: 13 },
+      { header: "Cess", key: "cess", type: "currency" as const, minWidth: 11 },
+    ];
+
+    const mapHsnEmpty = (label: string) => [
+      {
+        hsnCode: label,
+        description: "—",
+        uqc: "NA",
+        totalQty: 0,
+        totalValue: 0,
+        rate: 0,
+        taxableValue: 0,
+        igst: 0,
+        cgst: 0,
+        sgst: 0,
+        cess: 0,
+      },
+    ];
+
     await exportStyledWorkbook({
       filename: `TableTapy_GSTR1_${gstMonth}_${restTitle.replace(/[^a-zA-Z0-9]/g, "_")}.xlsx`,
       sheets: [
         {
           name: "B2CS Summary (Table 7)",
-          title: `${restTitle} — GSTR-1 Table 7 (B2C Summary)`,
-          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel} · Type these consolidated slab totals directly into GST Portal Table 7`,
+          title: `${restTitle} — GSTR-1 Table 7 (B2C Summary, Net of Credit Notes)`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel} · Upload consolidated slab totals directly into GST Portal Table 7`,
           columns: [
             { header: "Place of Supply", key: "pos", minWidth: 20 },
-            { header: "GST Rate (%)", key: "rate", type: "percent", minWidth: 13 },
+            { header: "Supply Type", key: "supplyType", minWidth: 13 },
+            { header: "GST Rate (%)", key: "rate", type: "percent", minWidth: 12 },
             { header: "B2C Bills", key: "bills", type: "integer", minWidth: 11 },
-            { header: "Taxable Value", key: "taxable", type: "currency", minWidth: 16 },
-            { header: "CGST", key: "cgst", type: "currency", minWidth: 14 },
-            { header: "SGST", key: "sgst", type: "currency", minWidth: 14 },
-            { header: "Total GST", key: "totalGst", type: "currency", minWidth: 14 },
-            { header: "Total B2C Value", key: "grand", type: "currency", minWidth: 17 },
+            { header: "Gross Taxable", key: "grossTaxable", type: "currency", minWidth: 15 },
+            { header: "Credit Notes", key: "creditNoteTaxable", type: "currency", minWidth: 14 },
+            { header: "Net Taxable", key: "taxable", type: "currency", minWidth: 15 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 13 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 13 },
+            { header: "Total GST", key: "totalGst", type: "currency", minWidth: 13 },
+            { header: "Net B2C Value", key: "grand", type: "currency", minWidth: 16 },
           ],
           rows: b2csRows.map((r) => ({
             pos: r.pos,
+            supplyType: r.supplyType,
             rate: r.rate,
             bills: r.bills,
+            grossTaxable: r.grossTaxable,
+            creditNoteTaxable: r.creditNoteTaxable,
             taxable: r.taxable,
             cgst: r.cgst,
             sgst: r.sgst,
-            totalGst: r.cgst + r.sgst,
+            totalGst: r.totalGst,
             grand: r.grand,
           })),
           totalsRow: {
             pos: "TOTAL B2CS",
             bills: b2csRows.reduce((s, r) => s + r.bills, 0),
+            grossTaxable: b2csRows.reduce((s, r) => s + r.grossTaxable, 0),
+            creditNoteTaxable: b2csRows.reduce((s, r) => s + r.creditNoteTaxable, 0),
             taxable: b2csRows.reduce((s, r) => s + r.taxable, 0),
             cgst: b2csRows.reduce((s, r) => s + r.cgst, 0),
             sgst: b2csRows.reduce((s, r) => s + r.sgst, 0),
-            totalGst: b2csRows.reduce((s, r) => s + r.cgst + r.sgst, 0),
+            totalGst: b2csRows.reduce((s, r) => s + r.totalGst, 0),
             grand: b2csRows.reduce((s, r) => s + r.grand, 0),
           },
         },
@@ -1423,6 +1498,7 @@ export default function ReportsPage() {
             { header: "Company / Guest", key: "company", minWidth: 22 },
             { header: "Invoice No", key: "invNo", minWidth: 16 },
             { header: "Invoice Date", key: "date", minWidth: 13 },
+            { header: "Inv Type", key: "invType", minWidth: 10, align: "center" },
             { header: "Place of Supply", key: "pos", minWidth: 18 },
             { header: "Rate (%)", key: "rate", type: "percent", minWidth: 11 },
             { header: "Taxable Value", key: "taxable", type: "currency", minWidth: 15 },
@@ -1431,18 +1507,19 @@ export default function ReportsPage() {
             { header: "Invoice Value", key: "grand", type: "currency", minWidth: 15 },
           ],
           rows:
-            b2bInvoices.length > 0
-              ? b2bInvoices.map((inv) => ({
-                  gstin: inv.b2bGstin || "",
-                  company: inv.b2bCompany || inv.customerName,
-                  invNo: inv.invoiceNumber,
-                  date: new Date(inv.settledAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }),
-                  pos: placeOfSupply,
-                  rate: inv.isComposition ? 0 : inv.taxRate,
-                  taxable: inv.taxableValue,
-                  cgst: inv.cgst,
-                  sgst: inv.sgst,
-                  grand: inv.grandTotal,
+            b2bRateRows.length > 0
+              ? b2bRateRows.map((row) => ({
+                  gstin: row.gstin,
+                  company: row.company,
+                  invNo: row.invoiceNumber,
+                  date: new Date(row.invoiceDateIso).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }),
+                  invType: row.invoiceType,
+                  pos: row.placeOfSupply,
+                  rate: row.rate,
+                  taxable: row.taxableValue,
+                  cgst: row.cgst,
+                  sgst: row.sgst,
+                  grand: row.invoiceValue,
                 }))
               : [
                   {
@@ -1450,7 +1527,8 @@ export default function ReportsPage() {
                     company: "—",
                     invNo: "—",
                     date: "—",
-                    pos: placeOfSupply,
+                    invType: "—",
+                    pos: monthlyGstSummary.placeOfSupply,
                     rate: 0,
                     taxable: 0,
                     cgst: 0,
@@ -1460,50 +1538,101 @@ export default function ReportsPage() {
                 ],
         },
         {
-          name: "SAC & Docs (T12-13)",
-          title: `${restTitle} — SAC 996331 & Documents Issued (Tables 12 & 13)`,
+          name: "HSN B2B (Table 12-B2B)",
+          title: `${restTitle} — GSTR-1 Table 12 (B2B HSN / SAC Summary)`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel} · Mandatory separate B2B HSN tab`,
+          columns: hsnColumns,
+          rows: hsnB2bRows.length > 0 ? hsnB2bRows : mapHsnEmpty(`No B2B HSN supplies in ${monthLabel}`),
+          totalsRow:
+            hsnB2bRows.length > 0
+              ? {
+                  hsnCode: "TOTAL B2B HSN",
+                  totalQty: hsnB2bRows.reduce((s, r) => s + r.totalQty, 0),
+                  totalValue: hsnB2bRows.reduce((s, r) => s + r.totalValue, 0),
+                  taxableValue: hsnB2bRows.reduce((s, r) => s + r.taxableValue, 0),
+                  igst: hsnB2bRows.reduce((s, r) => s + r.igst, 0),
+                  cgst: hsnB2bRows.reduce((s, r) => s + r.cgst, 0),
+                  sgst: hsnB2bRows.reduce((s, r) => s + r.sgst, 0),
+                  cess: 0,
+                }
+              : undefined,
+        },
+        {
+          name: "HSN B2C (Table 12-B2C)",
+          title: `${restTitle} — GSTR-1 Table 12 (B2C HSN / SAC Summary)`,
+          subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel} · Mandatory separate B2C HSN tab`,
+          columns: hsnColumns,
+          rows: hsnB2cRows.length > 0 ? hsnB2cRows : mapHsnEmpty(`No B2C HSN supplies in ${monthLabel}`),
+          totalsRow:
+            hsnB2cRows.length > 0
+              ? {
+                  hsnCode: "TOTAL B2C HSN",
+                  totalQty: hsnB2cRows.reduce((s, r) => s + r.totalQty, 0),
+                  totalValue: hsnB2cRows.reduce((s, r) => s + r.totalValue, 0),
+                  taxableValue: hsnB2cRows.reduce((s, r) => s + r.taxableValue, 0),
+                  igst: hsnB2cRows.reduce((s, r) => s + r.igst, 0),
+                  cgst: hsnB2cRows.reduce((s, r) => s + r.cgst, 0),
+                  sgst: hsnB2cRows.reduce((s, r) => s + r.sgst, 0),
+                  cess: 0,
+                }
+              : undefined,
+        },
+        {
+          name: "CDNR & Docs (T9B & T13)",
+          title: `${restTitle} — Credit Notes (Table 9B) & Documents Issued (Table 13)`,
           subtitle: `Supplier GSTIN: ${supplierGstin || "Unregistered"} · Tax Period: ${monthLabel}`,
           columns: [
-            { header: "GSTR-1 Section", key: "section", minWidth: 26 },
-            { header: "Description / Serial Range", key: "desc", minWidth: 38 },
-            { header: "Count / Qty", key: "count", type: "integer", minWidth: 13 },
-            { header: "Taxable / Value", key: "taxable", type: "currency", minWidth: 16 },
-            { header: "CGST", key: "cgst", type: "currency", minWidth: 13 },
-            { header: "SGST", key: "sgst", type: "currency", minWidth: 13 },
+            { header: "GSTR-1 Table", key: "section", minWidth: 22 },
+            { header: "Document / GSTIN", key: "docRef", minWidth: 24 },
+            { header: "Serial / Range", key: "range", minWidth: 32 },
+            { header: "Total / Qty", key: "total", type: "integer", minWidth: 12 },
+            { header: "Cancelled", key: "cancelled", type: "integer", minWidth: 11 },
+            { header: "Net Issued", key: "net", type: "integer", minWidth: 11 },
+            { header: "Taxable", key: "taxable", type: "currency", minWidth: 15 },
+            { header: "CGST", key: "cgst", type: "currency", minWidth: 12 },
+            { header: "SGST", key: "sgst", type: "currency", minWidth: 12 },
+            { header: "Gross / Note Val", key: "gross", type: "currency", minWidth: 15 },
           ],
           rows: [
-            {
-              section: "Table 12 — SAC 996331",
-              desc: "Restaurant & Cafe Food/Beverage Services",
-              count: netIssued,
-              taxable: totalTaxable,
-              cgst: totalCgst,
-              sgst: totalSgst,
-            },
-            {
-              section: "Table 13 — Invoices Issued",
-              desc: `From ${fromSerial} to ${toSerial}`,
-              count: totalIssued,
-              taxable: totalGrand,
-              cgst: 0,
-              sgst: 0,
-            },
-            {
-              section: "Table 13 — Cancelled",
-              desc: `Cancelled / Voided in ${monthLabel}`,
-              count: cancelledCount,
-              taxable: 0,
-              cgst: 0,
-              sgst: 0,
-            },
-            {
-              section: "Table 13 — Net Issued",
-              desc: "Net valid tax invoices for period",
-              count: netIssued,
-              taxable: totalGrand,
-              cgst: totalCgst,
-              sgst: totalSgst,
-            },
+            ...docsIssuedRows.map((d) => ({
+              section: "Table 13 — Docs Issued",
+              docRef: d.natureOfDocument,
+              range: `${d.fromSerial} -> ${d.toSerial}`,
+              total: d.totalNumber,
+              cancelled: d.cancelled,
+              net: d.netIssued,
+              taxable: d.natureOfDocument.includes("Credit") ? monthlyGstSummary.cnTaxable : totalTaxable,
+              cgst: d.natureOfDocument.includes("Credit") ? monthlyGstSummary.cnCgst : totalCgst,
+              sgst: d.natureOfDocument.includes("Credit") ? monthlyGstSummary.cnSgst : totalSgst,
+              gross: d.natureOfDocument.includes("Credit") ? monthlyGstSummary.cnTotal : totalGrand,
+            })),
+            ...(cdnrRows.length > 0
+              ? cdnrRows.map((c) => ({
+                  section: "Table 9B — B2B CDNR",
+                  docRef: `${c.gstin} (${c.company})`,
+                  range: `${c.creditNoteNumber} vs ${c.originalInvoiceNumber}`,
+                  total: 1,
+                  cancelled: 0,
+                  net: 1,
+                  taxable: c.taxableValue,
+                  cgst: c.cgst,
+                  sgst: c.sgst,
+                  gross: c.noteValue,
+                }))
+              : [
+                  {
+                    section: "Table 9B — B2B CDNR",
+                    docRef: "No B2B credit notes this month",
+                    range: "—",
+                    total: 0,
+                    cancelled: 0,
+                    net: 0,
+                    taxable: 0,
+                    cgst: 0,
+                    sgst: 0,
+                    gross: 0,
+                  },
+                ]),
           ],
         },
         {
@@ -2582,7 +2711,7 @@ export default function ReportsPage() {
                   Monthly GST / GSTR-1 Summary (CA Ready)
                 </div>
                 <p className="text-xs text-zinc-400 font-medium mt-0.5">
-                  B2CS Slab Summary (T7) · B2B List (T4A) · SAC 996331 (T12) · Serial Range (T13)
+                  B2CS (T7) · B2B (T4A) · HSN/SAC B2B & B2C (T12) · CDNR (T9B) · Docs Issued (T13)
                 </p>
               </div>
             </div>
@@ -2603,6 +2732,12 @@ export default function ReportsPage() {
                 <span>Download GSTR-1 (.xlsx)</span>
               </button>
               <button
+                onClick={handleExportGstr1Json}
+                className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800 text-xs font-semibold transition-all cursor-pointer"
+              >
+                GSTN JSON
+              </button>
+              <button
                 onClick={handleExportTallyXml}
                 className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800 text-xs font-semibold transition-all cursor-pointer"
               >
@@ -2620,6 +2755,26 @@ export default function ReportsPage() {
               >
                 Copy EOD Digest
               </button>
+              <button
+                type="button"
+                onClick={() => setShowSoloGstGuide((p) => !p)}
+                className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  showSoloGstGuide
+                    ? "border-[#E46254] bg-[#E46254] text-white shadow-xs"
+                    : "border-[#E46254]/35 bg-[#E46254]/10 hover:bg-[#E46254]/15 text-[#E46254]"
+                }`}
+              >
+                <ShieldCheck size={13.5} />
+                <span>{showSoloGstGuide ? "Hide Solo Guide" : "Solo Filing Guide (No CA)"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowGstPreview((p) => !p)}
+                className="px-3 py-2 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-zinc-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <span>{showGstPreview ? "Hide Breakdown" : "Inspect B2B / B2C / HSN"}</span>
+                {showGstPreview ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
             </div>
           </div>
 
@@ -2631,6 +2786,9 @@ export default function ReportsPage() {
               <span className="text-sm font-bold text-zinc-900 tabular-nums mt-0.5 block">
                 {formatCurrency(monthlyGstSummary.b2csTaxable)}
               </span>
+              <span className="text-[10px] text-zinc-500 block">
+                {monthlyGstSummary.hsnB2cRows.length} B2C HSN/SAC slab(s)
+              </span>
             </div>
 
             <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 px-3.5 py-2.5">
@@ -2640,6 +2798,9 @@ export default function ReportsPage() {
               <span className="text-sm font-bold text-zinc-900 tabular-nums mt-0.5 block">
                 {formatCurrency(monthlyGstSummary.totalGst)}
               </span>
+              <span className="text-[10px] text-zinc-500 block">
+                CGST {formatCurrency(monthlyGstSummary.totalCgst)} · SGST {formatCurrency(monthlyGstSummary.totalSgst)}
+              </span>
             </div>
 
             <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/60 px-3.5 py-2.5">
@@ -2648,6 +2809,9 @@ export default function ReportsPage() {
               </span>
               <span className="text-sm font-bold text-zinc-900 tabular-nums mt-0.5 block">
                 {monthlyGstSummary.b2bInvoices.length} {monthlyGstSummary.b2bInvoices.length === 1 ? "bill" : "bills"}
+              </span>
+              <span className="text-[10px] text-zinc-500 block">
+                Taxable {formatCurrency(monthlyGstSummary.b2bTaxable)} · {monthlyGstSummary.hsnB2bRows.length} HSN row(s)
               </span>
             </div>
 
@@ -2663,6 +2827,450 @@ export default function ReportsPage() {
               </span>
             </div>
           </div>
+
+          {/* Statutory Readiness + At-a-Glance Filing Status Strip */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-[#FAF8F7] px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {supplierGstinCheck.isEmpty || !supplierGstinCheck.isFormatValid || !supplierGstinCheck.isChecksumValid ? (
+                <span className="inline-flex items-center gap-1.5 text-amber-800 font-semibold">
+                  <ShieldAlert size={14} className="text-amber-600 shrink-0" />
+                  <span>
+                    {supplierGstinCheck.isEmpty
+                      ? "Supplier GSTIN not set in Settings — add your 15-digit GSTIN before filing."
+                      : !supplierGstinCheck.isFormatValid
+                        ? supplierGstinCheck.errorMessage
+                        : supplierGstinCheck.checksumWarning}
+                  </span>
+                </span>
+              ) : activeSoloScheme === "COMPOSITION" ? (
+                <span className="inline-flex items-center gap-1.5 text-zinc-700 font-medium">
+                  <ShieldCheck size={14} className="text-emerald-600 shrink-0" />
+                  <span>
+                    <strong>{cmp08Summary.quarter.quarterLabel} CMP-08 ({cmp08Summary.compositionRate}%):</strong>{" "}
+                    Pay {formatCurrency(cmp08Summary.totalPayable)} on {formatCurrency(cmp08Summary.netTurnover)} net turnover · Due{" "}
+                    <strong>{cmp08Summary.quarter.dueDateLabel}</strong>
+                  </span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-zinc-700 font-medium">
+                  <ShieldCheck size={14} className="text-emerald-600 shrink-0" />
+                  <span>
+                    <strong>GSTR-3B Challan:</strong> {formatCurrency(soloRegularGuide.challanTotalPayable)} ·{" "}
+                    GSTR-1 due <strong>{soloRegularGuide.gstr1DueDate}</strong> · 3B due{" "}
+                    <strong>{soloRegularGuide.gstr3bDueDate}</strong>
+                  </span>
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {(supplierGstinCheck.isEmpty || !supplierGstinCheck.isFormatValid) && (
+                <button
+                  type="button"
+                  onClick={() => router.push("/dashboard/settings")}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-50 text-[11px] font-bold cursor-pointer"
+                >
+                  Open Settings
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSoloGstGuide((p) => !p)}
+                className="px-2.5 py-1 rounded-lg bg-white border border-zinc-200 hover:border-[#E46254]/50 text-zinc-800 text-[11px] font-bold cursor-pointer"
+              >
+                {showSoloGstGuide ? "Close Filing Guide" : "Open 10-Min Copy Guide →"}
+              </button>
+            </div>
+          </div>
+
+          {showSoloGstGuide && (
+            <div className="rounded-2xl border border-[#E46254]/25 bg-[#FFFDFB] p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-zinc-200/70">
+                <div>
+                  <h4 className="text-xs font-black uppercase tracking-wider text-zinc-900">
+                    Solo Owner GST Filing Helper (gst.gov.in — No CA Required)
+                  </h4>
+                  <p className="text-[11px] text-zinc-500 mt-0.5">
+                    Copy exact figures below straight into gst.gov.in → Services → Returns → Returns Dashboard.
+                  </p>
+                </div>
+                <div className="inline-flex bg-zinc-100 p-1 rounded-xl self-start">
+                  <button
+                    type="button"
+                    onClick={() => setSoloGstSchemeOverride("REGULAR")}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                      activeSoloScheme === "REGULAR" ? "bg-white text-[#E46254] shadow-2xs" : "text-zinc-600"
+                    }`}
+                  >
+                    Regular 5% (Monthly 1 &amp; 3B)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSoloGstSchemeOverride("COMPOSITION")}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                      activeSoloScheme === "COMPOSITION" ? "bg-white text-[#E46254] shadow-2xs" : "text-zinc-600"
+                    }`}
+                  >
+                    Composition (Quarterly CMP-08)
+                  </button>
+                </div>
+              </div>
+
+              {activeSoloScheme === "REGULAR" ? (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="rounded-xl border border-zinc-200/80 bg-white p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-zinc-900">
+                          Step 1: File GSTR-1 (Prepare Online)
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 text-[10px] font-bold">
+                          Due {soloRegularGuide.gstr1DueDate}
+                        </span>
+                      </div>
+                      <ol className="text-[11.5px] text-zinc-600 space-y-1.5 list-decimal pl-4">
+                        <li>
+                          <strong>Tile 7 — B2C (Others):</strong> Enter State{" "}
+                          <code className="px-1 bg-zinc-100 rounded">{monthlyGstSummary.placeOfSupply}</code> &amp; copy each rate row below ({monthlyGstSummary.b2csRows.length} slab(s)).
+                        </li>
+                        <li>
+                          <strong>Tile 4A — B2B:</strong>{" "}
+                          {monthlyGstSummary.b2bInvoices.length === 0
+                            ? "0 B2B GSTIN bills this month — skip Tile 4A."
+                            : `Enter ${monthlyGstSummary.b2bInvoices.length} corporate bill(s) or upload GSTN JSON.`}
+                        </li>
+                        <li>
+                          <strong>Tile 12 — HSN Summary:</strong> Copy HSN rows from Breakdown ({monthlyGstSummary.hsnB2cRows.length + monthlyGstSummary.hsnB2bRows.length} total HSN slab(s)).
+                        </li>
+                        <li>
+                          <strong>Tile 13 — Documents Issued:</strong> From{" "}
+                          <code className="px-1 bg-zinc-100 rounded">{monthlyGstSummary.fromSerial}</code> to{" "}
+                          <code className="px-1 bg-zinc-100 rounded">{monthlyGstSummary.toSerial}</code> · Total{" "}
+                          <strong>{monthlyGstSummary.totalIssued}</strong> · Cancelled{" "}
+                          <strong>{monthlyGstSummary.cancelledCount}</strong>.
+                        </li>
+                      </ol>
+                      <div className="pt-1 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => copyGstSnippet("Serial Range", `${monthlyGstSummary.fromSerial} to ${monthlyGstSummary.toSerial}`)}
+                          className="px-2.5 py-1 rounded-lg bg-zinc-50 border border-zinc-200 hover:bg-zinc-100 text-[11px] font-semibold text-zinc-700 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy size={11} /> Copy Serial Range
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowGstPreview(true)}
+                          className="px-2.5 py-1 rounded-lg bg-zinc-50 border border-zinc-200 hover:bg-zinc-100 text-[11px] font-semibold text-zinc-700 cursor-pointer"
+                        >
+                          View Table 7 / 4A / 12 Numbers ↓
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-zinc-200/80 bg-white p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-zinc-900">
+                          Step 2: File GSTR-3B &amp; Pay Tax
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold">
+                          Due {soloRegularGuide.gstr3bDueDate}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {[
+                          { label: "Table 3.1(a) Taxable", val: soloRegularGuide.table31aTaxable.toFixed(2) },
+                          { label: "Table 3.1(a) CGST", val: soloRegularGuide.table31aCgst.toFixed(2) },
+                          { label: "Table 3.1(a) SGST", val: soloRegularGuide.table31aSgst.toFixed(2) },
+                          { label: "Challan Pay (UPI/Bank)", val: soloRegularGuide.challanTotalPayable.toFixed(2) },
+                        ].map((box) => (
+                          <button
+                            key={box.label}
+                            type="button"
+                            onClick={() => copyGstSnippet(box.label, box.val)}
+                            className="text-left rounded-lg border border-zinc-200/80 bg-zinc-50/70 hover:bg-zinc-100 px-2.5 py-2 transition-colors cursor-pointer group"
+                          >
+                            <span className="text-[10px] text-zinc-500 flex items-center justify-between">
+                              <span>{box.label}</span>
+                              <Copy size={10} className="text-zinc-400 group-hover:text-zinc-800" />
+                            </span>
+                            <span className="text-xs font-mono font-bold text-zinc-900 mt-0.5 block">
+                              ₹{box.val}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-zinc-500 leading-relaxed">
+                        Verify portal auto-filled Table 3.1(a) matches these numbers → Scroll to Table 6.1 → <strong>Create Challan</strong> (pay via UPI/NetBanking) → <strong>Offset Liability</strong> → <strong>File with EVC (OTP)</strong>.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className={`rounded-xl border px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] ${
+                    soloRegularGuide.isZeroSales
+                      ? "border-amber-300 bg-amber-50 text-amber-950"
+                      : "border-zinc-200/80 bg-white text-zinc-600"
+                  }`}>
+                    <div>
+                      <strong>Zero-Sales Month?</strong> Still file NIL return via SMS to <code className="font-mono font-bold">14409</code> from registered mobile to avoid ₹20–₹50/day late fees.
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => copyGstSnippet("NIL GSTR-1 SMS", soloRegularGuide.nilGstr1Sms)}
+                        className="px-2 py-1 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 font-mono text-[10.5px] font-semibold text-zinc-800 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy size={10} /> {soloRegularGuide.nilGstr1Sms}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyGstSnippet("NIL GSTR-3B SMS", soloRegularGuide.nilGstr3bSms)}
+                        className="px-2 py-1 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 font-mono text-[10.5px] font-semibold text-zinc-800 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy size={10} /> {soloRegularGuide.nilGstr3bSms}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-zinc-200/80 bg-white p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-bold text-zinc-900">
+                          Composition Quarterly Form GST CMP-08 — {cmp08Summary.quarter.quarterLabel} ({cmp08Summary.quarter.fyLabel})
+                        </span>
+                        <p className="text-[11px] text-zinc-500 mt-0.5">
+                          Composition restaurants/cafés pay 5% (2.5% CGST + 2.5% SGST) on aggregate turnover. No GSTR-1/3B needed.
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900 text-[10.5px] font-bold">
+                        Due {cmp08Summary.quarter.dueDateLabel}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      {[
+                        { label: `Net Turnover (${cmp08Summary.invoiceCount} bills)`, val: cmp08Summary.netTurnover.toFixed(2) },
+                        { label: "CGST Payable (2.5%)", val: cmp08Summary.cgstPayable.toFixed(2) },
+                        { label: "SGST Payable (2.5%)", val: cmp08Summary.sgstPayable.toFixed(2) },
+                        { label: "Total CMP-08 Tax (5%)", val: cmp08Summary.totalPayable.toFixed(2) },
+                      ].map((box) => (
+                        <button
+                          key={box.label}
+                          type="button"
+                          onClick={() => copyGstSnippet(box.label, box.val)}
+                          className="text-left rounded-lg border border-zinc-200/80 bg-zinc-50/70 hover:bg-zinc-100 px-3 py-2 transition-colors cursor-pointer group"
+                        >
+                          <span className="text-[10px] text-zinc-500 flex items-center justify-between">
+                            <span>{box.label}</span>
+                            <Copy size={10} className="text-zinc-400 group-hover:text-zinc-800" />
+                          </span>
+                          <span className="text-xs font-mono font-bold text-zinc-900 mt-0.5 block">
+                            ₹{box.val}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 text-[11px] text-zinc-600">
+                      <span>
+                        Portal path: <strong>gst.gov.in → Returns Dashboard → {cmp08Summary.quarter.quarterLabel} → CMP-08 → Create Challan (UPI) → File with EVC</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyGstSnippet("NIL CMP-08 SMS", cmp08Summary.nilSmsCommand)}
+                        className="px-2.5 py-1 rounded-md border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 font-mono text-[10.5px] font-semibold text-zinc-800 flex items-center gap-1 self-start sm:self-auto cursor-pointer"
+                      >
+                        <Copy size={10} /> {cmp08Summary.nilSmsCommand}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {showGstPreview && (
+            <div className="pt-3 border-t border-zinc-100 space-y-5">
+              {/* Table 4A B2B Invoices & Table 9B Credit Notes */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-2">
+                    GSTR-1 Table 4A — B2B Corporate GSTIN Invoices
+                  </h4>
+                  <div className="overflow-x-auto rounded-xl border border-zinc-200/70">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-zinc-50 text-[11px] text-zinc-500 uppercase">
+                        <tr>
+                          <th className="py-2 px-3">Buyer GSTIN</th>
+                          <th className="py-2 px-3">Invoice</th>
+                          <th className="py-2 px-3 text-right">Rate</th>
+                          <th className="py-2 px-3 text-right">Taxable</th>
+                          <th className="py-2 px-3 text-right">GST</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-100">
+                        {monthlyGstSummary.b2bRateRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={5} className="py-3 px-3 text-zinc-400 text-center">
+                              No B2B GSTIN invoices for {monthlyGstSummary.monthLabel}
+                            </td>
+                          </tr>
+                        ) : (
+                          monthlyGstSummary.b2bRateRows.map((b, i) => (
+                            <tr key={`${b.invoiceNumber}-${b.rate}-${i}`}>
+                              <td className="py-2 px-3">
+                                <span className="font-mono font-bold text-zinc-900">{b.gstin}</span>
+                                <span className="block text-[10px] text-zinc-400 truncate max-w-[160px]">{b.company}</span>
+                              </td>
+                              <td className="py-2 px-3 font-mono text-zinc-700">{b.invoiceNumber}</td>
+                              <td className="py-2 px-3 text-right tabular-nums">{b.rate}%</td>
+                              <td className="py-2 px-3 text-right tabular-nums">₹{b.taxableValue.toFixed(2)}</td>
+                              <td className="py-2 px-3 text-right tabular-nums font-semibold">
+                                ₹{(b.cgst + b.sgst).toFixed(2)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-2">
+                    GSTR-1 Table 9B — Credit Notes Issued (Refunds)
+                  </h4>
+                  <div className="overflow-x-auto rounded-xl border border-zinc-200/70">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-zinc-50 text-[11px] text-zinc-500 uppercase">
+                        <tr>
+                          <th className="py-2 px-3">CN Number</th>
+                          <th className="py-2 px-3">Against Invoice</th>
+                          <th className="py-2 px-3 text-right">Taxable</th>
+                          <th className="py-2 px-3 text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-100">
+                        {monthlyGstSummary.monthCreditNotes.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="py-3 px-3 text-zinc-400 text-center">
+                              No Credit Notes issued for {monthlyGstSummary.monthLabel}
+                            </td>
+                          </tr>
+                        ) : (
+                          monthlyGstSummary.monthCreditNotes.map((cn) => (
+                            <tr key={cn.id}>
+                              <td className="py-2 px-3 font-mono font-bold text-zinc-900">{cn.credit_note_number}</td>
+                              <td className="py-2 px-3 font-mono text-zinc-600">{cn.original_invoice_number}</td>
+                              <td className="py-2 px-3 text-right tabular-nums">
+                                ₹{Number(cn.refund_taxable || 0).toFixed(2)}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums font-semibold text-rose-700">
+                                -₹{Number(cn.refund_total || 0).toFixed(2)}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              {/* Table 7 B2CS */}
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-2">
+                  GSTR-1 Table 7 — B2C (Small) Summary
+                </h4>
+                <div className="overflow-x-auto rounded-xl border border-zinc-200/70">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-zinc-50 text-[11px] text-zinc-500 uppercase">
+                      <tr>
+                        <th className="py-2 px-3">Place of Supply</th>
+                        <th className="py-2 px-3 text-right">Rate</th>
+                        <th className="py-2 px-3 text-right">Bills</th>
+                        <th className="py-2 px-3 text-right">Net Taxable</th>
+                        <th className="py-2 px-3 text-right">CGST</th>
+                        <th className="py-2 px-3 text-right">SGST</th>
+                        <th className="py-2 px-3 text-right">Net Value</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100">
+                      {monthlyGstSummary.b2csRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-3 px-3 text-zinc-400 text-center">
+                            No B2C bills for {monthlyGstSummary.monthLabel}
+                          </td>
+                        </tr>
+                      ) : (
+                        monthlyGstSummary.b2csRows.map((r, i) => (
+                          <tr key={`${r.pos}-${r.rate}-${i}`}>
+                            <td className="py-2 px-3 font-medium text-zinc-800">{r.pos}</td>
+                            <td className="py-2 px-3 text-right tabular-nums">{r.rate}%</td>
+                            <td className="py-2 px-3 text-right tabular-nums">{r.bills}</td>
+                            <td className="py-2 px-3 text-right tabular-nums">₹{r.taxable.toFixed(2)}</td>
+                            <td className="py-2 px-3 text-right tabular-nums">₹{r.cgst.toFixed(2)}</td>
+                            <td className="py-2 px-3 text-right tabular-nums">₹{r.sgst.toFixed(2)}</td>
+                            <td className="py-2 px-3 text-right tabular-nums font-bold text-zinc-900">₹{r.grand.toFixed(2)}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Table 12 Separate B2B vs B2C HSN/SAC Summary */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                {[
+                  { title: "Table 12 — HSN / SAC (B2B Supplies)", rows: monthlyGstSummary.hsnB2bRows, empty: "No B2B HSN items this month" },
+                  { title: "Table 12 — HSN / SAC (B2C Supplies)", rows: monthlyGstSummary.hsnB2cRows, empty: "No B2C HSN items this month" },
+                ].map((sec) => (
+                  <div key={sec.title}>
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-2">
+                      {sec.title}
+                    </h4>
+                    <div className="overflow-x-auto rounded-xl border border-zinc-200/70">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-zinc-50 text-[11px] text-zinc-500 uppercase">
+                          <tr>
+                            <th className="py-2 px-3">HSN/SAC</th>
+                            <th className="py-2 px-3">UQC</th>
+                            <th className="py-2 px-3 text-right">Qty</th>
+                            <th className="py-2 px-3 text-right">Rate</th>
+                            <th className="py-2 px-3 text-right">Taxable</th>
+                            <th className="py-2 px-3 text-right">GST</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-100">
+                          {sec.rows.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="py-3 px-3 text-zinc-400 text-center">
+                                {sec.empty}
+                              </td>
+                            </tr>
+                          ) : (
+                            sec.rows.map((h) => (
+                              <tr key={`${h.segment}-${h.hsnCode}-${h.uqc}-${h.rate}`}>
+                                <td className="py-2 px-3">
+                                  <span className="font-mono font-bold text-zinc-900">{h.hsnCode}</span>
+                                  <span className="block text-[10px] text-zinc-400 truncate max-w-[160px]">{h.description}</span>
+                                </td>
+                                <td className="py-2 px-3 font-mono text-zinc-600">{h.uqc}</td>
+                                <td className="py-2 px-3 text-right tabular-nums">{h.totalQty}</td>
+                                <td className="py-2 px-3 text-right tabular-nums">{h.rate}%</td>
+                                <td className="py-2 px-3 text-right tabular-nums">₹{h.taxableValue.toFixed(2)}</td>
+                                <td className="py-2 px-3 text-right tabular-nums font-semibold">₹{(h.cgst + h.sgst).toFixed(2)}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Footer */}

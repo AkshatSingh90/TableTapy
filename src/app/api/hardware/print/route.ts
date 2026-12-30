@@ -122,28 +122,35 @@ async function printViaWindowsGdi(
   const psPath = path.join(os.tmpdir(), `chit_gdi_${Date.now()}_${Math.random().toString(36).substring(7)}.ps1`);
   fs.writeFileSync(txtPath, slipText, 'utf8');
 
-  const fontSize = paperWidth === '58MM' ? 7.5 : 8.5;
+  const fontSize = paperWidth === '58MM' ? 7.0 : 8.0;
   const psContent = `
 param([string]$PrinterName, [string]$TextFile, [int]$Copies)
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $lines = Get-Content -Path $TextFile -Encoding UTF8
 for ($c = 0; $c -lt $Copies; $c++) {
   $doc = New-Object System.Drawing.Printing.PrintDocument
   $doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+  $doc.OriginAtMargins = $false
+  $doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 2, 2)
   if ($PrinterName -and $PrinterName.Trim().Length -gt 0) {
     $doc.PrinterSettings.PrinterName = $PrinterName.Trim()
+  }
+  if (-not $doc.PrinterSettings.IsValid) {
+    throw "Windows printer '$PrinterName' is invalid or unavailable."
   }
   $font = New-Object System.Drawing.Font("Consolas", ${fontSize})
   $script:lineIdx = 0
   $doc.add_PrintPage({
     param($sender, $ev)
-    $y = 6
+    $y = 4
     $lineHeight = $font.GetHeight($ev.Graphics) + 1
+    $pageBottom = [Math]::Max(200, $ev.PageBounds.Height - 12)
     while ($script:lineIdx -lt $lines.Count) {
-      $ev.Graphics.DrawString($lines[$script:lineIdx], $font, [System.Drawing.Brushes]::Black, 4, $y)
+      $ev.Graphics.DrawString($lines[$script:lineIdx], $font, [System.Drawing.Brushes]::Black, 2, $y)
       $y += $lineHeight
       $script:lineIdx++
-      if ($y -gt $ev.MarginBounds.Bottom -and $script:lineIdx -lt $lines.Count) {
+      if ($y -gt $pageBottom -and $script:lineIdx -lt $lines.Count) {
         $ev.HasMorePages = $true
         return
       }
@@ -160,7 +167,7 @@ for ($c = 0; $c -lt $Copies; $c++) {
   try {
     await execFileAsync(
       'powershell',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psPath, '-PrinterName', printerName, '-TextFile', txtPath, '-Copies', String(copies)],
+      ['-NoLogo', '-NonInteractive', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psPath, '-PrinterName', printerName, '-TextFile', txtPath, '-Copies', String(copies)],
       { timeout: 10000 }
     );
   } finally {
@@ -284,8 +291,8 @@ export async function POST(req: NextRequest) {
         try { fs.unlinkSync(tempPath); } catch {}
         const code = err?.code;
 
-        // If RAW spooler rejected the job (common on cheap GDI-only printers), fall back to Windows GDI PrintDocument
-        if (code === 3 && resolvedPlainText) {
+        // If RAW spooler rejected the job (common on cheap GDI-only printers or raw_print_helper fallback), fall back to Windows GDI PrintDocument
+        if ((code === 3 || code === 1) && resolvedPlainText) {
           try {
             await printViaWindowsGdi(targetPrinter, resolvedPlainText, widthMode, copyCount);
             return NextResponse.json({ success: true, method: 'winspool_gdi_fallback' });

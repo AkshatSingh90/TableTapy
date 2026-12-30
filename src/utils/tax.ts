@@ -48,6 +48,7 @@ export interface RestaurantConfig {
   takeawayPackagingMode?: 'FLAT' | 'PER_ITEM';
   takeawayBagPrice?: number;
   takeawayBoxPrice?: number;
+  defaultPosMode?: 'DINE_IN' | 'TAKEAWAY';
   shiftRequireOpen?: boolean;
   shiftBlindClose?: boolean;
   shiftDefaultFloat?: number;
@@ -70,6 +71,7 @@ export const DEFAULT_RESTAURANT_CONFIG: RestaurantConfig = {
   takeawayPackagingMode: 'FLAT',
   takeawayBagPrice: 5,
   takeawayBoxPrice: 15,
+  defaultPosMode: 'DINE_IN',
   shiftRequireOpen: false,
   shiftBlindClose: true,
   shiftDefaultFloat: 1500,
@@ -106,6 +108,7 @@ export function parseConfigFromRestaurant(restaurantRecord?: any): RestaurantCon
           takeawayPackagingMode: parsed.takeawayPackagingMode === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT',
           takeawayBagPrice: typeof parsed.takeawayBagPrice === 'number' && parsed.takeawayBagPrice >= 0 ? parsed.takeawayBagPrice : 5,
           takeawayBoxPrice: typeof parsed.takeawayBoxPrice === 'number' && parsed.takeawayBoxPrice >= 0 ? parsed.takeawayBoxPrice : 15,
+          defaultPosMode: parsed.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
           shiftRequireOpen: Boolean(parsed.shiftRequireOpen),
           shiftBlindClose: parsed.shiftBlindClose !== false,
           shiftDefaultFloat: typeof parsed.shiftDefaultFloat === 'number' && parsed.shiftDefaultFloat >= 0 ? parsed.shiftDefaultFloat : 1500,
@@ -165,6 +168,7 @@ export function getStoredRestaurantConfig(restaurantId?: string): RestaurantConf
   const pkgModeRaw = localStorage.getItem(`tabletapy_takeaway_pkg_mode_${restaurantId}`) || localStorage.getItem('tabletapy_takeaway_pkg_mode_default') || 'FLAT';
   const bagPriceRaw = parseFloat(localStorage.getItem(`tabletapy_takeaway_bag_price_${restaurantId}`) || localStorage.getItem('tabletapy_takeaway_bag_price_default') || '5');
   const boxPriceRaw = parseFloat(localStorage.getItem(`tabletapy_takeaway_box_price_${restaurantId}`) || localStorage.getItem('tabletapy_takeaway_box_price_default') || '15');
+  const defaultPosRaw = localStorage.getItem(`tabletapy_default_pos_mode_${restaurantId}`) || localStorage.getItem('tabletapy_default_pos_mode_default') || 'DINE_IN';
 
   return {
     taxSettings: taxes,
@@ -182,6 +186,7 @@ export function getStoredRestaurantConfig(restaurantId?: string): RestaurantConf
     takeawayPackagingMode: pkgModeRaw === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT',
     takeawayBagPrice: !isNaN(bagPriceRaw) && bagPriceRaw >= 0 ? bagPriceRaw : 5,
     takeawayBoxPrice: !isNaN(boxPriceRaw) && boxPriceRaw >= 0 ? boxPriceRaw : 15,
+    defaultPosMode: defaultPosRaw === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
   };
 }
 
@@ -205,6 +210,7 @@ export function saveRestaurantConfig(config: RestaurantConfig, restaurantId?: st
       takeawayPackagingMode: pkgMode,
       takeawayBagPrice: bagPrice,
       takeawayBoxPrice: boxPrice,
+      defaultPosMode: config.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
     };
     const serialized = JSON.stringify(normalizedConfig);
     if (restaurantId) {
@@ -229,6 +235,7 @@ export function saveRestaurantConfig(config: RestaurantConfig, restaurantId?: st
       localStorage.setItem(`tabletapy_takeaway_pkg_mode_${restaurantId}`, pkgMode);
       localStorage.setItem(`tabletapy_takeaway_bag_price_${restaurantId}`, String(bagPrice));
       localStorage.setItem(`tabletapy_takeaway_box_price_${restaurantId}`, String(boxPrice));
+      localStorage.setItem(`tabletapy_default_pos_mode_${restaurantId}`, normalizedConfig.defaultPosMode || 'DINE_IN');
     }
     localStorage.setItem('tabletapy_qr_order_mode_default', normalizedConfig.qrOrderMode);
     localStorage.setItem('tabletapy_qr_approval_scope_default', normalizedConfig.qrApprovalScope || 'FIRST_ORDER_ONLY');
@@ -244,6 +251,7 @@ export function saveRestaurantConfig(config: RestaurantConfig, restaurantId?: st
     localStorage.setItem('tabletapy_takeaway_pkg_mode_default', pkgMode);
     localStorage.setItem('tabletapy_takeaway_bag_price_default', String(bagPrice));
     localStorage.setItem('tabletapy_takeaway_box_price_default', String(boxPrice));
+    localStorage.setItem('tabletapy_default_pos_mode_default', normalizedConfig.defaultPosMode || 'DINE_IN');
   } catch (err) {
     console.error("Error saving restaurant config:", err);
   }

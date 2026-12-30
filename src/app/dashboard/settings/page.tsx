@@ -66,6 +66,8 @@ import {
   testPrintSpecificDevice,
   testPingSpecificDevice,
   isVirtualWindowsPrinter,
+  findMatchingInstalledPrinter,
+  reconcilePrinterDevicesWithInstalled,
   pairBluetoothThermalPrinter,
   getLocalPrintBridgeUrl,
   setLocalPrintBridgeUrl,
@@ -83,6 +85,7 @@ import {
   saveRestaurantConfig,
   calculateBillTaxes 
 } from "@/utils/tax";
+import { validateGstin } from "@/utils/gstCompliance";
 
 export default function SettingsPage() {
   const supabase = createClient();
@@ -118,6 +121,7 @@ export default function SettingsPage() {
   const [shiftRequireOpen, setShiftRequireOpen] = useState<boolean>(false);
   const [shiftBlindClose, setShiftBlindClose] = useState<boolean>(true);
   const [shiftDefaultFloat, setShiftDefaultFloat] = useState<number>(1500);
+  const [defaultPosMode, setDefaultPosMode] = useState<'DINE_IN' | 'TAKEAWAY'>('DINE_IN');
   
   // Thermal Hardware & KOT Configuration
   const [installedPrinters, setInstalledPrinters] = useState<string[]>([]);
@@ -134,6 +138,8 @@ export default function SettingsPage() {
   const [testingPing, setTestingPing] = useState(false);
   const [printerFeedback, setPrinterFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isDesktopApp, setIsDesktopApp] = useState(false);
+  const [isLoopbackOrigin, setIsLoopbackOrigin] = useState(true);
+  const [desktopDialogFallback, setDesktopDialogFallback] = useState(false);
 
   // Multi-Printer Station Manager State
   const [printerDevices, setPrinterDevices] = useState<PrinterDevice[]>([]);
@@ -146,6 +152,7 @@ export default function SettingsPage() {
   const [lanPrintersFound, setLanPrintersFound] = useState<DiscoveredLanPrinter[] | null>(null);
   const [lanScanSubnets, setLanScanSubnets] = useState<string[]>([]);
   const [showLanBanner, setShowLanBanner] = useState(false);
+  const [showUsbBanner, setShowUsbBanner] = useState(false);
   const [availableCategories, setAvailableCategories] = useState<string[]>([
     'Starters', 'Main Course', 'Beverages', 'Bar', 'Drinks', 'Desserts', 'Breads & Tandoor', 'Chinese', 'Continental', 'Snacks'
   ]);
@@ -274,6 +281,7 @@ export default function SettingsPage() {
                 setShiftRequireOpen(Boolean(cloudConfig.shiftRequireOpen));
                 setShiftBlindClose(cloudConfig.shiftBlindClose !== false);
                 setShiftDefaultFloat(typeof cloudConfig.shiftDefaultFloat === 'number' ? cloudConfig.shiftDefaultFloat : 1500);
+                setDefaultPosMode(cloudConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
                 if (parsedBg?.printerSettings) {
                   const ps = parsedBg.printerSettings;
                   if (ps.selectedPrinter) setSelectedPrinter(ps.selectedPrinter);
@@ -321,6 +329,7 @@ export default function SettingsPage() {
           setShiftRequireOpen(Boolean(localConfig.shiftRequireOpen));
           setShiftBlindClose(localConfig.shiftBlindClose !== false);
           setShiftDefaultFloat(typeof localConfig.shiftDefaultFloat === 'number' ? localConfig.shiftDefaultFloat : 1500);
+          setDefaultPosMode(localConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
           isLoadedRef.current = true;
         } else {
           const genericConfig = getStoredRestaurantConfig();
@@ -342,12 +351,16 @@ export default function SettingsPage() {
           setShiftRequireOpen(Boolean(genericConfig.shiftRequireOpen));
           setShiftBlindClose(genericConfig.shiftBlindClose !== false);
           setShiftDefaultFloat(typeof genericConfig.shiftDefaultFloat === 'number' ? genericConfig.shiftDefaultFloat : 1500);
+          setDefaultPosMode(genericConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
           isLoadedRef.current = true;
         }
 
         // Load local hardware printer preferences
         if (typeof window !== "undefined") {
           setIsDesktopApp(isTauriEnvironment());
+          const host = window.location.hostname;
+          setIsLoopbackOrigin(host === 'localhost' || host === '127.0.0.1' || host === '::1');
+          setDesktopDialogFallback(localStorage.getItem('tabletapy_desktop_dialog_fallback') === 'true');
           const localPrinter = localStorage.getItem('tabletapy_selected_printer');
           if (localPrinter) setSelectedPrinter(localPrinter);
           const localKotType = localStorage.getItem('tabletapy_kot_printer_type') as any;
@@ -400,6 +413,12 @@ export default function SettingsPage() {
           ]);
           setInstalledPrinters(list);
           setSerialPorts(ports);
+          const currentLocal = getStoredPrinterDevices();
+          const reconciled = reconcilePrinterDevicesWithInstalled(currentLocal, list, ports);
+          if (reconciled.changed) {
+            saveStoredPrinterDevices(reconciled.devices);
+            setPrinterDevices(reconciled.devices);
+          }
         } catch {}
       } catch (err) {
         console.error("Failed to load settings:", err);
@@ -411,6 +430,7 @@ export default function SettingsPage() {
 
   const refreshPrinters = async () => {
     setLoadingPrinters(true);
+    setShowUsbBanner(true);
     try {
       const [list, ports] = await Promise.all([
         getInstalledPrinters(),
@@ -418,18 +438,40 @@ export default function SettingsPage() {
       ]);
       setInstalledPrinters(list);
       setSerialPorts(ports);
-      const physicalCount = list.filter((p) => !isVirtualWindowsPrinter(p)).length;
-      setPrinterFeedback({ 
-        type: list.length > 0 || ports.length > 0 ? 'success' : 'error', 
-        message: list.length > 0 || ports.length > 0
-          ? `Detected ${list.length} Windows printer(s)${physicalCount === 0 ? ' (only virtual PDF/XPS)' : ''}${ports.length > 0 ? ` and ${ports.length} COM port(s)` : ''}.` 
-          : 'No Windows printers or COM ports detected. Check USB/Bluetooth connection in Windows Settings.' 
+      const physical = list.filter((p) => !isVirtualWindowsPrinter(p));
+      const usbComPorts = ports.filter((p) => p.label.toLowerCase().includes('usb'));
+      const currentDevices = printerDevices.length > 0 ? printerDevices : getStoredPrinterDevices();
+      const reconciled = reconcilePrinterDevicesWithInstalled(currentDevices, list, ports);
+
+      if (reconciled.changed) {
+        setPrinterDevices(reconciled.devices);
+        if (restaurantId) {
+          void savePrinterDevicesToCloud(supabase, restaurantId, reconciled.devices);
+        } else {
+          saveStoredPrinterDevices(reconciled.devices);
+        }
+      }
+
+      const hasUsableUsb = physical.length > 0 || usbComPorts.length > 0 || ports.length > 0;
+      const canTalkLocal = isTauriEnvironment() || Boolean(getLocalPrintBridgeUrl()) || isLoopbackOrigin;
+
+      setPrinterFeedback({
+        type: hasUsableUsb ? 'success' : 'error',
+        message: reconciled.changed
+          ? `Auto-bound USB printer (${reconciled.boundLabels.join(', ')}). Click Test Print to verify!`
+          : !canTalkLocal
+            ? 'You are on the cloud web browser without a Local Print Bridge. Open TableTapy Desktop (.exe) or enter Local Print Bridge URL below for USB printing.'
+            : hasUsableUsb
+              ? `Detected ${physical.length} physical printer(s)${ports.length > 0 ? ` and ${ports.length} COM port(s)` : ''}.`
+              : list.length > 0
+                ? `Only virtual PDF/XPS drivers found (${list.length}). Plug in USB, install your printer's Windows driver (or Generic / Text Only on USB001), then scan again.`
+                : 'No USB printers or COM ports detected. Check USB cable, power, and Windows Printers & Scanners.',
       });
     } catch (err: any) {
       setPrinterFeedback({ type: 'error', message: err?.message || 'Failed to detect printers' });
     } finally {
       setLoadingPrinters(false);
-      setTimeout(() => setPrinterFeedback(null), 4000);
+      setTimeout(() => setPrinterFeedback(null), 8000);
     }
   };
 
@@ -504,32 +546,101 @@ export default function SettingsPage() {
 
   // ── Multi-Printer Station Handlers ──
   const pickFirstPhysicalPrinter = () =>
-    installedPrinters.find((p) => !isVirtualWindowsPrinter(p)) || installedPrinters[0] || '';
+    installedPrinters.find((p) => !isVirtualWindowsPrinter(p)) || '';
 
-  const handleOpenAddModal = (initialNetwork?: { ip: string; port?: number }) => {
+  const handleOpenAddModal = (initialConfig?: {
+    ip?: string;
+    port?: number;
+    windowsPrinterName?: string;
+    serialPort?: string;
+    type?: 'USB' | 'NETWORK';
+  }) => {
     setEditingDeviceId(null);
     setModalPingResult(
-      initialNetwork?.ip
-        ? { type: 'success', message: `Ready on ${initialNetwork.ip}:${initialNetwork.port || 9100}` }
+      initialConfig?.ip
+        ? { type: 'success', message: `Ready on ${initialConfig.ip}:${initialConfig.port || 9100}` }
         : null
     );
+    const preferUsb =
+      initialConfig?.type === 'USB' ||
+      Boolean(initialConfig?.windowsPrinterName) ||
+      Boolean(initialConfig?.serialPort) ||
+      (!initialConfig?.ip && printerDevices.length === 0);
+
     setModalForm({
       id: `printer_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      name: initialNetwork?.ip ? 'Kitchen KOT Printer' : '',
-      type: 'NETWORK',
-      windowsPrinterName: pickFirstPhysicalPrinter(),
-      ip: initialNetwork?.ip || '127.0.0.1',
-      port: initialNetwork?.port || 9100,
-      roles: ['KOT'],
+      name: initialConfig?.ip
+        ? 'Kitchen KOT Printer'
+        : preferUsb
+          ? 'Counter Thermal Printer'
+          : '',
+      type: preferUsb ? 'USB' : 'NETWORK',
+      windowsPrinterName: initialConfig?.windowsPrinterName ?? pickFirstPhysicalPrinter(),
+      ip: initialConfig?.ip || '127.0.0.1',
+      port: initialConfig?.port || 9100,
+      serialPort: initialConfig?.serialPort || '',
+      baudRate: 9600,
+      roles: preferUsb ? ['BILL', 'TOKEN', 'KOT'] : ['KOT'],
       routeAllCategories: true,
       categories: [],
       paperWidth: paperWidth || '80MM',
       enabled: true,
-      isDefaultBill: printerDevices.filter(d => d.roles.includes('BILL')).length === 0,
-      isDefaultKot: printerDevices.filter(d => d.roles.includes('KOT')).length === 0,
+      isDefaultBill: preferUsb || printerDevices.filter(d => d.roles.includes('BILL')).length === 0,
+      isDefaultKot: preferUsb || printerDevices.filter(d => d.roles.includes('KOT')).length === 0,
     });
     setCustomCategoryInput('');
     setIsPrinterModalOpen(true);
+  };
+
+  const handleQuickBindUsbPrinter = (candidate: { windowsPrinterName?: string; serialPort?: string }) => {
+    const existingUsbIdx = printerDevices.findIndex(
+      (d) => d.type === 'USB' && (d.isDefaultBill || d.roles.includes('BILL') || d.id === 'printer-counter-all')
+    );
+    const targetLabel = candidate.serialPort || candidate.windowsPrinterName || 'USB Thermal Printer';
+    let updated: PrinterDevice[];
+    if (existingUsbIdx >= 0) {
+      updated = printerDevices.map((d, idx) =>
+        idx === existingUsbIdx
+          ? {
+              ...d,
+              enabled: true,
+              windowsPrinterName: candidate.windowsPrinterName || '',
+              serialPort: candidate.serialPort,
+              baudRate: candidate.serialPort ? d.baudRate || 9600 : d.baudRate,
+            }
+          : d
+      );
+    } else {
+      const hasBill = printerDevices.some((d) => d.roles.includes('BILL'));
+      const hasKot = printerDevices.some((d) => d.roles.includes('KOT'));
+      const newDevice: PrinterDevice = {
+        id: printerDevices.length === 0 ? 'printer-counter-all' : `printer_${Date.now()}_usb`,
+        name: 'Counter Thermal Printer',
+        type: 'USB',
+        windowsPrinterName: candidate.windowsPrinterName || '',
+        serialPort: candidate.serialPort,
+        baudRate: candidate.serialPort ? 9600 : undefined,
+        roles: ['BILL', 'TOKEN', 'KOT'],
+        categories: ['ALL'],
+        paperWidth: paperWidth || '80MM',
+        enabled: true,
+        isDefaultBill: !hasBill,
+        isDefaultKot: !hasKot,
+      };
+      updated = [...printerDevices, newDevice];
+    }
+
+    setPrinterDevices(updated);
+    if (restaurantId) {
+      void savePrinterDevicesToCloud(supabase, restaurantId, updated);
+    } else {
+      saveStoredPrinterDevices(updated);
+    }
+    setPrinterFeedback({
+      type: 'success',
+      message: `Counter printer bound to "${targetLabel}". Click Test Print to confirm receipt output!`,
+    });
+    setTimeout(() => setPrinterFeedback(null), 6000);
   };
 
   const handleScanLan = async (fromModal: boolean = false) => {
@@ -697,14 +808,20 @@ export default function SettingsPage() {
       name: modalForm.name.trim(),
       type: modalForm.type,
       windowsPrinterName:
-        modalForm.type === 'USB' || (modalForm.type === 'BLUETOOTH' && !modalForm.serialPort)
+        (modalForm.type === 'USB' || modalForm.type === 'BLUETOOTH') && !modalForm.serialPort
           ? modalForm.windowsPrinterName
           : undefined,
       ip: modalForm.type === 'NETWORK' ? modalForm.ip.trim() : undefined,
       port: modalForm.type === 'NETWORK' ? (Math.max(1, Math.min(65535, Math.floor(Number(modalForm.port) || 9100)))) : undefined,
       bluetoothName: modalForm.type === 'BLUETOOTH' ? (modalForm.bluetoothName || modalForm.name.trim()) : undefined,
-      serialPort: modalForm.type === 'BLUETOOTH' && modalForm.serialPort ? modalForm.serialPort.trim().toUpperCase() : undefined,
-      baudRate: modalForm.type === 'BLUETOOTH' && modalForm.serialPort ? (modalForm.baudRate || 9600) : undefined,
+      serialPort:
+        (modalForm.type === 'USB' || modalForm.type === 'BLUETOOTH') && modalForm.serialPort
+          ? modalForm.serialPort.trim().toUpperCase()
+          : undefined,
+      baudRate:
+        (modalForm.type === 'USB' || modalForm.type === 'BLUETOOTH') && modalForm.serialPort
+          ? (modalForm.baudRate || 9600)
+          : undefined,
       roles: modalForm.roles,
       categories: modalForm.routeAllCategories || modalForm.categories.length === 0 ? ['ALL'] : modalForm.categories,
       paperWidth: modalForm.paperWidth,
@@ -746,7 +863,11 @@ export default function SettingsPage() {
     if (confirm(`Remove station "${name}" from printer routing?`)) {
       const updated = printerDevices.filter(d => d.id !== id);
       setPrinterDevices(updated);
-      saveStoredPrinterDevices(updated);
+      if (restaurantId) {
+        void savePrinterDevicesToCloud(supabase, restaurantId, updated);
+      } else {
+        saveStoredPrinterDevices(updated);
+      }
       setPrinterFeedback({
         type: 'success',
         message: `Station "${name}" removed.`
@@ -876,6 +997,7 @@ export default function SettingsPage() {
         takeawayPackagingMode,
         takeawayBagPrice,
         takeawayBoxPrice,
+        defaultPosMode,
         shiftRequireOpen,
         shiftBlindClose,
         shiftDefaultFloat,
@@ -1268,6 +1390,38 @@ export default function SettingsPage() {
                       onChange={(e) => setTaxSettings(prev => ({ ...prev, gstin: e.target.value.toUpperCase() }))}
                       className="w-full px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:bg-white focus:border-zinc-900 transition-all uppercase placeholder:text-zinc-400"
                     />
+                    {(() => {
+                      const check = validateGstin(taxSettings.gstin);
+                      if (check.isEmpty) {
+                        return (
+                          <p className="text-[11px] text-zinc-400 mt-1">
+                            Optional if unregistered under GST threshold; required on Tax Invoices & GSTR-1.
+                          </p>
+                        );
+                      }
+                      if (!check.isFormatValid) {
+                        return (
+                          <p className="text-[11px] text-red-600 font-medium mt-1 flex items-center gap-1">
+                            <AlertCircle size={12} />
+                            {check.errorMessage}
+                          </p>
+                        );
+                      }
+                      if (!check.isChecksumValid) {
+                        return (
+                          <p className="text-[11px] text-amber-600 font-medium mt-1 flex items-center gap-1">
+                            <AlertCircle size={12} />
+                            {check.checksumWarning}
+                          </p>
+                        );
+                      }
+                      return (
+                        <p className="text-[11px] text-emerald-600 font-medium mt-1 flex items-center gap-1">
+                          <CheckCircle2 size={12} />
+                          Valid GSTIN format & check digit verified
+                        </p>
+                      );
+                    })()}
                   </div>
 
                   <div>
@@ -1856,10 +2010,22 @@ export default function SettingsPage() {
                     <h2 className="text-base font-bold text-zinc-900 tracking-tight">
                       Printers
                     </h2>
-                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                      {isDesktopApp ? 'Windows Spooler Ready' : 'Local Bridge Ready'}
-                    </span>
+                      {isDesktopApp ? (
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Windows Spooler Ready
+                        </span>
+                      ) : Boolean(localBridgeInput.trim()) || isLoopbackOrigin ? (
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Local Bridge Ready
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200/70">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                          Cloud Browser (Use Desktop .exe for USB)
+                        </span>
+                      )}
                   </div>
                   <p className="text-xs text-zinc-500 mt-1">
                     Add your counter and kitchen thermal printers. Bills and KOTs automatically go to the assigned station.
@@ -1897,6 +2063,119 @@ export default function SettingsPage() {
                   </button>
                 </div>
               </div>
+
+              {showUsbBanner && (
+                <div className="px-6 py-3.5 bg-zinc-50/80 border-b border-zinc-100 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-800">
+                      {loadingPrinters ? (
+                        <>
+                          <Loader2 size={13} className="animate-spin text-zinc-500" />
+                          <span>Scanning Windows USB printers &amp; COM ports...</span>
+                        </>
+                      ) : !isDesktopApp && !localBridgeInput.trim() && !isLoopbackOrigin ? (
+                        <>
+                          <AlertCircle size={13} className="text-amber-600 shrink-0" />
+                          <span className="text-amber-800 font-medium">
+                            Cloud browsers cannot talk to USB printers directly. Open the TableTapy Desktop app (.exe) on Windows or set a Local Print Bridge URL below.
+                          </span>
+                        </>
+                      ) : (installedPrinters.some((p) => !isVirtualWindowsPrinter(p)) || serialPorts.length > 0) ? (
+                        <>
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          <span>
+                            {installedPrinters.filter((p) => !isVirtualWindowsPrinter(p)).length} physical USB printer(s)
+                            {serialPorts.length > 0 ? ` · ${serialPorts.length} COM port(s)` : ''} detected on Windows
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <AlertCircle size={13} className="text-rose-500 shrink-0" />
+                          <span className="text-rose-700 font-medium">
+                            No physical USB thermal printer driver found in Windows (only virtual PDF/XPS). Connect USB cable, turn printer ON, and install its Windows driver (or Generic / Text Only on USB001).
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {!loadingPrinters && (
+                      <button
+                        type="button"
+                        onClick={() => setShowUsbBanner(false)}
+                        className="text-[11px] font-medium text-zinc-400 hover:text-zinc-700 cursor-pointer shrink-0"
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+
+                  {!loadingPrinters && (installedPrinters.some((p) => !isVirtualWindowsPrinter(p)) || serialPorts.length > 0) && (
+                    <div className="flex flex-wrap gap-2">
+                      {installedPrinters
+                        .filter((p) => !isVirtualWindowsPrinter(p))
+                        .map((printerName) => {
+                          const bound = printerDevices.some(
+                            (d) =>
+                              d.type === 'USB' &&
+                              !d.serialPort &&
+                              findMatchingInstalledPrinter(d.windowsPrinterName || '', [printerName]) !== null
+                          );
+                          return (
+                            <div
+                              key={printerName}
+                              className="inline-flex items-center gap-2.5 px-3 py-1.5 bg-white border border-zinc-200 rounded-xl text-xs shadow-2xs"
+                            >
+                              <span className="font-mono font-semibold text-zinc-900">{printerName}</span>
+                              {bound ? (
+                                <span className="text-[11px] font-medium text-emerald-700">Bound</span>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleQuickBindUsbPrinter({ windowsPrinterName: printerName })}
+                                    className="text-[11px] font-semibold text-[#E46254] hover:underline cursor-pointer"
+                                  >
+                                    Use for Counter
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenAddModal({ type: 'USB', windowsPrinterName: printerName })}
+                                    className="text-[11px] font-medium text-zinc-600 hover:text-zinc-900 cursor-pointer"
+                                  >
+                                    + Configure
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })}
+                      {serialPorts.map((sp) => {
+                        const bound = printerDevices.some(
+                          (d) => d.serialPort?.toUpperCase() === sp.port.toUpperCase()
+                        );
+                        return (
+                          <div
+                            key={sp.port}
+                            className="inline-flex items-center gap-2.5 px-3 py-1.5 bg-white border border-zinc-200 rounded-xl text-xs shadow-2xs"
+                          >
+                            <span className="font-mono font-semibold text-zinc-900">{sp.label}</span>
+                            {bound ? (
+                              <span className="text-[11px] font-medium text-emerald-700">Bound</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleQuickBindUsbPrinter({ serialPort: sp.port })}
+                                className="text-[11px] font-semibold text-[#E46254] hover:underline cursor-pointer"
+                              >
+                                Use for Counter
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {showLanBanner && (
                 <div className="px-6 py-3.5 bg-zinc-50/80 border-b border-zinc-100 flex flex-col gap-2.5">
@@ -2068,7 +2347,9 @@ export default function SettingsPage() {
                                       ? (dev.serialPort
                                           ? `${dev.serialPort} (${dev.baudRate || 9600} baud)`
                                           : dev.windowsPrinterName || dev.bluetoothName || dev.name || 'Bluetooth Printer')
-                                      : (dev.windowsPrinterName || 'Auto Thermal / Default')}
+                                      : dev.serialPort
+                                        ? `${dev.serialPort} (${dev.baudRate || 9600} baud)`
+                                        : `${dev.windowsPrinterName || 'Auto Thermal / Default'}${dev.gdiMode ? ' (GDI)' : ''}`}
                                 </span>
                                 {dev.type === 'NETWORK' && (
                                   <button
@@ -2316,8 +2597,69 @@ export default function SettingsPage() {
                 </button>
               </div>
 
+              {/* Desktop Windows Print Dialog Fallback Toggle */}
+              <div className="pt-3 border-t border-zinc-100 flex items-center justify-between">
+                <div>
+                  <span className="text-xs font-semibold text-zinc-800 block">Windows Print Dialog Backup (Bills / Invoices)</span>
+                  <span className="text-[11px] text-zinc-500">
+                    On the Desktop app, open the Windows Print Dialog automatically for bills if direct USB printing fails
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !desktopDialogFallback;
+                    setDesktopDialogFallback(next);
+                    if (typeof window !== 'undefined') {
+                      localStorage.setItem('tabletapy_desktop_dialog_fallback', next ? 'true' : 'false');
+                    }
+                  }}
+                  className={`w-11 h-6 rounded-full transition-colors cursor-pointer relative p-0.5 ${
+                    desktopDialogFallback ? 'bg-[#E46254]' : 'bg-zinc-200'
+                  }`}
+                >
+                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                    desktopDialogFallback ? 'translate-x-5' : 'translate-x-0'
+                  }`} />
+                </button>
+              </div>
+
               {/* Kitchen Routing & Takeaway Workflow */}
               <div className="pt-4 border-t border-zinc-100 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-zinc-900 block">Default POS Startup Screen</span>
+                    <span className="text-[11px] text-zinc-500">
+                      Open Floor Map for table-service cafés or Takeaway counter directly for QSR/Darshini shops
+                    </span>
+                  </div>
+                  <div className="inline-flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70">
+                    <button
+                      type="button"
+                      onClick={() => setDefaultPosMode('DINE_IN')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        defaultPosMode === 'DINE_IN'
+                          ? 'bg-white text-zinc-900 shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      Floor Map
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDefaultPosMode('TAKEAWAY')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        defaultPosMode === 'TAKEAWAY'
+                          ? 'bg-white text-[#E46254] shadow-2xs'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      }`}
+                    >
+                      Takeaway Counter
+                    </button>
+                  </div>
+                </div>
+
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                   <div>
                     <span className="text-xs font-bold text-zinc-900 block">Kitchen Workflow (KOT vs KDS)</span>
@@ -3183,10 +3525,10 @@ export default function SettingsPage() {
                 )}
               </div>
             ) : (
-              <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-2">
+              <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200/80 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-semibold text-zinc-800">
-                    Windows Printer
+                    Windows Printer Driver
                   </label>
                   <button
                     type="button"
@@ -3200,21 +3542,65 @@ export default function SettingsPage() {
                 </div>
                 <select
                   value={modalForm.windowsPrinterName}
+                  disabled={Boolean(modalForm.serialPort)}
                   onChange={(e) => setModalForm(prev => ({ ...prev, windowsPrinterName: e.target.value }))}
-                  className="w-full px-3.5 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 outline-none focus:border-zinc-900 transition-all cursor-pointer"
+                  className="w-full px-3.5 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-medium text-zinc-900 outline-none focus:border-zinc-900 transition-all cursor-pointer disabled:opacity-50"
                 >
-                  <option value="">(Default Windows Printer)</option>
+                  <option value="">(Auto-Pick Physical Thermal Printer)</option>
                   {installedPrinters.map((p) => (
                     <option key={p} value={p}>
                       {p}{isVirtualWindowsPrinter(p) ? ' (Virtual / Non-Thermal)' : ''}
                     </option>
                   ))}
                 </select>
+                {installedPrinters.every((p) => isVirtualWindowsPrinter(p)) && serialPorts.length === 0 && (
+                  <p className="text-[11px] text-amber-700 flex items-center gap-1.5 pt-0.5">
+                    <AlertCircle size={12} className="shrink-0" />
+                    <span>No physical USB printer driver detected in Windows yet. Install your printer&apos;s Windows driver (or Generic / Text Only on USB001) and click Refresh.</span>
+                  </p>
+                )}
                 {isVirtualWindowsPrinter(modalForm.windowsPrinterName) && (
                   <p className="text-[11px] text-amber-700 flex items-center gap-1.5 pt-0.5">
                     <AlertCircle size={12} className="shrink-0" />
                     <span>Virtual PDF/XPS printers cannot print thermal ESC/POS receipts. Pick your USB POS printer driver instead.</span>
                   </p>
+                )}
+                {(serialPorts.length > 0 || modalForm.serialPort) && (
+                  <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-zinc-200/70">
+                    <div className="col-span-2">
+                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                        Or Direct USB Serial COM Port (if no Windows Driver)
+                      </label>
+                      <select
+                        value={modalForm.serialPort || ''}
+                        onChange={(e) => setModalForm((prev) => ({ ...prev, serialPort: e.target.value }))}
+                        className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none focus:border-zinc-900"
+                      >
+                        <option value="">-- Use Windows Driver above --</option>
+                        {serialPorts.map((sp) => (
+                          <option key={sp.port} value={sp.port}>
+                            {sp.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                        Baud Rate
+                      </label>
+                      <select
+                        value={modalForm.baudRate || 9600}
+                        onChange={(e) => setModalForm((prev) => ({ ...prev, baudRate: parseInt(e.target.value, 10) || 9600 }))}
+                        disabled={!modalForm.serialPort}
+                        className="w-full px-3 py-2 bg-white border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 outline-none disabled:opacity-50"
+                      >
+                        <option value={9600}>9600</option>
+                        <option value={19200}>19200</option>
+                        <option value={38400}>38400</option>
+                        <option value={115200}>115200</option>
+                      </select>
+                    </div>
+                  </div>
                 )}
                 <label className="flex items-start gap-2.5 pt-2 border-t border-zinc-200/70 cursor-pointer">
                   <input

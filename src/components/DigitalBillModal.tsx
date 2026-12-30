@@ -7,6 +7,7 @@ import {
   Receipt, 
   Clock, 
   CheckCircle2, 
+  Copy,
   Smartphone, 
   Banknote, 
   ArrowLeft, 
@@ -39,6 +40,12 @@ import { createClient } from "@/utils/supabase/client";
 import { isDarkColor } from "@/utils/colorExtractor";
 import { extractSessionId } from "@/utils/orderSession";
 import { TaxSettings, DEFAULT_TAX_SETTINGS, calculateBillTaxes } from "@/utils/tax";
+import {
+  buildUpiLinks,
+  resolveMerchantUpiId,
+  upsertDiscountTag,
+  upsertGuestUtrTag,
+} from "@/utils/paymentHelpers";
 import {
   sanitizePromotionsConfig,
   evaluateCoinsEarned,
@@ -250,6 +257,9 @@ export function DigitalBillModal({
   const [userCoinsBalance, setUserCoinsBalance] = useState<number>(0);
   const [redeemCoins, setRedeemCoins] = useState<boolean>(false);
   const [isRecentComebackGuest, setIsRecentComebackGuest] = useState<boolean>(false);
+  const [guestUtrInput, setGuestUtrInput] = useState<string>("");
+  const [utrSubmitted, setUtrSubmitted] = useState<boolean>(false);
+  const [copiedVpa, setCopiedVpa] = useState<boolean>(false);
 
   const promoCfg = sanitizePromotionsConfig(promotionsConfig);
 
@@ -519,8 +529,8 @@ export function DigitalBillModal({
       customerPhone: finalPhone,
       customerName: customerName || '',
       items: finalItems,
-      invoiceNumber: `INV-${Date.now().toString().slice(-6)}`,
-      upiId
+      invoiceNumber: `TT-${orders[0]?.id ? orders[0].id.slice(0, 6).toUpperCase() : Date.now().toString().slice(-6)}`,
+      upiId: resolveMerchantUpiId({ taxUpiId: taxSettings?.upiId, rowVpa: upiId }),
     };
 
     // ONLY credit loyalty stars to this device's localStorage if THIS device was the payer!
@@ -609,67 +619,118 @@ export function DigitalBillModal({
     return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(val);
   };
 
-  // UPI deep link
-  const merchantVpa = upiId || "payments@tabletapy";
-  const upiDeepLink = `upi://pay?pa=${merchantVpa}&pn=${encodeURIComponent(restaurantName || 'Restaurant')}&am=${grandTotal}&cu=INR&tn=${encodeURIComponent(`Table ${tableNo} Bill`)}`;
+  // UPI deep link (no fake fallback VPA — requires restaurant's real VPA in Settings)
+  const merchantVpa = resolveMerchantUpiId({
+    taxUpiId: taxSettings?.upiId,
+    rowVpa: upiId,
+  });
+  const hasValidUpiId = Boolean(merchantVpa);
+  const upiLinks = buildUpiLinks({
+    vpa: merchantVpa || "unconfigured@upi",
+    merchantName: restaurantName || "Restaurant",
+    amount: grandTotal,
+    tableNo,
+    txRef: orders[0]?.id ? orders[0].id.slice(0, 8).toUpperCase() : `TT${Date.now().toString().slice(-6)}`,
+    fallbackUrl: typeof window !== "undefined" ? window.location.href : undefined,
+  });
+  const upiDeepLink = upiLinks.standardUri;
+
+  const persistGuestDiscountsAndNote = async (
+    statusTag: string,
+    targetMethod: "UPI" | "CASH" | "STAFF_ASSISTED",
+    targetStatus: "UPI_VERIFICATION_PENDING" | "CASH_REQUESTED",
+    utrOverride?: string
+  ) => {
+    if (orders.length === 0) return;
+    const existingSessionId = orders.map((o) => extractSessionId(o.note)).find(Boolean) || `sess_${orders[0].id}`;
+    const coinsSpent = redeemCoins && maxCoinsRedeemable > 0 ? maxCoinsRedeemable : 0;
+    const guestAndRoundDiscount = Number((boosterDiscount + coinsDiscount + roundPromoDiscount).toFixed(2));
+    const cleanUtr = (utrOverride ?? guestUtrInput).replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+
+    for (let idx = 0; idx < orders.length; idx++) {
+      const order = orders[idx];
+      let cleaned = (order.note || "")
+        .replace(/\[SESSION:[^\]]+\]/gi, "")
+        .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, "")
+        .trim();
+
+      cleaned = upsertDiscountTag(cleaned, idx === 0 ? guestAndRoundDiscount : 0, idx === 0 ? coinsSpent : 0);
+      cleaned = upsertGuestUtrTag(cleaned, idx === 0 ? cleanUtr : "");
+
+      const updatedNote = [
+        `[SESSION:${existingSessionId}]`,
+        statusTag,
+        cleaned,
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      const updatePayload: any = {
+        payment_status: targetStatus,
+        payment_method: targetMethod,
+        note: updatedNote,
+      };
+      if (cleanPhone) updatePayload.customer_phone = cleanPhone;
+      if (customerName) updatePayload.customer_name = customerName;
+
+      const { error } = await supabase
+        .from("orders")
+        .update(updatePayload)
+        .eq("id", order.id);
+
+      if (error) {
+        setErrorMessage("Failed to sync payment request: " + error.message);
+      }
+    }
+  };
 
   // Handle UPI Confirmation: alert staff to verify
-  const handleConfirmUPI = async () => {
+  const handleConfirmUPI = async (utrOverride?: string) => {
     setIsProcessing(true);
     try {
-      if (orders.length > 0) {
-        const existingSessionId = orders.map(o => extractSessionId(o.note)).find(Boolean) || `sess_${orders[0].id}`;
-
-        for (const order of orders) {
-          const cleanExistingNote = (order.note || '')
-            .replace(/\[SESSION:[^\]]+\]/gi, '')
-            .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED)[^\]]*\]/gi, '')
-            .trim();
-          const updatedNote = [
-            `[SESSION:${existingSessionId}]`,
-            `[UPI VERIFICATION REQUESTED - ₹${grandTotal} - TABLE ${tableNo}]`,
-            cleanExistingNote
-          ].filter(Boolean).join(' ');
-
-          const updatePayload: any = { 
-            payment_status: 'UPI_VERIFICATION_PENDING',
-            payment_method: 'UPI',
-            note: updatedNote
-          };
-          if (cleanPhone) updatePayload.customer_phone = cleanPhone;
-          if (customerName) updatePayload.customer_name = customerName;
-
-          const { error } = await supabase
-            .from('orders')
-            .update(updatePayload)
-            .eq('id', order.id);
-
-          if (error) {
-            setErrorMessage("Failed to submit payment verification: " + error.message);
-          }
-        }
+      await persistGuestDiscountsAndNote(
+        `[UPI VERIFICATION REQUESTED - ₹${grandTotal} - TABLE ${tableNo}]`,
+        "UPI",
+        "UPI_VERIFICATION_PENDING",
+        utrOverride
+      );
+      const savedUtr = (utrOverride ?? guestUtrInput).replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      if (savedUtr.length >= 4) {
+        setUtrSubmitted(true);
       }
 
       // Broadcast to floor terminals & captain app with payer details
       if (restaurantId && tableNo) {
         try {
-          const tableChannel = supabase.channel(`table_session_${restaurantId}_${encodeURIComponent(tableNo)}`);
-          tableChannel.subscribe((status: string) => {
-            if (status === 'SUBSCRIBED') {
-              tableChannel.send({
-                type: 'broadcast',
-                event: 'upi_payment_submitted',
-                payload: {
-                  tableNo,
-                  amount: grandTotal,
-                  payerPhone: cleanPhone,
-                  payerName: customerName || 'Table Guest',
-                  alertStaffToTable: true,
-                  timestamp: Date.now()
-                }
-              });
-              setTimeout(() => supabase.removeChannel(tableChannel), 1500);
-            }
+          const cleanUtr = (utrOverride ?? guestUtrInput).replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+          const payload = {
+            tableNo,
+            amount: grandTotal,
+            payerPhone: cleanPhone,
+            payerName: customerName || "Table Guest",
+            utrLast4: cleanUtr || undefined,
+            alertStaffToTable: true,
+            timestamp: Date.now(),
+          };
+          const cleanTable = (tableNo || "").toLowerCase().trim().replace(/[^a-z0-9]/g, "");
+          const normTable = cleanTable.replace(/^table0*([0-9]+)$/, "table$1");
+          const targets = Array.from(
+            new Set([
+              `table_session_${restaurantId}_${encodeURIComponent(tableNo)}`,
+              `table_session_${restaurantId}_${cleanTable}`,
+              `table_session_${restaurantId}_${normTable}`,
+              `captain_stream_${restaurantId}`,
+              `pos_live_orders_${restaurantId}`,
+            ])
+          );
+          targets.forEach((chName) => {
+            const ch = supabase.channel(`upi_alert_${chName}_${Date.now()}`);
+            ch.subscribe((status: string) => {
+              if (status === "SUBSCRIBED") {
+                ch.send({ type: "broadcast", event: "upi_payment_submitted", payload });
+                setTimeout(() => supabase.removeChannel(ch), 1500);
+              }
+            });
           });
         } catch {}
       }
@@ -680,9 +741,13 @@ export function DigitalBillModal({
     }
   };
 
-  // Handle UPI Selection: acquire table payment lock, instantly alert floor staff & switch to QR view
+  // Handle UPI Selection: require valid merchant VPA, acquire table payment lock & switch to QR view
   const handleSelectPayViaUpi = async () => {
     if (isHeldByOtherGuest) return;
+    if (!hasValidUpiId) {
+      setErrorMessage("Restaurant UPI ID is not configured in Settings yet. Please request bill from captain.");
+      return;
+    }
     if (onAcquireLock) {
       const acquired = await onAcquireLock('UPI');
       if (!acquired) {
@@ -690,14 +755,19 @@ export function DigitalBillModal({
         return;
       }
     }
+    setUtrSubmitted(false);
     setView('UPI');
     await handleConfirmUPI();
   };
 
   // 1-Tap Pay Direct via UPI App with fixed amount pre-filled (No scanning needed)
-  const handlePayDirectlyViaUpiApp = async (e: React.MouseEvent) => {
+  const handlePayDirectlyViaUpiApp = async (e: React.MouseEvent, customUri?: string) => {
     e.preventDefault();
     if (isHeldByOtherGuest) return;
+    if (!hasValidUpiId) {
+      setErrorMessage("Restaurant UPI ID is not configured in Settings yet. Please request bill from captain.");
+      return;
+    }
     if (onAcquireLock) {
       const acquired = await onAcquireLock('UPI');
       if (!acquired) {
@@ -706,8 +776,9 @@ export function DigitalBillModal({
       }
     }
     await handleConfirmUPI();
-    if (typeof window !== 'undefined' && upiDeepLink) {
-      window.location.href = upiDeepLink;
+    const targetUri = customUri || upiDeepLink;
+    if (typeof window !== 'undefined' && targetUri) {
+      window.location.href = targetUri;
     }
   };
 
@@ -724,36 +795,11 @@ export function DigitalBillModal({
     setIsProcessing(true);
     try {
       if (orders.length > 0) {
-        const existingSessionId = orders.map(o => extractSessionId(o.note)).find(Boolean) || `sess_${orders[0].id}`;
-
-        for (const order of orders) {
-          const cleanExistingNote = (order.note || '')
-            .replace(/\[SESSION:[^\]]+\]/gi, '')
-            .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED)[^\]]*\]/gi, '')
-            .trim();
-          const updatedNote = [
-            `[SESSION:${existingSessionId}]`,
-            `[CASH REQUESTED - ₹${grandTotal} - TABLE ${tableNo}]`,
-            cleanExistingNote
-          ].filter(Boolean).join(' ');
-
-          const updatePayload: any = { 
-            payment_method: 'CASH',
-            payment_status: 'CASH_REQUESTED',
-            note: updatedNote
-          };
-          if (cleanPhone) updatePayload.customer_phone = cleanPhone;
-          if (customerName) updatePayload.customer_name = customerName;
-
-          const { error } = await supabase
-            .from('orders')
-            .update(updatePayload)
-            .eq('id', order.id);
-
-          if (error) {
-            setErrorMessage("Failed to notify waiter: " + error.message);
-          }
-        }
+        await persistGuestDiscountsAndNote(
+          `[CASH REQUESTED - ₹${grandTotal} - TABLE ${tableNo}]`,
+          "CASH",
+          "CASH_REQUESTED"
+        );
 
         // Broadcast cash alert to floor terminals & captain app with payer details
         if (restaurantId && tableNo) {
@@ -802,36 +848,11 @@ export function DigitalBillModal({
     setIsProcessing(true);
     try {
       if (orders.length > 0) {
-        const existingSessionId = orders.map(o => extractSessionId(o.note)).find(Boolean) || `sess_${orders[0].id}`;
-
-        for (const order of orders) {
-          const cleanExistingNote = (order.note || '')
-            .replace(/\[SESSION:[^\]]+\]/gi, '')
-            .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, '')
-            .trim();
-          const updatedNote = [
-            `[SESSION:${existingSessionId}]`,
-            `[BILL REQUESTED - ₹${grandTotal} - TABLE ${tableNo}]`,
-            cleanExistingNote
-          ].filter(Boolean).join(' ');
-
-          const updatePayload: any = { 
-            payment_method: 'STAFF_ASSISTED',
-            payment_status: 'CASH_REQUESTED',
-            note: updatedNote
-          };
-          if (cleanPhone) updatePayload.customer_phone = cleanPhone;
-          if (customerName) updatePayload.customer_name = customerName;
-
-          const { error } = await supabase
-            .from('orders')
-            .update(updatePayload)
-            .eq('id', order.id);
-
-          if (error) {
-            setErrorMessage("Failed to request bill: " + error.message);
-          }
-        }
+        await persistGuestDiscountsAndNote(
+          `[BILL REQUESTED - ₹${grandTotal} - TABLE ${tableNo}]`,
+          "STAFF_ASSISTED",
+          "CASH_REQUESTED"
+        );
 
         // Broadcast alert to floor captain & table channel
         if (restaurantId && tableNo) {
@@ -885,10 +906,13 @@ export function DigitalBillModal({
     try {
       if (orders.length > 0) {
         for (const order of orders) {
-          const cleanExistingNote = (order.note || '')
+          let cleanExistingNote = (order.note || '')
             .replace(/\[SESSION:[^\]]+\]/gi, '')
             .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, '')
             .trim();
+          cleanExistingNote = upsertGuestUtrTag(cleanExistingNote, "");
+          const orderPromoAmt = extractPromoTagFromNote(order.note)?.discountAmount || 0;
+          cleanExistingNote = upsertDiscountTag(cleanExistingNote, orderPromoAmt, 0);
           const existingSessionId = extractSessionId(order.note) || `sess_${order.id}`;
           const updatedNote = [
             `[SESSION:${existingSessionId}]`,
@@ -899,6 +923,7 @@ export function DigitalBillModal({
             .from('orders')
             .update({
               payment_status: 'PENDING',
+              payment_method: 'PAY_LATER',
               note: updatedNote
             })
             .eq('id', order.id);
@@ -908,6 +933,8 @@ export function DigitalBillModal({
         await onReleaseLock();
       }
       seenFinaleRoundsRef.current.clear();
+      setGuestUtrInput("");
+      setUtrSubmitted(false);
       setCashCalled(false);
       setView('BILL');
     } catch (err: any) {
@@ -1617,29 +1644,52 @@ export function DigitalBillModal({
                 </div>
               ) : (
                 <div className="pt-2 space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={() => triggerBeforeBillOrProceed('UPI', handleSelectPayViaUpi)}
-                    disabled={isProcessing}
-                    className="w-full py-3.5 px-4 bg-zinc-900 hover:bg-black text-white rounded-2xl text-[13.5px] font-bold transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer active:scale-[0.99] disabled:opacity-70"
-                  >
-                    {isProcessing ? (
-                      <Loader2 size={16} className="animate-spin" />
-                    ) : (
-                      <Smartphone size={16} />
-                    )}
-                    Pay Online via UPI • {formatCurrency(grandTotal)}
-                  </button>
+                  {hasValidUpiId ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => triggerBeforeBillOrProceed('UPI', handleSelectPayViaUpi)}
+                        disabled={isProcessing}
+                        className="w-full py-3.5 px-4 bg-zinc-900 hover:bg-black text-white rounded-2xl text-[13.5px] font-bold transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer active:scale-[0.99] disabled:opacity-70"
+                      >
+                        {isProcessing ? (
+                          <Loader2 size={16} className="animate-spin" />
+                        ) : (
+                          <Smartphone size={16} />
+                        )}
+                        Pay Online via UPI • {formatCurrency(grandTotal)}
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => triggerBeforeBillOrProceed('CASH', handleCallWaiterCash)}
-                    disabled={isProcessing}
-                    className="w-full py-3 px-4 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 text-zinc-700 rounded-2xl text-[13px] font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] disabled:opacity-70"
-                  >
-                    <Banknote size={16} className="text-zinc-500" />
-                    Pay by Cash • Call Waiter to Table
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerBeforeBillOrProceed('CASH', handleCallWaiterCash)}
+                        disabled={isProcessing}
+                        className="w-full py-3 px-4 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 text-zinc-700 rounded-2xl text-[13px] font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] disabled:opacity-70"
+                      >
+                        <Banknote size={16} className="text-zinc-500" />
+                        Pay by Cash • Call Waiter to Table
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => triggerBeforeBillOrProceed('CASH', handleCallWaiterCash)}
+                        disabled={isProcessing}
+                        className="w-full py-3.5 px-4 bg-zinc-900 hover:bg-black text-white rounded-2xl text-[13.5px] font-bold transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer active:scale-[0.99] disabled:opacity-70"
+                      >
+                        {isProcessing ? (
+                          <Loader2 size={16} className="animate-spin" />
+                        ) : (
+                          <Receipt size={16} />
+                        )}
+                        Call Waiter to Pay • {formatCurrency(grandTotal)}
+                      </button>
+                      <p className="text-[11px] text-zinc-400 text-center">
+                        Direct online UPI ID is not configured yet — pay via Captain QR, Card, or Cash at table.
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
             </>
@@ -1661,25 +1711,97 @@ export function DigitalBillModal({
                 <h4 className="text-[24px] font-black text-zinc-950 tabular-nums mt-0.5">
                   {formatCurrency(grandTotal)}
                 </h4>
+                {merchantVpa && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof navigator !== "undefined" && navigator.clipboard) {
+                        navigator.clipboard.writeText(merchantVpa).catch(() => {});
+                        setCopiedVpa(true);
+                        setTimeout(() => setCopiedVpa(false), 2000);
+                      }
+                    }}
+                    className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 border border-zinc-200 text-[11px] font-mono text-zinc-700 transition-colors cursor-pointer"
+                  >
+                    <span>{merchantVpa}</span>
+                    {copiedVpa ? (
+                      <Check size={12} className="text-emerald-600" />
+                    ) : (
+                      <Copy size={12} className="text-zinc-500" />
+                    )}
+                  </button>
+                )}
                 <p className="text-[12px] text-zinc-500 mt-1">
                   Google Pay • PhonePe • Paytm • BHIM • Any Bank UPI
                 </p>
               </div>
 
               {/* 1-Tap Pay Direct in UPI App with fixed bill amount pre-filled */}
-              <div className="w-full space-y-1 pt-0.5">
+              <div className="w-full space-y-1.5 pt-0.5">
                 <button
                   type="button"
-                  onClick={handlePayDirectlyViaUpiApp}
+                  onClick={(e) => handlePayDirectlyViaUpiApp(e, upiLinks.standardUri)}
                   disabled={isProcessing}
                   className="w-full py-3.5 px-4 bg-[#E46254] hover:bg-[#c84d40] text-white rounded-2xl text-[14px] font-bold transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer active:scale-[0.99] disabled:opacity-70"
                 >
                   <Smartphone size={16} />
                   <span>Pay {formatCurrency(grandTotal)} on UPI App</span>
                 </button>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { label: "GPay", uri: upiLinks.gpayIntentUri },
+                    { label: "PhonePe", uri: upiLinks.phonepeIntentUri },
+                    { label: "Paytm", uri: upiLinks.paytmIntentUri },
+                  ].map((appBtn) => (
+                    <button
+                      key={appBtn.label}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={(e) => handlePayDirectlyViaUpiApp(e, appBtn.uri)}
+                      className="py-2 px-2 rounded-xl bg-white hover:bg-zinc-50 border border-zinc-200 text-zinc-800 text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {appBtn.label}
+                    </button>
+                  ))}
+                </div>
                 <p className="text-[11px] text-zinc-400 font-medium">
-                  Pre-filled bill • No scan needed
+                  Pre-filled bill • After paying in UPI app, switch back to Chrome
                 </p>
+              </div>
+
+              {/* Optional Last-4 UTR Reference Helper */}
+              <div className="w-full p-3 rounded-2xl bg-zinc-50 border border-zinc-200/80 text-left space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-zinc-700">
+                    Already paid? Enter last 4–6 digits of UPI Ref / UTR
+                  </span>
+                  {utrSubmitted && (
+                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded shrink-0">
+                      Sent
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={guestUtrInput}
+                    onChange={(e) => {
+                      setGuestUtrInput(e.target.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase());
+                      if (utrSubmitted) setUtrSubmitted(false);
+                    }}
+                    placeholder="e.g. 4829"
+                    maxLength={12}
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-zinc-200 bg-white text-[12.5px] font-mono uppercase tracking-wider text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                  />
+                  <button
+                    type="button"
+                    disabled={isProcessing || guestUtrInput.trim().length < 4}
+                    onClick={() => handleConfirmUPI(guestUtrInput)}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-bold cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    Notify Staff
+                  </button>
+                </div>
               </div>
 
               {/* Live Staff Alert & Verification Banner */}
@@ -1723,6 +1845,16 @@ export function DigitalBillModal({
                     <span>Switch to Cash</span>
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleCancelBillRequest}
+                  disabled={isProcessing}
+                  className="w-full py-2.5 px-3 rounded-xl bg-white hover:bg-zinc-50 text-zinc-600 border border-zinc-200/80 font-semibold text-[12px] flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+                >
+                  <RotateCcw size={13} className="text-zinc-400" />
+                  <span>Cancel / Back to Bill & Order More</span>
+                </button>
               </div>
 
               <p className="text-[11.5px] text-zinc-400 font-medium flex items-center justify-center gap-1.5 pt-1">
@@ -1790,7 +1922,7 @@ export function DigitalBillModal({
                     <span>{staffPinged ? 'Captain Reminded!' : 'Remind Captain'}</span>
                   </button>
 
-                  {billingMode === 'STAFF_ASSISTED' ? (
+                  {billingMode === 'STAFF_ASSISTED' || !hasValidUpiId ? (
                     <button
                       type="button"
                       onClick={handleCancelBillRequest}

@@ -1625,10 +1625,15 @@ export function OwnerAdminDashboard() {
                             : "bg-white border-[#E46254]/45 text-zinc-900 cursor-pointer hover:border-[#E46254]"
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[12.5px] font-bold truncate">{tbl.name}</span>
+                        <div className="flex items-start justify-between gap-1.5">
                           <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${
+                            title={tbl.name}
+                            className="text-[12.5px] font-bold leading-snug break-words line-clamp-2 min-w-0"
+                          >
+                            {tbl.name}
+                          </span>
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 mt-1 ${
                               !isOccupied
                                 ? "bg-zinc-300"
                                 : isBillReq

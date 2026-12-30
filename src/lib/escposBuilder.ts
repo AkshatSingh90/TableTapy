@@ -32,6 +32,20 @@ function textBytes(str: string): number[] {
 }
 
 /**
+ * Resolves the statutory receipt title (Bill of Supply for Composition, Tax Invoice for Regular).
+ */
+export function resolveReceiptTitle(chit: ThermalPrintChitData): string {
+  if (chit.title) return chit.title;
+  const isTakeawayOrToken = chit.type === 'TOKEN' || chit.orderType === 'TAKEAWAY';
+  if (chit.type === 'BILL') {
+    if (chit.isComposition) return 'BILL OF SUPPLY';
+    if (isTakeawayOrToken && !chit.gstin) return 'TAKEAWAY BILL';
+    return 'TAX INVOICE';
+  }
+  return isTakeawayOrToken ? 'TAKEAWAY TOKEN' : 'BILL';
+}
+
+/**
  * Builds ESC/POS byte array (single source of truth for both Web API & Tauri Desktop).
  */
 export function buildEscposByteArray(chit: ThermalPrintChitData): number[] {
@@ -215,13 +229,15 @@ export function buildEscposByteArray(chit: ThermalPrintChitData): number[] {
     bytes.push(...textBytes(dashLine));
 
     const isTakeawayOrToken = chit.type === 'TOKEN' || chit.orderType === 'TAKEAWAY';
-    const defaultTitle = isTakeawayOrToken
-      ? (chit.type === 'BILL' ? (chit.gstin ? 'TAX INVOICE' : 'TAKEAWAY BILL') : 'TAKEAWAY TOKEN')
-      : 'TAX INVOICE';
-    const title = chit.title || defaultTitle;
+    const title = resolveReceiptTitle(chit);
     bytes.push(0x1B, 0x45, 0x01);
     bytes.push(...textBytes(`*** ${title} ***\n`));
     bytes.push(0x1B, 0x45, 0x00);
+
+    if (chit.type === 'BILL' && chit.isComposition) {
+      bytes.push(...textBytes('Composition Taxable Person\n'));
+      bytes.push(...textBytes('Not Eligible To Collect Tax\n'));
+    }
 
     if (isTakeawayOrToken && (chit.orderNumber !== undefined || chit.tableName)) {
       const rawToken = chit.orderNumber !== undefined
@@ -248,7 +264,7 @@ export function buildEscposByteArray(chit: ThermalPrintChitData): number[] {
       bytes.push(0x1B, 0x45, 0x00);
     }
 
-    if (!isTakeawayOrToken && chit.orderNumber) {
+    if (chit.orderNumber && (!isTakeawayOrToken || (chit.type === 'BILL' && typeof chit.orderNumber === 'string'))) {
       bytes.push(...textBytes(`INVOICE: #${chit.orderNumber}\n`));
     }
 
@@ -452,20 +468,17 @@ export function buildPlainTextSlip(chit: ThermalPrintChitData): string {
   lines.push(dash);
 
   const isTakeawayOrToken = chit.type === 'TOKEN' || chit.orderType === 'TAKEAWAY';
-  const defaultTitle = isTakeawayOrToken
-    ? chit.type === 'BILL'
-      ? chit.gstin
-        ? 'TAX INVOICE'
-        : 'TAKEAWAY BILL'
-      : 'TAKEAWAY TOKEN'
-    : 'TAX INVOICE';
-  lines.push(center(`*** ${chit.title || defaultTitle} ***`));
+  lines.push(center(`*** ${resolveReceiptTitle(chit)} ***`));
+  if (chit.type === 'BILL' && chit.isComposition) {
+    lines.push(center('Composition Taxable Person'));
+    lines.push(center('Not Eligible To Collect Tax'));
+  }
   if (isTakeawayOrToken) {
     lines.push('Order Type: TAKEAWAY');
   } else if (chit.tableName) {
     lines.push(`TABLE: ${chit.tableName}`);
   }
-  if (!isTakeawayOrToken && chit.orderNumber) lines.push(`INVOICE: #${chit.orderNumber}`);
+  if (chit.orderNumber && (!isTakeawayOrToken || (chit.type === 'BILL' && typeof chit.orderNumber === 'string'))) lines.push(`INVOICE: #${chit.orderNumber}`);
   if (chit.serverName) lines.push(`Server: ${chit.serverName}`);
   if (chit.timestamp) lines.push(`Date & Time: ${chit.timestamp}`);
   if (chit.b2bGstin) {

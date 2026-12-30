@@ -33,6 +33,11 @@ import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
 import { showDashboardAlert } from "@/utils/toastAlert";
 import {
+  classifyOrderTenderBreakdown,
+  extractDiscountFromNotes,
+  InvoicePaymentMethod,
+} from "@/utils/paymentHelpers";
+import {
   calculateBillTaxes,
   calculateMixedBillTaxes,
   DEFAULT_TAX_SETTINGS,
@@ -125,7 +130,7 @@ interface Invoice {
   discountAmount: number;
   grandTotal: number;
   creditNotes?: CreditNoteRow[];
-  paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT";
+  paymentMethod: InvoicePaymentMethod;
   upiAmount: number;
   cashAmount: number;
   cardAmount: number;
@@ -145,7 +150,7 @@ interface RestaurantProfile {
 }
 
 type DateFilterPreset = "TODAY" | "YESTERDAY" | "LAST_7_DAYS" | "THIS_MONTH" | "ALL" | "CUSTOM";
-type PaymentFilter = "ALL" | "UPI" | "CASH" | "CARD" | "SPLIT";
+type PaymentFilter = "ALL" | InvoicePaymentMethod;
 
 function getIndianFinancialYearCode(dateInput: string | Date): string {
   const d = new Date(dateInput);
@@ -385,7 +390,7 @@ export default function InvoicesPage() {
       const nextSeq = serverRow?.sequence_number || (fyCounters.get(fy) || 0) + 1;
       fyCounters.set(fy, Math.max(fyCounters.get(fy) || 0, nextSeq));
       const seqNo = serverRow?.invoice_number || `TT/${fy}/${String(nextSeq).padStart(4, "0")}`;
-      const inv = createInvoiceFromBatch(batch, restaurant?.id || "", seqNo, fy);
+      const inv = createInvoiceFromBatch(batch, restaurant?.id || "", seqNo, fy, serverRow?.buyer_gstin);
       const matchedCns = new Map<string, CreditNoteRow>();
       for (const o of batch) {
         for (const c of cnByOrderId.get(o.id) || []) matchedCns.set(c.credit_note_number, c);
@@ -406,7 +411,8 @@ export default function InvoicesPage() {
     batch: OrderRecord[],
     restId: string,
     sequentialInvoiceNo: string,
-    financialYear: string
+    financialYear: string,
+    serverBuyerGstin?: string | null
   ): Invoice {
     const primary = batch[0];
     const latest = batch[batch.length - 1];
@@ -446,16 +452,7 @@ export default function InvoicesPage() {
     const itemsSubtotal = items.reduce((sum, it) => sum + it.totalPrice, 0);
     const orderSum = batch.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
     const subtotal = itemsSubtotal > 0 ? itemsSubtotal : orderSum;
-
-    let discountAmount = 0;
-    batch.forEach((o) => {
-      if (o.note) {
-        const match = o.note.match(/Discount:\s*₹([0-9.]+)/i);
-        if (match && match[1]) {
-          discountAmount += parseFloat(match[1]);
-        }
-      }
-    });
+    const discountAmount = extractDiscountFromNotes(batch);
 
     const isTakeaway = batch.some((o) => isTakeawayOrder(o));
     const effectiveSettings = restaurant?.taxSettings || DEFAULT_TAX_SETTINGS;
@@ -492,52 +489,15 @@ export default function InvoicesPage() {
         ? taxCalc.roundOff
         : Math.round((grandTotal - taxCalc.exactTotal) * 100) / 100;
 
-    // Resolve full tender breakdown (UPI | CASH | CARD | SPLIT)
-    let upiAmount = 0;
-    let cashAmount = 0;
-    let cardAmount = 0;
-    let paymentMethod: "UPI" | "CASH" | "CARD" | "SPLIT" = "CASH";
+    // Resolve full tender breakdown (UPI | CASH | CARD | SPLIT | NC)
+    const { paymentMethod, upiAmount, cashAmount, cardAmount } = classifyOrderTenderBreakdown(batch, grandTotal);
 
-    const splitNote = batch.map((o) => o.note || "").find((n) => /\[Split:/i.test(n));
-    const hasSplitPm = batch.some((o) => String(o.payment_method || "").toUpperCase().includes("SPLIT"));
-    if (splitNote || hasSplitPm) {
-      paymentMethod = "SPLIT";
-      const cashM = splitNote?.match(/Cash\s*₹([0-9.]+)/i);
-      const upiM = splitNote?.match(/UPI\s*₹([0-9.]+)/i);
-      const cardM = splitNote?.match(/Card\s*₹([0-9.]+)/i);
-      cashAmount = cashM ? parseFloat(cashM[1]) : 0;
-      upiAmount = upiM ? parseFloat(upiM[1]) : 0;
-      cardAmount = cardM ? parseFloat(cardM[1]) : 0;
-      if (cashAmount + upiAmount + cardAmount === 0) {
-        cashAmount = Math.round((grandTotal / 2) * 100) / 100;
-        upiAmount = Math.round((grandTotal - cashAmount) * 100) / 100;
-      }
-    } else {
-      const tenders = Array.from(new Set(batch.map((o) => classifyTender(o.payment_method))));
-      if (tenders.length > 1) {
-        paymentMethod = "SPLIT";
-        batch.forEach((o) => {
-          const t = classifyTender(o.payment_method);
-          const amt = Number(o.total || 0);
-          if (t === "UPI") upiAmount += amt;
-          else if (t === "CARD") cardAmount += amt;
-          else cashAmount += amt;
-        });
-      } else {
-        const single = tenders[0] || "CASH";
-        paymentMethod = single;
-        if (single === "UPI") upiAmount = grandTotal;
-        else if (single === "CARD") cardAmount = grandTotal;
-        else cashAmount = grandTotal;
-      }
-    }
-
-    let b2bGstin = "";
+    let b2bGstin = String(serverBuyerGstin || "").trim().toUpperCase();
     let b2bCompany = "";
     for (const o of batch) {
       const b2b = extractB2BInfo(o);
       if (b2b.gstin) {
-        b2bGstin = b2b.gstin;
+        if (!b2bGstin) b2bGstin = b2b.gstin;
         b2bCompany = b2b.company;
         break;
       }
@@ -1085,7 +1045,7 @@ export default function InvoicesPage() {
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {/* Payment Filter: All, UPI, Cash, Card, Split */}
             <div className="flex items-center gap-1 bg-white border border-zinc-200 p-1 rounded-xl">
-              {(["ALL", "UPI", "CASH", "CARD", "SPLIT"] as PaymentFilter[]).map((pf) => (
+              {(["ALL", "UPI", "CASH", "CARD", "SPLIT", "NC"] as PaymentFilter[]).map((pf) => (
                 <button
                   key={pf}
                   onClick={() => setPaymentFilter(pf)}
@@ -1095,7 +1055,7 @@ export default function InvoicesPage() {
                       : "text-zinc-500 hover:text-zinc-900"
                   }`}
                 >
-                  {pf === "ALL" ? "All Bills" : pf}
+                  {pf === "ALL" ? "All Bills" : pf === "NC" ? "NC / Comp" : pf}
                 </button>
               ))}
             </div>
@@ -1231,10 +1191,12 @@ export default function InvoicesPage() {
                         <QrCode size={12} className="text-[#E46254]" />
                       ) : inv.paymentMethod === "CARD" ? (
                         <CreditCard size={12} className="text-[#E46254]" />
+                      ) : inv.paymentMethod === "NC" ? (
+                        <Receipt size={12} className="text-zinc-500" />
                       ) : (
                         <Banknote size={12} className="text-[#E46254]" />
                       )}
-                      <span>{inv.paymentMethod}</span>
+                      <span>{inv.paymentMethod === "NC" ? "NC / Comp" : inv.paymentMethod}</span>
                     </button>
 
                     {/* Total Amount (Clean Apple Typography - Not Harsh Chunky Bold) */}
@@ -1669,6 +1631,16 @@ export default function InvoicesPage() {
               >
                 <Printer size={14} className="text-[#E46254]" />
                 <span>Print Thermal Slip</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined') window.print();
+                }}
+                title="Open Windows / browser print dialog (backup if direct USB driver is missing)"
+                className="py-2.5 px-3 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-zinc-700 font-semibold text-xs transition-all cursor-pointer active:scale-95 shrink-0"
+              >
+                Dialog
               </button>
             </div>
           </div>

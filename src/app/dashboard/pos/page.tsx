@@ -23,7 +23,7 @@ import {
   calculateBillTaxes,
   BillTaxCalculation,
 } from "@/utils/tax";
-import { playNewOrderChime, playBillRequestChime } from "@/utils/audioAlerts";
+import { playNewOrderChime, playBillRequestChime, playUpiNotificationChime } from "@/utils/audioAlerts";
 import {
   printThermalChit,
   hasConfiguredKotPrinter,
@@ -63,6 +63,19 @@ import {
   isItemActiveForDaypart,
   resolveChannelPrice,
 } from "@/utils/menuCatalogMeta";
+import {
+  extractB2BFromOrder,
+  formatB2BNoteTag,
+  upsertB2BInNote,
+  validateGstin,
+} from "@/utils/gstCompliance";
+import {
+  computeTablePayableSummary,
+  extractDiscountFromNotes,
+  extractGuestUtrFromNotes,
+  upsertDiscountTag,
+  upsertGuestUtrTag,
+} from "@/utils/paymentHelpers";
 
 function generateUUID(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -147,6 +160,10 @@ interface TableSessionData {
   totalBill: number;
   customerName?: string;
   customerPhone?: string;
+  b2bGstin?: string;
+  b2bCompany?: string;
+  guestDiscountAmount?: number;
+  guestUtr?: string;
   firstOrderAt?: string;
   latestOrderAt?: string;
   hasNewRound: boolean;
@@ -209,15 +226,52 @@ export default function PosPage() {
 
   // Terminal Navigation & Floor Filters
   const [terminalMode, setTerminalMode] = useState<TerminalMode>("DINE_IN");
+  const explicitStartupModeRef = useRef(false);
+  const hasUserSwitchedModeRef = useRef(false);
 
-  // Sync mode with top header toggle in layout
+  const applyModeSynced = (mode: TerminalMode, userInitiated = false) => {
+    if (userInitiated) {
+      hasUserSwitchedModeRef.current = true;
+    }
+    setTerminalMode(mode);
+    if (mode === "TAKEAWAY") {
+      setActiveTableModal(null);
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("pos_mode_sync", { detail: mode }));
+    }
+  };
+
+  // Resolve URL (?mode=TAKEAWAY|DINE_IN) or sidebar navigation mode on initial mount + sync top header toggle
   useEffect(() => {
-    const handleModeChange = (e: any) => {
-      if (e.detail) {
-        setTerminalMode(e.detail);
-        if (e.detail === "TAKEAWAY") {
-          setActiveTableModal(null);
+    if (typeof window !== "undefined") {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const queryMode = String(params.get("mode") || "").toUpperCase();
+        const storedNavMode = String(sessionStorage.getItem("tabletapy_nav_target_mode") || "").toUpperCase();
+        if (storedNavMode) {
+          sessionStorage.removeItem("tabletapy_nav_target_mode");
         }
+        const explicit = queryMode === "TAKEAWAY" || queryMode === "DINE_IN"
+          ? (queryMode as TerminalMode)
+          : storedNavMode === "TAKEAWAY" || storedNavMode === "DINE_IN"
+            ? (storedNavMode as TerminalMode)
+            : null;
+        if (explicit) {
+          explicitStartupModeRef.current = true;
+          applyModeSynced(explicit, false);
+        } else {
+          const defMode = localStorage.getItem("tabletapy_default_pos_mode_default");
+          if (defMode === "TAKEAWAY") {
+            applyModeSynced("TAKEAWAY", false);
+          }
+        }
+      } catch {}
+    }
+
+    const handleModeChange = (e: any) => {
+      if (e.detail === "DINE_IN" || e.detail === "TAKEAWAY") {
+        applyModeSynced(e.detail, true);
       }
     };
     window.addEventListener("pos_mode_change", handleModeChange);
@@ -225,10 +279,7 @@ export default function PosPage() {
   }, []);
 
   const switchMode = (mode: TerminalMode) => {
-    setTerminalMode(mode);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("pos_mode_sync", { detail: mode }));
-    }
+    applyModeSynced(mode, true);
   };
 
   // Live Clock Tick (60s interval for accurate table duration badges without hydration mismatch)
@@ -278,6 +329,8 @@ export default function PosPage() {
   const [batchNote, setBatchNote] = useState("");
   const [manualCustomerName, setManualCustomerName] = useState("");
   const [manualCustomerPhone, setManualCustomerPhone] = useState("");
+  const [manualB2bGstin, setManualB2bGstin] = useState("");
+  const [manualB2bCompany, setManualB2bCompany] = useState("");
   const [dineInPax, setDineInPax] = useState<number>(2);
   const [isGuestInfoModalOpen, setIsGuestInfoModalOpen] = useState(false);
   const [editingManualNoteId, setEditingManualNoteId] = useState<string | null>(null);
@@ -362,6 +415,8 @@ export default function PosPage() {
     kotNumber?: number;
     customerName?: string;
     customerPhone?: string;
+    b2bGstin?: string;
+    b2bCompany?: string;
     items: Array<{ name: string; quantity: number; notes?: string; price?: number }>;
     subtotal?: number;
     packaging?: number;
@@ -387,6 +442,8 @@ export default function PosPage() {
     items: NewStaffItem[];
     customerName: string;
     customerPhone: string;
+    b2bGstin?: string;
+    b2bCompany?: string;
     packagingTier: "NONE" | "BAG_5" | "BOX_15";
     discountPercent: number;
     discountRupees: string;
@@ -421,6 +478,9 @@ export default function PosPage() {
   const [takeawayCart, setTakeawayCart] = useState<NewStaffItem[]>([]);
   const [takeawayCustomerName, setTakeawayCustomerName] = useState("");
   const [takeawayCustomerPhone, setTakeawayCustomerPhone] = useState("");
+  const [takeawayB2bGstin, setTakeawayB2bGstin] = useState("");
+  const [takeawayB2bCompany, setTakeawayB2bCompany] = useState("");
+  const [showTakeawayB2b, setShowTakeawayB2b] = useState(false);
   const [showGuestDetails, setShowGuestDetails] = useState(false);
   const [takeawayPackagingTier, setTakeawayPackagingTier] = useState<"NONE" | "BAG_5" | "BOX_15">("NONE");
   const [takeawayPaymentMethod, setTakeawayPaymentMethod] = useState<"CASH" | "UPI" | "CARD" | "SPLIT">("UPI");
@@ -496,6 +556,13 @@ export default function PosPage() {
     if (typeof cfg.shiftRequireOpen === "boolean") setShiftRequireOpen(cfg.shiftRequireOpen);
     if (typeof cfg.shiftBlindClose === "boolean") setShiftBlindClose(cfg.shiftBlindClose);
     if (typeof cfg.shiftDefaultFloat === "number") setShiftDefaultFloat(cfg.shiftDefaultFloat);
+    if (
+      (cfg.defaultPosMode === "TAKEAWAY" || cfg.defaultPosMode === "DINE_IN") &&
+      !explicitStartupModeRef.current &&
+      !hasUserSwitchedModeRef.current
+    ) {
+      applyModeSynced(cfg.defaultPosMode, false);
+    }
   };
 
   /* ─── 1. Load Floor, Catalog & Realtime Orders (100% Offline-First via Local SQLite) ─── */
@@ -976,10 +1043,12 @@ export default function PosPage() {
     }
   };
 
-  // Track bill requests to chime when a guest asks for the bill
+  // Track bill & UPI verification requests to chime when a guest asks for the bill or submits UPI
   const knownBillRequestedIds = useRef<Set<string>>(new Set());
+  const knownUpiPendingIds = useRef<Set<string>>(new Set());
   useEffect(() => {
     let hasNewBillRequest = false;
+    let hasNewUpiVerify = false;
     activeOrders.forEach((o) => {
       const payStatus = (o.payment_status || "").toUpperCase();
       if (payStatus === "BILL_REQUESTED" || payStatus === "CASH_REQUESTED") {
@@ -987,9 +1056,19 @@ export default function PosPage() {
           knownBillRequestedIds.current.add(o.id);
           hasNewBillRequest = true;
         }
+      } else if (payStatus === "UPI_VERIFICATION_PENDING" || payStatus === "VERIFY_UPI") {
+        if (!knownUpiPendingIds.current.has(o.id)) {
+          knownUpiPendingIds.current.add(o.id);
+          hasNewUpiVerify = true;
+        }
+      } else {
+        knownBillRequestedIds.current.delete(o.id);
+        knownUpiPendingIds.current.delete(o.id);
       }
     });
-    if (hasNewBillRequest) {
+    if (hasNewUpiVerify) {
+      playUpiNotificationChime(true);
+    } else if (hasNewBillRequest) {
       playBillRequestChime(true);
     }
   }, [activeOrders]);
@@ -998,11 +1077,10 @@ export default function PosPage() {
   useEffect(() => {
     loadInitialData();
 
-    // Listen for hardware print failure & retry queue updates
+    // Listen for hardware print retry queue updates (error alert banner is rendered globally in DashboardLayout)
     setPendingPrintCount(getPendingPrintJobs().length);
-    const handlePrintFailed = (e: any) => {
-      const chitType = e.detail?.chit?.type === "KOT" ? "Kitchen KOT" : "Customer Bill";
-      showToast(`⚠️ ${chitType} print queued for retry: ${e.detail?.error || "Check printer connection/paper"}`);
+    const handlePrintFailed = () => {
+      setPendingPrintCount(getPendingPrintJobs().length);
     };
     const handlePrintQueueUpdated = (e: any) => {
       setPendingPrintCount(typeof e.detail?.count === "number" ? e.detail.count : getPendingPrintJobs().length);
@@ -1056,6 +1134,11 @@ export default function PosPage() {
   // Global keyboard shortcuts (cleanly isolated so typing or toggling modals NEVER reloads the DB)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F2" && !isShiftModalOpen && !activeTableModal && !showCashTenderModal && !customizingDish) {
+        e.preventDefault();
+        switchMode(terminalMode === "TAKEAWAY" ? "DINE_IN" : "TAKEAWAY");
+        return;
+      }
       if (
         e.key === "/" &&
         document.activeElement !== takeawaySearchInputRef.current &&
@@ -1097,7 +1180,7 @@ export default function PosPage() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [rejectOrderModal, voidRoundModal, isSplitBillModalOpen, editingRoundItem, customizingDish, isTransferModalOpen, isGuestInfoModalOpen, terminalMode, activeTableModal, dishSearchQuery]);
+  }, [isShiftModalOpen, showCashTenderModal, rejectOrderModal, voidRoundModal, isSplitBillModalOpen, editingRoundItem, customizingDish, isTransferModalOpen, isGuestInfoModalOpen, terminalMode, activeTableModal, dishSearchQuery]);
 
   // Handle opening table command modal, acknowledging alerts, and auto-scrolling to newest round
   const handleOpenTableCommand = (tableName: string, tableId?: string) => {
@@ -1330,7 +1413,10 @@ export default function PosPage() {
               }
             }
           }
-          if (payload.new && (payload.new.payment_status === "BILL_REQUESTED" || payload.new.payment_status === "CASH_REQUESTED")) {
+          const rtPayStatus = String(payload.new?.payment_status || "").toUpperCase();
+          if (rtPayStatus === "UPI_VERIFICATION_PENDING" || rtPayStatus === "VERIFY_UPI") {
+            playUpiNotificationChime(true);
+          } else if (rtPayStatus === "BILL_REQUESTED" || rtPayStatus === "CASH_REQUESTED") {
             playBillRequestChime(true);
           }
           const isCompleted = payload.new && (payload.new.status === "COMPLETED" || payload.new.payment_status === "PAID");
@@ -1406,6 +1492,10 @@ export default function PosPage() {
       })
       .on("broadcast", { event: "bill_requested" }, () => {
         playBillRequestChime(true);
+        fetchActiveOrders(restaurantId);
+      })
+      .on("broadcast", { event: "upi_payment_submitted" }, () => {
+        playUpiNotificationChime(true);
         fetchActiveOrders(restaurantId);
       })
       .subscribe();
@@ -1574,6 +1664,11 @@ export default function PosPage() {
       if (order.customer_phone && !existing.customerPhone) {
         existing.customerPhone = order.customer_phone;
       }
+      const orderB2b = extractB2BFromOrder(order);
+      if (orderB2b.gstin && !existing.b2bGstin) {
+        existing.b2bGstin = orderB2b.gstin;
+        existing.b2bCompany = orderB2b.company;
+      }
 
       if (!existing.firstOrderAt || new Date(order.created_at) < new Date(existing.firstOrderAt)) {
         existing.firstOrderAt = order.created_at;
@@ -1651,6 +1746,10 @@ export default function PosPage() {
       }
       if (session.orders.length > 0) {
         session.isPaid = session.orders.every((o) => o.payment_status === "PAID");
+        const guestDisc = extractDiscountFromNotes(session.orders);
+        if (guestDisc > 0) session.guestDiscountAmount = guestDisc;
+        const guestUtr = extractGuestUtrFromNotes(session.orders);
+        if (guestUtr) session.guestUtr = guestUtr;
       }
     });
 
@@ -1780,20 +1879,28 @@ export default function PosPage() {
     }
   };
 
-  // Synchronize customer name & phone into edit inputs when table changes
+  // Synchronize customer name, phone & B2B GSTIN into edit inputs when table changes
   useEffect(() => {
     if (activeSession && activeSession.status !== "VACANT") {
       setManualCustomerName(activeSession.customerName || "");
       setManualCustomerPhone(activeSession.customerPhone || "");
+      setManualB2bGstin(activeSession.b2bGstin || "");
+      setManualB2bCompany(activeSession.b2bCompany || "");
     } else {
       setManualCustomerName("");
       setManualCustomerPhone("");
+      setManualB2bGstin("");
+      setManualB2bCompany("");
     }
     setManualCart([]);
     setBatchNote("");
     setShowDiscountControls(false);
     setDiscountPercent(0);
-    setCustomDiscountRupees("");
+    setCustomDiscountRupees(
+      activeSession && activeSession.status !== "VACANT" && activeSession.guestDiscountAmount && activeSession.guestDiscountAmount > 0
+        ? String(activeSession.guestDiscountAmount)
+        : ""
+    );
     setDineInAppliedPromo("");
     setSelectedDrawerCat("ALL");
     setDishSearchQuery("");
@@ -2573,20 +2680,28 @@ export default function PosPage() {
     manualKotLockRef.current = true;
     setIsSubmitting(true);
     try {
-      const itemsPayload = manualCart.map((c) => ({
-        item: {
-          id: c.dishId || c.id,
-          name: c.name,
-          basePrice: c.price,
-          category: c.category,
-          isVeg: c.isVeg,
-        },
-        price: c.price,
-        quantity: c.quantity,
-        notes: c.notes || "",
-        specialInstructions: c.notes || "",
-        isReady: false,
-      }));
+      const itemsPayload = manualCart.map((c) => {
+        const matchedDish = menuItems.find((m) => m.id === (c.dishId || c.id));
+        const catMeta = matchedDish ? extractCatalogMeta(matchedDish as any).meta : {};
+        return {
+          item: {
+            id: c.dishId || c.id,
+            name: c.name,
+            basePrice: c.price,
+            category: c.category,
+            isVeg: c.isVeg,
+            hsnCode: catMeta.hsnCode || "996331",
+            gstRate: catMeta.gstRate ?? null,
+          },
+          price: c.price,
+          quantity: c.quantity,
+          hsnCode: catMeta.hsnCode || "996331",
+          gstRate: catMeta.gstRate ?? null,
+          notes: c.notes || "",
+          specialInstructions: c.notes || "",
+          isReady: false,
+        };
+      });
 
       const roundNum = (activeSession?.rounds.length || 0) + 1;
       const noteParts: string[] = [`[POS Fired Round #${roundNum}]`];
@@ -2601,6 +2716,10 @@ export default function PosPage() {
       }
       if (roundNum === 1 && dineInPax > 0) {
         noteParts.push(`[Pax:${dineInPax}]`);
+      }
+      const dineInB2bTag = formatB2BNoteTag(manualB2bGstin, manualB2bCompany);
+      if (dineInB2bTag) {
+        noteParts.push(dineInB2bTag);
       }
       if (batchNote.trim()) noteParts.push(batchNote.trim());
       const fullNote = noteParts.join(" ");
@@ -2784,6 +2903,263 @@ export default function PosPage() {
     }
   };
 
+  const handleVerifyPendingUpi = async (
+    targetOrders: OrderRecord[],
+    tableName: string
+  ) => {
+    const nonCancelled = targetOrders.filter((o) => o.status !== "CANCELLED");
+    if (nonCancelled.length === 0) {
+      showToast(`No pending orders found for ${tableName}`);
+      return;
+    }
+
+    const restIdSnap = restaurantId;
+    const shouldKeepSeated = keepTableSeatedAfterPay;
+    const nextStatus = shouldKeepSeated ? ("SERVED" as const) : ("COMPLETED" as const);
+    const payable = computeTablePayableSummary(nonCancelled, taxSettings);
+    const b2bInfo = nonCancelled.map(extractB2BFromOrder).find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
+    const leadId = nonCancelled[0]?.id;
+    const orderIds = nonCancelled.map((o) => o.id);
+    const idSet = new Set(orderIds);
+    const payerOrder =
+      nonCancelled.find((o) => String(o.payment_status || "").toUpperCase() === "UPI_VERIFICATION_PENDING" && o.customer_phone) ||
+      nonCancelled.find((o) => o.customer_phone) ||
+      nonCancelled[0];
+
+    const updatedOrders = nonCancelled.map((o) => {
+      const cleaned = (o.note || "")
+        .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, "")
+        .trim();
+      const nextNote = o.id === leadId && !cleaned.includes("[VerifiedUPI]")
+        ? [cleaned, "[VerifiedUPI]"].filter(Boolean).join(" ").trim()
+        : cleaned;
+      return {
+        ...o,
+        status: shouldKeepSeated ? (o.status === "NEW" ? ("SERVED" as const) : o.status) : ("COMPLETED" as const),
+        payment_status: "PAID" as const,
+        payment_method: "UPI",
+        note: nextNote,
+      };
+    });
+
+    if (shouldKeepSeated) {
+      setActiveOrders((prev) =>
+        prev.map((o) => {
+          const hit = updatedOrders.find((u) => u.id === o.id);
+          return hit ? hit : o;
+        })
+      );
+      showToast(`${tableName}: UPI ₹${payable.grandTotal} verified & kept Seated`);
+    } else {
+      setAcknowledgedOrderIds((prev) => {
+        const next = new Set(prev);
+        orderIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      setActiveOrders((prev) => prev.filter((o) => !idSet.has(o.id)));
+      setPastOrdersHistory((prev) => {
+        const existingIds = new Set(updatedOrders.map((u) => u.id));
+        return [...updatedOrders, ...prev.filter((p) => !existingIds.has(p.id))].sort(
+          (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+        );
+      });
+      if (activeTableModal === tableName) {
+        setActiveTableModal(null);
+        setManualCart([]);
+        setBatchNote("");
+      }
+      showToast(`${tableName}: UPI ₹${payable.grandTotal} verified & table settled!`);
+    }
+
+    if (autoPrintOnSettle) {
+      const billItems = nonCancelled.flatMap((o) =>
+        (Array.isArray(o.items_json) ? o.items_json : [])
+          .filter((it: any) => !(it?.isVoided || it?.is_voided || it?.voided))
+          .map((it: any) => {
+            const obj = it?.item || it;
+            return {
+              name: obj?.name || "Item",
+              quantity: Number(it?.quantity || 1),
+              price: Number(it?.price ?? obj?.basePrice ?? obj?.base_price ?? 0),
+              notes: it?.notes || "",
+            };
+          })
+      );
+      if (billItems.length > 0) {
+        handlePrintGuestBill({
+          tableName,
+          items: billItems,
+          paymentMode: "UPI",
+          customDiscount: payable.discountAmount,
+          customSubtotal: payable.subtotal,
+          customCalc: payable.billCalc,
+          b2bGstin: b2bInfo.gstin || undefined,
+          b2bCompany: b2bInfo.company || undefined,
+        });
+      }
+    }
+
+    void (async () => {
+      try {
+        await Promise.all(
+          updatedOrders.map((u) =>
+            LocalSqliteStore.saveOrderLocally({
+              id: u.id,
+              restaurant_id: restIdSnap || "",
+              table_no: u.table_no,
+              customer_name: u.customer_name,
+              customer_phone: u.customer_phone,
+              total: u.total,
+              items_json: u.items_json,
+              status: u.status,
+              payment_status: "PAID",
+              payment_method: "UPI",
+              note: u.note,
+              created_at: u.created_at || new Date().toISOString(),
+              synced: 0,
+            }).catch(() => {})
+          )
+        );
+        if (typeof navigator === "undefined" || navigator.onLine) {
+          for (const u of updatedOrders) {
+            const { error } = await supabase
+              .from("orders")
+              .update({
+                status: shouldKeepSeated ? u.status : nextStatus,
+                payment_status: "PAID",
+                payment_method: "UPI",
+                note: u.note,
+              })
+              .eq("id", u.id);
+            if (!error) {
+              await LocalSqliteStore.markOrderSynced(u.id);
+            }
+          }
+          broadcastTableSettlement(
+            restIdSnap,
+            tableName,
+            shouldKeepSeated ? "PAID_SEATED" : "FREE_TABLE",
+            {
+              payerName: payerOrder?.customer_name || "",
+              payerPhone: payerOrder?.customer_phone || "",
+              tenderMethod: "UPI",
+            }
+          );
+          if (restIdSnap) {
+            const settledItems = nonCancelled.flatMap((o) => (Array.isArray(o.items_json) ? o.items_json : []));
+            void persistImmutableInvoice({
+              supabase,
+              restaurantId: restIdSnap,
+              orderId: leadId || orderIds[0],
+              tableNo: tableName,
+              channel: "DINE_IN",
+              customerName: payerOrder?.customer_name || "Dine-in Guest",
+              customerPhone: payerOrder?.customer_phone || "",
+              buyerGstin: b2bInfo.gstin || undefined,
+              paymentMethod: "UPI",
+              items: settledItems,
+              discountAmount: payable.discountAmount,
+              settings: taxSettings,
+            });
+          }
+        } else {
+          OfflineSyncEngine.triggerSync();
+        }
+      } catch (err) {
+        console.warn("[POS] Verify UPI background sync error:", err);
+        OfflineSyncEngine.triggerSync();
+      }
+    })();
+  };
+
+  const handleRejectPendingUpi = async (
+    targetOrders: OrderRecord[],
+    tableName: string
+  ) => {
+    const pendingList = targetOrders.filter((o) => o.status !== "CANCELLED");
+    if (pendingList.length === 0) return;
+    const restIdSnap = restaurantId;
+
+    const resetList = pendingList.map((o) => {
+      let nextNote = (o.note || "")
+        .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, "")
+        .trim();
+      nextNote = upsertGuestUtrTag(nextNote, "");
+      nextNote = upsertDiscountTag(nextNote, 0, 0);
+      return {
+        ...o,
+        payment_status: "PENDING" as const,
+        payment_method: "PAY_LATER",
+        note: nextNote,
+      };
+    });
+
+    setActiveOrders((prev) =>
+      prev.map((o) => {
+        const hit = resetList.find((r) => r.id === o.id);
+        return hit ? hit : o;
+      })
+    );
+    showToast(`Reset UPI request for ${tableName} — guest phone unlocked to retry`);
+
+    void (async () => {
+      try {
+        await Promise.all(
+          resetList.map((r) =>
+            LocalSqliteStore.saveOrderLocally({
+              ...r,
+              restaurant_id: restIdSnap || "",
+              synced: 0,
+            }).catch(() => {})
+          )
+        );
+        if (typeof navigator === "undefined" || navigator.onLine) {
+          for (const r of resetList) {
+            const { error } = await supabase
+              .from("orders")
+              .update({
+                payment_status: "PENDING",
+                payment_method: "PAY_LATER",
+                note: r.note,
+              })
+              .eq("id", r.id);
+            if (!error) {
+              await LocalSqliteStore.markOrderSynced(r.id);
+            }
+          }
+          if (restIdSnap && tableName) {
+            const cleanTable = tableName.toLowerCase().trim().replace(/[^a-z0-9]/g, "");
+            const normTable = normalizeTableIdentifier(tableName);
+            const targets = Array.from(
+              new Set([
+                `table_session_${restIdSnap}_${cleanTable}`,
+                `table_session_${restIdSnap}_${normTable}`,
+                `table_session_${restIdSnap}_${encodeURIComponent(tableName)}`,
+              ])
+            );
+            targets.forEach((chName) => {
+              const ch = supabase.channel(chName);
+              ch.subscribe((status: string) => {
+                if (status === "SUBSCRIBED") {
+                  ch.send({
+                    type: "broadcast",
+                    event: "payment_rejected",
+                    payload: { tableName, reason: "UPI payment not received on counter yet" },
+                  });
+                  setTimeout(() => supabase.removeChannel(ch), 1500);
+                }
+              });
+            });
+          }
+        } else {
+          OfflineSyncEngine.triggerSync();
+        }
+      } catch (err) {
+        console.warn("[POS] Reject UPI background sync error:", err);
+      }
+    })();
+  };
+
   // STEP 1 (OR 1-CLICK SETTLE): Collect payment — immediately frees table by default, or keeps table Green Paid if keepTableSeatedAfterPay is checked
   const handlePaymentCollected = async () => {
     if (!activeTableModal || subtotal === 0) {
@@ -2796,6 +3172,12 @@ export default function PosPage() {
     }
     if (activeSession?.rounds.some((r) => r.status === "NEW")) {
       showToast("Confirm or decline the pending round before collecting payment");
+      return;
+    }
+
+    const dineInGstinCheck = validateGstin(manualB2bGstin);
+    if (!dineInGstinCheck.isEmpty && !dineInGstinCheck.isFormatValid) {
+      showToast(dineInGstinCheck.errorMessage);
       return;
     }
 
@@ -2832,6 +3214,11 @@ export default function PosPage() {
     const restIdSnapshot = restaurantId;
     const custNameSnapshot = manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest";
     const custPhoneSnapshot = manualCustomerPhone.trim() || activeSession?.customerPhone || "";
+    const b2bGstinSnapshot = dineInGstinCheck.isFormatValid
+      ? dineInGstinCheck.normalized
+      : (activeSession?.b2bGstin || "");
+    const b2bCompanySnapshot = manualB2bCompany.trim() || activeSession?.b2bCompany || "";
+    const b2bTagSnapshot = formatB2BNoteTag(b2bGstinSnapshot, b2bCompanySnapshot);
     const stagedCartSnapshot = [...manualCart];
     const discSnap = effectiveDiscount;
     const grandTotalSnap = totalDue;
@@ -2850,13 +3237,27 @@ export default function PosPage() {
 
     let localManualOrder: OrderRecord | null = null;
     if (stagedCartSnapshot.length > 0) {
-      const unsavedPayload = stagedCartSnapshot.map((c) => ({
-        item: { id: c.id, name: c.name, basePrice: c.price, category: c.category, isVeg: c.isVeg },
-        price: c.price,
-        quantity: c.quantity,
-        notes: c.notes || "",
-        isReady: true,
-      }));
+      const unsavedPayload = stagedCartSnapshot.map((c) => {
+        const matchedDish = menuItems.find((m) => m.id === (c.dishId || c.id));
+        const catMeta = matchedDish ? extractCatalogMeta(matchedDish as any).meta : {};
+        return {
+          item: {
+            id: c.id,
+            name: c.name,
+            basePrice: c.price,
+            category: c.category,
+            isVeg: c.isVeg,
+            hsnCode: catMeta.hsnCode || "996331",
+            gstRate: catMeta.gstRate ?? null,
+          },
+          price: c.price,
+          quantity: c.quantity,
+          hsnCode: catMeta.hsnCode || "996331",
+          gstRate: catMeta.gstRate ?? null,
+          notes: c.notes || "",
+          isReady: true,
+        };
+      });
       const manualTotal = stagedCartSnapshot.reduce((s, it) => s + it.price * it.quantity, 0);
       const discTag = discSnap > 0 && nonCancelledOrders.length === 0 ? ` [Discount: ₹${discSnap.toFixed(0)}]` : "";
       const netManualTotal =
@@ -2873,7 +3274,11 @@ export default function PosPage() {
         payment_status: "PAID",
         payment_method: payMethodSnap,
         created_at: new Date().toISOString(),
-        note: `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]${discTag}${extraTagsStr ? ` ${extraTagsStr}` : ""}`,
+        note: upsertB2BInNote(
+          `[POS Final Round - PAID] ${tableIdSnapshot ? `[tid:${tableIdSnapshot}] ` : ""}[PIN:${pinSnapshot}]${discTag}${extraTagsStr ? ` ${extraTagsStr}` : ""}`,
+          b2bGstinSnapshot,
+          b2bCompanySnapshot
+        ),
       };
       allItemsForArchive.push(...unsavedPayload);
     }
@@ -2894,6 +3299,19 @@ export default function PosPage() {
       })),
     ];
 
+    const leadId = nonCancelledOrders[0]?.id;
+    const buildSettledLeadNote = (baseNote?: string) => {
+      let next = upsertDiscountTag(baseNote, discSnap > 0 ? discSnap : 0);
+      if (extraTagsStr) {
+        extraNoteTags.forEach((tag) => {
+          if (tag && !next.includes(tag)) {
+            next = [next, tag].filter(Boolean).join(" ").trim();
+          }
+        });
+      }
+      return b2bGstinSnapshot ? upsertB2BInNote(next, b2bGstinSnapshot, b2bCompanySnapshot) : next;
+    };
+
     // 2. INSTANT 0ms OPTIMISTIC STATE UPDATE
     if (shouldKeepSeated) {
       setActiveOrders((prev) => {
@@ -2904,6 +3322,13 @@ export default function PosPage() {
                 status: o.status === "NEW" ? ("SERVED" as const) : o.status,
                 payment_status: "PAID" as const,
                 payment_method: payMethodSnap,
+                ...(o.id === leadId
+                  ? {
+                      customer_name: custNameSnapshot,
+                      customer_phone: custPhoneSnapshot || o.customer_phone,
+                      note: buildSettledLeadNote(o.note),
+                    }
+                  : {}),
               }
             : o
         );
@@ -2936,6 +3361,13 @@ export default function PosPage() {
           status: "COMPLETED" as const,
           payment_status: "PAID" as const,
           payment_method: payMethodSnap,
+          ...(o.id === leadId
+            ? {
+                customer_name: custNameSnapshot,
+                customer_phone: custPhoneSnapshot || o.customer_phone,
+                note: buildSettledLeadNote(o.note),
+              }
+            : {}),
         })),
         ...(localManualOrder ? [localManualOrder] : []),
       ].sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
@@ -2999,6 +3431,7 @@ export default function PosPage() {
               status: shouldKeepSeated ? (ord.status === "NEW" ? "SERVED" : ord.status || "SERVED") : "COMPLETED",
               payment_status: "PAID",
               payment_method: payMethodSnap,
+              note: ord.id === leadId ? buildSettledLeadNote(ord.note) : ord.note,
               created_at: ord.created_at || new Date().toISOString(),
               synced: 0,
             }).catch(() => {})
@@ -3071,16 +3504,23 @@ export default function PosPage() {
               updErr = res.error;
             }
 
-            // Persist Dine-In discount / split / comp metadata on lead order
-            if (!updErr && (discSnap > 0 || extraTagsStr) && nonCancelledOrders[0]?.id) {
+            // Persist Dine-In discount / split / comp / B2B GSTIN metadata on lead order
+            if (!updErr && (discSnap > 0 || extraTagsStr || b2bTagSnapshot || manualCustomerName.trim() || manualCustomerPhone.trim()) && nonCancelledOrders[0]?.id) {
               const leadOrd = nonCancelledOrders[0];
-              const discPart = discSnap > 0 ? `[Discount: ₹${discSnap.toFixed(0)}]` : "";
-              const nextLeadNote = [leadOrd.note, discPart, extraTagsStr].filter(Boolean).join(" ").trim();
+              const nextLeadNote = buildSettledLeadNote(leadOrd.note);
+              const existingLeadDisc = extractDiscountFromNotes([leadOrd]);
               const nextLeadTotal =
-                discSnap > 0 ? Math.max(0, Number(leadOrd.total || 0) - discSnap) : Number(leadOrd.total || 0);
+                discSnap > 0 && existingLeadDisc !== discSnap
+                  ? Math.max(0, Number(leadOrd.total || 0) - discSnap)
+                  : Number(leadOrd.total || 0);
               await supabase
                 .from("orders")
-                .update({ note: nextLeadNote, total: nextLeadTotal })
+                .update({
+                  note: nextLeadNote,
+                  total: nextLeadTotal,
+                  customer_name: custNameSnapshot,
+                  customer_phone: custPhoneSnapshot || leadOrd.customer_phone || null,
+                })
                 .eq("id", leadOrd.id);
             }
 
@@ -3105,6 +3545,7 @@ export default function PosPage() {
               channel: "DINE_IN",
               customerName: custNameSnapshot,
               customerPhone: custPhoneSnapshot,
+              buyerGstin: b2bGstinSnapshot || undefined,
               paymentMethod: payMethodSnap,
               items: billSnapshotItems,
               discountAmount: discSnap,
@@ -3483,6 +3924,25 @@ export default function PosPage() {
   };
 
   /* ─── 9. Print Guest Bill & Reprint KOT ──────────────────────────── */
+  const buildThermalTaxFields = (
+    calc: BillTaxCalculation,
+    b2b?: { gstin?: string; company?: string }
+  ) => ({
+    sacCode: "996331",
+    title: calc.isComposition ? "BILL OF SUPPLY" : undefined,
+    taxableValue: calc.taxableAmount,
+    cgstRate: calc.effectiveCgstRate,
+    sgstRate: calc.effectiveSgstRate,
+    cgst: calc.cgstAmount,
+    sgst: calc.sgstAmount,
+    totalGst: calc.totalGst,
+    roundOff: calc.roundOff,
+    isInclusive: calc.isInclusive,
+    isComposition: calc.isComposition,
+    b2bGstin: b2b?.gstin || undefined,
+    b2bCompany: b2b?.company || undefined,
+  });
+
   const handlePrintGuestBill = (override?: {
     tableName?: string;
     items?: Array<{ name: string; quantity: number; notes?: string; price?: number }>;
@@ -3492,6 +3952,8 @@ export default function PosPage() {
     customSubtotal?: number;
     customDiscount?: number;
     customCalc?: BillTaxCalculation;
+    b2bGstin?: string;
+    b2bCompany?: string;
   }) => {
     const targetTableName = override?.tableName || activeTableModal;
     if (!targetTableName) return;
@@ -3522,6 +3984,9 @@ export default function PosPage() {
     const useCalc = override?.customCalc || dineInBillCalc;
     const useSubtotal = override?.customSubtotal ?? subtotal;
     const useDiscount = override?.customDiscount ?? effectiveDiscount;
+    const resolvedGstinCheck = validateGstin(override?.b2bGstin || manualB2bGstin || activeSession?.b2bGstin);
+    const resolvedB2bGstin = resolvedGstinCheck.isFormatValid ? resolvedGstinCheck.normalized : "";
+    const resolvedB2bCompany = (override?.b2bCompany || manualB2bCompany.trim() || activeSession?.b2bCompany || "").trim();
 
     const billChitData = {
       type: "BILL" as const,
@@ -3529,6 +3994,8 @@ export default function PosPage() {
       tableOrToken: targetTableName,
       customerName: manualCustomerName || activeSession?.customerName,
       customerPhone: manualCustomerPhone || activeSession?.customerPhone,
+      b2bGstin: resolvedB2bGstin || undefined,
+      b2bCompany: resolvedB2bCompany || undefined,
       items: allBillItems,
       subtotal: useSubtotal,
       discount: useDiscount > 0 ? useDiscount : undefined,
@@ -3570,27 +4037,31 @@ export default function PosPage() {
       }
     }
 
+    const dineInInvoiceRef = activeSession?.orders?.[0]?.id
+      ? activeSession.orders[0].id.slice(0, 8).toUpperCase()
+      : undefined;
+
     printThermalChit({
       restaurantName,
       restaurantAddress,
       gstin: taxSettings.gstin,
       fssai: taxSettings.fssai,
       type: 'BILL',
+      orderNumber: dineInInvoiceRef,
       tableName: targetTableName,
       orderType: 'DINE_IN',
+      customerName: billChitData.customerName,
       timestamp: billChitData.time,
       items: allBillItems.map(it => ({ name: it.name, quantity: it.quantity, price: it.price, total: (it.price || 0) * (it.quantity || 1) })),
       subtotal: useSubtotal,
       discount: useDiscount > 0 ? useDiscount : undefined,
       serviceCharge: useCalc.serviceChargeAmount > 0 ? useCalc.serviceChargeAmount : undefined,
-      cgst: useCalc.cgstAmount,
-      sgst: useCalc.sgstAmount,
-      totalGst: useCalc.totalGst,
+      ...buildThermalTaxFields(useCalc, { gstin: resolvedB2bGstin, company: resolvedB2bCompany }),
       grandTotal: useCalc.grandTotal,
       paymentMode: resolvedPaymentMode,
       amountReceived: override?.amountReceived,
       changeDue: override?.changeDue,
-      footerMessage: "Thank you! Visit again.",
+      footerMessage: taxSettings.receiptFooter || "Thank you! Visit again.",
     }, {
       fallbackCallback: () => {
         setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
@@ -3814,6 +4285,30 @@ export default function PosPage() {
       .reduce((sum, o) => sum + (o.total || 0), 0);
   }, [todayTakeawayOrders]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let floorAlerts = 0;
+    tableSessionMap.forEach((s) => {
+      if (s.hasNewRound || s.hasBillRequest || s.hasUpiVerifyRequest) {
+        floorAlerts += 1;
+      }
+    });
+    const takeawayQueue =
+      takeawayFlowMode === "PICKUP_QUEUE"
+        ? todayTakeawayOrders.filter((o) => o.status === "NEW" || o.status === "PREPARING").length
+        : 0;
+    window.dispatchEvent(
+      new CustomEvent("pos_nav_stats", {
+        detail: {
+          floorAlerts,
+          occupiedTables: floorStats.occupied,
+          takeawayToday: todayTakeawayOrders.length,
+          takeawayQueue,
+        },
+      })
+    );
+  }, [tableSessionMap, floorStats.occupied, todayTakeawayOrders, takeawayFlowMode]);
+
   const nextTokenNumber = useMemo(() => {
     let maxTodayOrderToken = 0;
     todayTakeawayOrders.forEach((o) => {
@@ -3852,6 +4347,8 @@ export default function PosPage() {
       items: [...takeawayCart],
       customerName: takeawayCustomerName,
       customerPhone: takeawayCustomerPhone,
+      b2bGstin: takeawayB2bGstin,
+      b2bCompany: takeawayB2bCompany,
       packagingTier: takeawayPackagingTier,
       discountPercent: takeawayDiscountPercent,
       discountRupees: takeawayDiscountRupees,
@@ -3875,6 +4372,8 @@ export default function PosPage() {
         items: [...takeawayCart],
         customerName: takeawayCustomerName,
         customerPhone: takeawayCustomerPhone,
+        b2bGstin: takeawayB2bGstin,
+        b2bCompany: takeawayB2bCompany,
         packagingTier: takeawayPackagingTier,
         discountPercent: takeawayDiscountPercent,
         discountRupees: takeawayDiscountRupees,
@@ -3887,11 +4386,14 @@ export default function PosPage() {
     setTakeawayCart(target.items);
     setTakeawayCustomerName(target.customerName);
     setTakeawayCustomerPhone(target.customerPhone);
+    setTakeawayB2bGstin(target.b2bGstin || "");
+    setTakeawayB2bCompany(target.b2bCompany || "");
+    setShowTakeawayB2b(Boolean(target.b2bGstin || target.b2bCompany));
     setTakeawayPackagingTier(target.packagingTier);
     setTakeawayDiscountPercent(target.discountPercent);
     setTakeawayDiscountRupees(target.discountRupees);
     setTakeawayBatchNote(target.note);
-    setShowGuestDetails(Boolean(target.customerName || target.customerPhone));
+    setShowGuestDetails(Boolean(target.customerName || target.customerPhone || target.b2bGstin));
     setTakeawayTab("CURRENT_ORDER");
     persistHeldOrders(remainingHolds);
     showToast(`Resumed ${target.label}`);
@@ -4153,6 +4655,11 @@ export default function PosPage() {
   const handleClearTakeawayCart = () => {
     setTakeawayCart([]);
     setTakeawayBatchNote("");
+    setTakeawayCustomerName("");
+    setTakeawayCustomerPhone("");
+    setTakeawayB2bGstin("");
+    setTakeawayB2bCompany("");
+    setShowTakeawayB2b(false);
     setTakeawayDiscountPercent(0);
     setTakeawayDiscountRupees("");
     setTakeawayAppliedPromo("");
@@ -4175,6 +4682,12 @@ export default function PosPage() {
     const isPayLater = takeawayFlowMode === "PICKUP_QUEUE" && takeawayPayLater && !methodOverride;
     const payMethodSnap = methodOverride || takeawayPaymentMethod;
 
+    const takeawayGstinCheck = validateGstin(takeawayB2bGstin);
+    if (!takeawayGstinCheck.isEmpty && !takeawayGstinCheck.isFormatValid) {
+      showToast(takeawayGstinCheck.errorMessage);
+      return;
+    }
+
     let splitCashNum = 0;
     let splitUpiNum = 0;
     if (!isPayLater && payMethodSnap === "SPLIT") {
@@ -4196,19 +4709,27 @@ export default function PosPage() {
       const paymentStatusSnap: "PAID" | "PENDING" = isPayLater ? "PENDING" : "PAID";
       const storedPaymentMethod = isPayLater ? "PAY_LATER" : payMethodSnap;
 
-      const itemsPayload = takeawayCart.map((c) => ({
-        item: {
-          id: c.dishId || c.id,
-          name: c.name,
-          basePrice: c.price,
-          category: c.category,
-          isVeg: c.isVeg,
-        },
-        price: c.price,
-        quantity: c.quantity,
-        notes: c.notes || "",
-        isReady: takeawayFlowMode === "EXPRESS",
-      }));
+      const itemsPayload = takeawayCart.map((c) => {
+        const matchedDish = menuItems.find((m) => m.id === (c.dishId || c.id));
+        const catMeta = matchedDish ? extractCatalogMeta(matchedDish as any).meta : {};
+        return {
+          item: {
+            id: c.dishId || c.id,
+            name: c.name,
+            basePrice: c.price,
+            category: c.category,
+            isVeg: c.isVeg,
+            hsnCode: catMeta.hsnCode || "996331",
+            gstRate: catMeta.gstRate ?? null,
+          },
+          price: c.price,
+          quantity: c.quantity,
+          hsnCode: catMeta.hsnCode || "996331",
+          gstRate: catMeta.gstRate ?? null,
+          notes: c.notes || "",
+          isReady: takeawayFlowMode === "EXPRESS",
+        };
+      });
 
       const noteParts: string[] = [`[${tokenFormatted}]`];
       if (kitchenRoutingMode === "KOT_ONLY") noteParts.push("[KDS_SKIP]");
@@ -4229,6 +4750,11 @@ export default function PosPage() {
       if (!isPayLater && cashChangeDue !== null && cashChangeDue >= 0) {
         noteParts.push(`[Tender: ₹${cashTenderAmount}, Change: ₹${cashChangeDue}]`);
       }
+      const takeawayB2bTag = formatB2BNoteTag(
+        takeawayGstinCheck.isFormatValid ? takeawayGstinCheck.normalized : "",
+        takeawayB2bCompany
+      );
+      if (takeawayB2bTag) noteParts.push(takeawayB2bTag);
       if (takeawayBatchNote.trim()) noteParts.push(takeawayBatchNote.trim());
 
       const localTakeawayId = generateUUID();
@@ -4283,6 +4809,8 @@ export default function PosPage() {
       }, 6000);
 
       const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const takeawayB2bGstinSnap = takeawayGstinCheck.isFormatValid ? takeawayGstinCheck.normalized : "";
+      const takeawayB2bCompanySnap = takeawayB2bCompany.trim();
       setPrintChit({
         type: "BILL",
         mode: "TAKEAWAY",
@@ -4290,6 +4818,8 @@ export default function PosPage() {
         kotNumber: tokenSnap,
         customerName: custNameSnap,
         customerPhone: custPhoneSnap || undefined,
+        b2bGstin: takeawayB2bGstinSnap || undefined,
+        b2bCompany: takeawayB2bCompanySnap || undefined,
         items: cartSnapshot.map((c) => ({
           name: c.name,
           quantity: c.quantity,
@@ -4344,6 +4874,9 @@ export default function PosPage() {
       setTakeawayCart([]);
       setTakeawayCustomerName("");
       setTakeawayCustomerPhone("");
+      setTakeawayB2bGstin("");
+      setTakeawayB2bCompany("");
+      setShowTakeawayB2b(false);
       setTakeawayBatchNote("");
       setTakeawayPackagingTier("NONE");
       setCashTenderAmount("");
@@ -4379,14 +4912,15 @@ export default function PosPage() {
         subtotal: subTotalSnap,
         packagingCharge: packSnap,
         discount: discSnap > 0 ? discSnap : undefined,
-        cgst: takeawayBillCalc.cgstAmount,
-        sgst: takeawayBillCalc.sgstAmount,
-        totalGst: takeawayBillCalc.totalGst,
+        ...buildThermalTaxFields(takeawayBillCalc, {
+          gstin: takeawayB2bGstinSnap,
+          company: takeawayB2bCompanySnap,
+        }),
         grandTotal: totalSnap,
         paymentMode: printerPaymentLabel,
         amountReceived: tenderSnap,
         changeDue: changeSnap,
-        footerMessage: isPayLater ? "Payment due on counter pickup." : "Thank you! Visit again.",
+        footerMessage: isPayLater ? "Payment due on counter pickup." : (taxSettings.receiptFooter || "Thank you! Visit again."),
       }, {
         fallbackCallback: () => {
           setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
@@ -4470,6 +5004,23 @@ export default function PosPage() {
               ]);
             } else {
               OfflineSyncEngine.triggerSync();
+            }
+            if (!isPayLater && restaurantId) {
+              void persistImmutableInvoice({
+                supabase,
+                restaurantId,
+                orderId: localTakeawayId,
+                tableNo: tokenIdentifier,
+                channel: "TAKEAWAY",
+                customerName: custNameSnap,
+                customerPhone: custPhoneSnap,
+                buyerGstin: takeawayB2bGstinSnap || undefined,
+                paymentMethod: payMethodSnap,
+                items: itemsPayload,
+                discountAmount: discSnap,
+                packagingAmount: packSnap,
+                settings: taxSettings,
+              });
             }
           } else {
             OfflineSyncEngine.triggerSync();
@@ -4573,6 +5124,47 @@ export default function PosPage() {
     showToast(`${ord.table_no.replace("Takeaway", "Token")} settled (${collectQueuePayMode} ₹${totalDue}) & handed over`);
 
     try {
+      const queueItems = (Array.isArray(ord.items_json) ? ord.items_json : []).map((it: any) => {
+        const obj = it?.item || it;
+        return {
+          name: obj?.name || "Item",
+          quantity: Number(it?.quantity || 1),
+          price: Number(it?.price ?? obj?.basePrice ?? obj?.base_price ?? 0),
+          notes: it?.notes || "",
+        };
+      });
+      if (queueItems.length > 0 && hasConfiguredKotPrinter()) {
+        const tokenFormatted = ord.table_no.replace("Takeaway", "Token");
+        const tokenNumberParsed = parseInt(ord.table_no.replace(/\D/g, ""), 10) || 1;
+        const queueDisc = extractDiscountFromNotes([ord]);
+        const queueSub = queueItems.reduce((s, it) => s + it.price * it.quantity, 0);
+        const queueCalc = calculateBillTaxes({
+          subtotal: queueSub,
+          discountAmount: queueDisc,
+          isDineIn: false,
+          settings: taxSettings,
+        });
+        const queueB2b = extractB2BFromOrder(ord);
+        void printThermalChit({
+          restaurantName,
+          restaurantAddress,
+          gstin: taxSettings.gstin,
+          fssai: taxSettings.fssai,
+          type: "BILL",
+          tableName: tokenFormatted,
+          orderType: "TAKEAWAY",
+          orderNumber: tokenNumberParsed,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          items: queueItems.map((it) => ({ name: it.name, quantity: it.quantity, price: it.price })),
+          subtotal: queueSub,
+          discount: queueDisc > 0 ? queueDisc : undefined,
+          ...buildThermalTaxFields(queueCalc, queueB2b),
+          grandTotal: totalDue,
+          paymentMode: collectQueuePayMode === "SPLIT" ? "UPI" : (collectQueuePayMode as "CASH" | "UPI" | "CARD"),
+          footerMessage: taxSettings.receiptFooter || "Thank you! Visit again.",
+        });
+      }
+
       if (restaurantId) {
         await LocalSqliteStore.saveOrderLocally({
           ...ord,
@@ -4580,6 +5172,7 @@ export default function PosPage() {
           status: "COMPLETED",
           payment_status: "PAID",
           payment_method: collectQueuePayMode,
+          note: updatedNote,
           synced: 0,
         }).catch(() => {});
       }
@@ -4599,6 +5192,7 @@ export default function PosPage() {
           OfflineSyncEngine.triggerSync();
         }
         if (restaurantId) {
+          const queueB2b = extractB2BFromOrder(ord);
           void persistImmutableInvoice({
             supabase,
             restaurantId,
@@ -4607,6 +5201,7 @@ export default function PosPage() {
             channel: "TAKEAWAY",
             customerName: ord.customer_name || "Takeaway Guest",
             customerPhone: ord.customer_phone || "",
+            buyerGstin: queueB2b.gstin || undefined,
             paymentMethod: collectQueuePayMode,
             items: Array.isArray(ord.items_json) ? ord.items_json : [],
             settings: taxSettings,
@@ -4772,6 +5367,7 @@ export default function PosPage() {
       settings: taxSettings,
     });
 
+    const takeawayB2b = extractB2BFromOrder(order);
     const reprintTakeawayChit = {
       type: "BILL" as const,
       mode: "TAKEAWAY" as const,
@@ -4779,6 +5375,8 @@ export default function PosPage() {
       kotNumber: tokenNumberParsed,
       customerName: order.customer_name || "Takeaway Guest",
       customerPhone: order.customer_phone || undefined,
+      b2bGstin: takeawayB2b.gstin || undefined,
+      b2bCompany: takeawayB2b.company || undefined,
       items,
       subtotal: safeSubtotal,
       packaging: parsedPackaging > 0 ? parsedPackaging : undefined,
@@ -4810,12 +5408,10 @@ export default function PosPage() {
       subtotal: safeSubtotal,
       packagingCharge: parsedPackaging > 0 ? parsedPackaging : undefined,
       discount: parsedDiscount > 0 ? parsedDiscount : undefined,
-      cgst: reprintCalc.cgstAmount,
-      sgst: reprintCalc.sgstAmount,
-      totalGst: reprintCalc.totalGst,
+      ...buildThermalTaxFields(reprintCalc, takeawayB2b),
       grandTotal: order.total,
       paymentMode: (order.payment_method as "CASH" | "UPI" | "CARD" | undefined) || undefined,
-      footerMessage: "Thank you! Visit again.",
+      footerMessage: taxSettings.receiptFooter || "Thank you! Visit again.",
     }, {
       fallbackCallback: () => {
         setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
@@ -4898,58 +5494,60 @@ export default function PosPage() {
           <div className="absolute top-0 left-3 right-3 h-[2px] bg-gradient-to-r from-transparent via-[#E46254] to-transparent rounded-full opacity-90" />
         )}
 
-        {/* 1. Header: Table Name + Status Pill */}
-        <div className="flex items-start justify-between gap-1.5">
-          <div className="min-w-0">
-            <span
-              className={`font-black tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-none block truncate ${
-                isCompact ? "text-[15px] sm:text-base" : isMedium ? "text-base sm:text-lg" : "text-lg sm:text-xl"
-              }`}
-            >
-              {table.name}
-            </span>
-            <div className="flex items-center gap-1 mt-1 text-zinc-400">
+        {/* 1. Header: Status Pill + Capacity Micro-Bar above Full-Width Table Name */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1 text-zinc-400 shrink-0">
               <Users size={isCompact ? 10 : 11} strokeWidth={2} />
               <span className={`${isCompact ? "text-[10px]" : "text-[11px]"} font-semibold tracking-tight`}>{capacityCount}</span>
             </div>
+
+            <div className="shrink-0 max-w-full">
+              {pendingNewRound ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/25 text-[10px] font-bold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
+                  <span>Verify</span>
+                </span>
+              ) : hasNewRound ? (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-bold tracking-wide shadow-2xs">
+                  New Order
+                </span>
+              ) : isPaid ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold tracking-wide">
+                  <CheckCircle2 size={10} />
+                  <span>Paid · Seated</span>
+                </span>
+              ) : hasBillRequest ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-bold tracking-wide">
+                  <Receipt size={10} />
+                  <span>Bill</span>
+                </span>
+              ) : hasUpiVerifyRequest ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-bold tracking-wide">
+                  <CreditCard size={10} />
+                  <span>UPI</span>
+                </span>
+              ) : isOccupied ? (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold text-[#E46254] bg-[#E46254]/10 border border-[#E46254]/20">
+                  Running
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-100/80 text-zinc-500 border border-zinc-200/60 text-[10px] font-semibold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
+                  <span>Free</span>
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="shrink-0">
-            {pendingNewRound ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E46254]/10 text-[#E46254] border border-[#E46254]/25 text-[10px] font-bold">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
-                <span>Verify</span>
-              </span>
-            ) : hasNewRound ? (
-              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E46254] text-white text-[10px] font-bold tracking-wide shadow-2xs">
-                New Order
-              </span>
-            ) : isPaid ? (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold tracking-wide">
-                <CheckCircle2 size={10} />
-                <span>Paid · Seated</span>
-              </span>
-            ) : hasBillRequest ? (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-bold tracking-wide">
-                <Receipt size={10} />
-                <span>Bill</span>
-              </span>
-            ) : hasUpiVerifyRequest ? (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 text-[10px] font-bold tracking-wide">
-                <CreditCard size={10} />
-                <span>UPI</span>
-              </span>
-            ) : isOccupied ? (
-              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold text-[#E46254] bg-[#E46254]/10 border border-[#E46254]/20">
-                Running
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-100/80 text-zinc-500 border border-zinc-200/60 text-[10px] font-semibold">
-                <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
-                <span>Free</span>
-              </span>
-            )}
-          </div>
+          <span
+            title={table.name}
+            className={`font-black tracking-tight text-zinc-900 group-hover:text-[#E46254] transition-colors leading-tight block break-words line-clamp-2 ${
+              isCompact ? "text-[14px] sm:text-[15px]" : isMedium ? "text-[15px] sm:text-base" : "text-base sm:text-lg"
+            }`}
+          >
+            {table.name}
+          </span>
         </div>
 
         {/* 2. Middle: Guest / Round Summary */}
@@ -5137,10 +5735,10 @@ export default function PosPage() {
   );
 
   return (
-    <div className="flex flex-col h-full bg-white text-zinc-900 select-none overflow-hidden font-sans">
+    <div className="flex flex-col h-full bg-white text-zinc-900 select-none overflow-hidden font-sans relative">
       
       {/* ── FLOOR GRID VIEW ── */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6 slim-scrollbar bg-[#FAF8F7]/40">
+      <div className={terminalMode === "DINE_IN" ? "flex-1 overflow-y-auto p-4 sm:p-6 slim-scrollbar bg-[#FAF8F7]/40" : "hidden"}>
         {loading ? (
           <div className="h-64 flex flex-col items-center justify-center gap-3 text-zinc-400">
             <div className="w-8 h-8 border-2 border-zinc-200 border-t-[#E46254] rounded-full animate-spin" />
@@ -5155,6 +5753,79 @@ export default function PosPage() {
           </div>
         ) : (
           <div className="max-w-7xl mx-auto space-y-6">
+            {/* ── Floating UPI Verification Alert Bar (1-Tap Verify / Reject) ── */}
+            {(() => {
+              const seenUpiSessions = new Set<TableSessionData>();
+              const pendingUpiList: Array<{ loc: (typeof locations)[number]; session: TableSessionData; payable: number }> = [];
+              locations.forEach((loc) => {
+                const s = tableSessionMap.get(loc.id) || tableSessionMap.get(loc.name);
+                if (!s || !s.hasUpiVerifyRequest || seenUpiSessions.has(s)) return;
+                seenUpiSessions.add(s);
+                pendingUpiList.push({
+                  loc,
+                  session: s,
+                  payable: computeTablePayableSummary(s.orders, taxSettings, s.guestDiscountAmount).grandTotal,
+                });
+              });
+              if (pendingUpiList.length === 0) return null;
+              return (
+                <div className="space-y-2">
+                  {pendingUpiList.map(({ loc, session, payable }) => (
+                    <div
+                      key={`upi_verify_${loc.id}`}
+                      className="rounded-2xl bg-emerald-600 text-white px-4 py-3 shadow-md border border-emerald-500 flex flex-wrap items-center justify-between gap-3 animate-in fade-in duration-150"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping shrink-0" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-bold">
+                            <span>{loc.name} · Guest paid via UPI</span>
+                            <span className="font-mono bg-white/20 px-2 py-0.5 rounded-lg text-[12px]">
+                              ₹{payable.toFixed(0)}
+                            </span>
+                            {session.guestUtr && (
+                              <span className="font-mono bg-emerald-900/40 px-2 py-0.5 rounded-lg text-[11px]">
+                                UTR: {session.guestUtr}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-emerald-100">
+                            Check your soundbox or UPI app, then confirm or unlock the guest phone.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleVerifyPendingUpi(session.orders, loc.name)}
+                          className="px-3 py-1.5 rounded-xl bg-white text-emerald-800 hover:bg-emerald-50 text-[12px] font-extrabold flex items-center gap-1 cursor-pointer shadow-xs active:scale-95"
+                        >
+                          <Check size={14} strokeWidth={2.8} />
+                          <span>Confirm UPI Paid</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRejectPendingUpi(session.orders, loc.name)}
+                          className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11.5px] font-bold flex items-center gap-1 cursor-pointer active:scale-95"
+                        >
+                          <X size={13} strokeWidth={2.8} />
+                          <span>Not Received</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenTableCommand(loc.name, loc.id)}
+                          className="px-2.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-[11.5px] font-semibold cursor-pointer"
+                        >
+                          Open
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+
             {/* ── Zone Tabs (clean underline style — shown for 1+ zones) ── */}
             <div className="border-b border-zinc-200/80 flex flex-wrap items-center gap-x-6 gap-y-2">
               <button
@@ -5248,40 +5919,43 @@ export default function PosPage() {
           </div>
         )}
       </div>
-      {/* ── TAKEAWAY / QUICK-BILL COMMAND STATION (FULL-SCREEN SMOOTH ANIMATED OVERLAY) ── */}
+      {/* ── TAKEAWAY / QUICK-BILL COMMAND STATION (UNIFIED INSIDE MAIN APP SHELL) ── */}
       <div
-        className={`fixed inset-0 z-50 bg-[#FAF8F7] flex flex-col transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+        className={`absolute inset-0 z-10 bg-[#FAF8F7] flex flex-col transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
           terminalMode === "TAKEAWAY"
-            ? "opacity-100 translate-y-0 scale-100 pointer-events-auto"
-            : "opacity-0 translate-y-4 scale-[0.99] pointer-events-none"
+            ? "opacity-100 translate-y-0 pointer-events-auto"
+            : "opacity-0 translate-y-2 pointer-events-none"
         }`}
       >
-        {/* Top Header Bar: Clean, Minimal, No Emojis */}
-        <header className="h-14 bg-white border-b border-zinc-200/80 px-4 sm:px-6 flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-3">
+        {/* Slim Contextual Bar (Main TableTapy Navbar stays accessible right above!) */}
+        <div className="h-9 bg-white/95 border-b border-zinc-200/80 px-4 sm:px-6 flex items-center justify-between shrink-0 text-xs">
+          <div className="flex items-center gap-2.5">
+            <span className="font-bold text-zinc-900 tracking-tight">
+              Takeaway &amp; Parcel Counter
+            </span>
             <button
               type="button"
               onClick={() => switchMode("DINE_IN")}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-zinc-700 hover:text-black font-semibold text-xs transition-colors cursor-pointer"
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200 text-[11px] font-medium text-zinc-600 transition-colors cursor-pointer"
+              title="Switch to Floor Map (F2)"
             >
-              <ChevronLeft size={16} />
-              <span>Dine-In Floor</span>
+              <ChevronLeft size={12} />
+              <span>Floor Map (F2)</span>
             </button>
-
-            <span className="text-zinc-300">|</span>
-
-            <span className="font-bold text-sm text-zinc-900 tracking-tight">
-              Takeaway Terminal
-            </span>
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-zinc-400 font-medium">
+          <div className="flex items-center gap-2 text-xs text-zinc-500 font-medium">
+            <span className="hidden sm:inline">Next Token:</span>
+            <span className="font-mono font-bold text-[#E46254] bg-[#E46254]/10 px-2 py-0.5 rounded-md">
+              #{currentToken}
+            </span>
+            <span className="hidden sm:inline text-zinc-300">|</span>
             <span className="hidden sm:inline">Punched Today:</span>
             <span className="font-mono font-bold text-zinc-700 bg-zinc-100 px-2 py-0.5 rounded-md">
               {todayTakeawayOrders.length}
             </span>
           </div>
-        </header>
+        </div>
 
         {/* Main Workspace: Catalog (64%) + Active Counter Ticket (36%) */}
         <div className="flex-1 flex flex-col lg:flex-row overflow-hidden bg-white">
@@ -5710,6 +6384,62 @@ export default function PosPage() {
                               Repeat Last Order
                             </button>
                           )}
+                        </div>
+                      )}
+                      {!showTakeawayB2b && !takeawayB2bGstin ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowTakeawayB2b(true)}
+                          className="text-[11px] font-semibold text-[#E46254] hover:underline cursor-pointer"
+                        >
+                          + Add Corporate B2B GSTIN (Tax Invoice Input Credit)
+                        </button>
+                      ) : (
+                        <div className="pt-1.5 border-t border-zinc-200/70 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                              B2B Corporate GSTIN (Table 4A)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTakeawayB2bGstin("");
+                                setTakeawayB2bCompany("");
+                                setShowTakeawayB2b(false);
+                              }}
+                              className="text-[10px] font-semibold text-zinc-400 hover:text-red-600 cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              maxLength={15}
+                              placeholder="Buyer GSTIN (15 chars)"
+                              value={takeawayB2bGstin}
+                              onChange={(e) => setTakeawayB2bGstin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))}
+                              className="w-44 px-2.5 py-1.5 bg-white border border-zinc-200/80 rounded-lg text-[11px] font-mono uppercase outline-none focus:border-[#E46254] placeholder:text-zinc-400"
+                            />
+                            <input
+                              type="text"
+                              placeholder="Company / Trade Name"
+                              value={takeawayB2bCompany}
+                              onChange={(e) => setTakeawayB2bCompany(e.target.value)}
+                              className="flex-1 px-2.5 py-1.5 bg-white border border-zinc-200/80 rounded-lg text-xs font-medium outline-none focus:border-[#E46254] placeholder:text-zinc-400"
+                            />
+                          </div>
+                          {(() => {
+                            const check = validateGstin(takeawayB2bGstin);
+                            if (check.isEmpty) return null;
+                            if (!check.isFormatValid) {
+                              return <p className="text-[10px] text-red-600 font-medium">{check.errorMessage}</p>;
+                            }
+                            if (!check.isChecksumValid) {
+                              return <p className="text-[10px] text-amber-600 font-medium">{check.checksumWarning}</p>;
+                            }
+                            return <p className="text-[10px] text-emerald-600 font-medium">✓ Valid B2B GSTIN attached</p>;
+                          })()}
                         </div>
                       )}
                     </div>
@@ -6748,6 +7478,11 @@ export default function PosPage() {
                 <span className="font-mono font-bold text-zinc-800">{dineInPax}P</span>
                 <span className="text-zinc-300">·</span>
                 <span className="truncate max-w-[110px]">{manualCustomerName || activeSession?.customerName || "Guest"}</span>
+                {(manualB2bGstin || activeSession?.b2bGstin) && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9.5px] font-bold">
+                    B2B
+                  </span>
+                )}
               </button>
 
               {!isVacantTable && (
@@ -7644,6 +8379,43 @@ export default function PosPage() {
                   </div>
                 )}
 
+                {/* Pending Guest UPI Verification Banner */}
+                {!isTablePaid && activeSession?.hasUpiVerifyRequest && (
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200/90 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                        <span className="text-[11.5px] font-bold text-emerald-950 truncate">
+                          Guest submitted UPI ₹{grandTotal.toFixed(0)}
+                        </span>
+                      </div>
+                      {activeSession.guestUtr && (
+                        <span className="font-mono text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                          UTR: {activeSession.guestUtr}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyPendingUpi(activeSession.orders, activeTableModal || "")}
+                        className="py-1.5 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer active:scale-95"
+                      >
+                        <Check size={12} strokeWidth={2.8} />
+                        <span>Confirm UPI Paid</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRejectPendingUpi(activeSession.orders, activeTableModal || "")}
+                        className="py-1.5 px-2.5 rounded-lg bg-white hover:bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer active:scale-95"
+                      >
+                        <X size={12} strokeWidth={2.8} />
+                        <span>Not Received</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Payment Mode Selector (Shown cleanly before Stage 1 Payment Collected) */}
                 {!isTablePaid && subtotal > 0 && !isComplimentaryNC && (
                   <div className="space-y-1.5">
@@ -8073,12 +8845,103 @@ export default function PosPage() {
                   className="w-full px-3 py-2 bg-[#FAF8F7] border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-[#E46254]"
                 />
               </div>
+
+              {/* Optional B2B Corporate GST Billing */}
+              <div className="pt-2 border-t border-zinc-100 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-zinc-800">Corporate B2B GST Bill (Optional)</span>
+                  {(manualB2bGstin || manualB2bCompany) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualB2bGstin("");
+                        setManualB2bCompany("");
+                      }}
+                      className="text-[10.5px] font-semibold text-zinc-400 hover:text-red-600 cursor-pointer"
+                    >
+                      Clear B2B
+                    </button>
+                  )}
+                </div>
+                <div>
+                  <label className="text-[10.5px] font-semibold text-zinc-500 block mb-1">Company / Trade Name</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Acme Tech Pvt Ltd"
+                    value={manualB2bCompany}
+                    onChange={(e) => setManualB2bCompany(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-[#FAF8F7] border border-zinc-200 rounded-xl text-xs font-medium outline-none focus:border-[#E46254]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10.5px] font-semibold text-zinc-500 block mb-1">Buyer GSTIN (15 Digits — Table 4A)</label>
+                  <input
+                    type="text"
+                    maxLength={15}
+                    placeholder="e.g. 29AAACB1234C1Z9"
+                    value={manualB2bGstin}
+                    onChange={(e) => setManualB2bGstin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))}
+                    className="w-full px-3 py-1.5 bg-[#FAF8F7] border border-zinc-200 rounded-xl text-xs font-mono uppercase outline-none focus:border-[#E46254]"
+                  />
+                  {(() => {
+                    const check = validateGstin(manualB2bGstin);
+                    if (check.isEmpty) return null;
+                    if (!check.isFormatValid) {
+                      return <p className="text-[10.5px] text-red-600 font-medium mt-1">{check.errorMessage}</p>;
+                    }
+                    if (!check.isChecksumValid) {
+                      return <p className="text-[10.5px] text-amber-600 font-medium mt-1">{check.checksumWarning}</p>;
+                    }
+                    return <p className="text-[10.5px] text-emerald-600 font-medium mt-1">✓ Valid B2B GSTIN (will appear in GSTR-1 Table 4A)</p>;
+                  })()}
+                </div>
+              </div>
             </div>
 
             <div className="flex justify-end pt-2 border-t border-zinc-100">
               <button
                 type="button"
-                onClick={() => setIsGuestInfoModalOpen(false)}
+                onClick={async () => {
+                  const check = validateGstin(manualB2bGstin);
+                  if (!check.isEmpty && !check.isFormatValid) {
+                    showToast(check.errorMessage);
+                    return;
+                  }
+                  const cleanGstin = check.isFormatValid ? check.normalized : "";
+                  setManualB2bGstin(cleanGstin);
+
+                  const leadOrd = activeSession?.orders?.[0];
+                  if (leadOrd) {
+                    const nextNote = upsertB2BInNote(leadOrd.note, cleanGstin, manualB2bCompany);
+                    const nextName = manualCustomerName.trim() || leadOrd.customer_name || "Dine-in Guest";
+                    const nextPhone = manualCustomerPhone.trim() || leadOrd.customer_phone || undefined;
+                    setActiveOrders((prev) =>
+                      prev.map((o) =>
+                        o.id === leadOrd.id
+                          ? { ...o, customer_name: nextName, customer_phone: nextPhone, note: nextNote }
+                          : o
+                      )
+                    );
+                    void LocalSqliteStore.saveOrderLocally({
+                      ...leadOrd,
+                      restaurant_id: restaurantId || leadOrd.restaurant_id || "",
+                      customer_name: nextName,
+                      customer_phone: nextPhone,
+                      synced: 0,
+                    }).catch(() => {});
+                    if (typeof navigator === "undefined" || navigator.onLine) {
+                      void supabase
+                        .from("orders")
+                        .update({
+                          customer_name: nextName,
+                          customer_phone: nextPhone || null,
+                          note: nextNote,
+                        })
+                        .eq("id", leadOrd.id);
+                    }
+                  }
+                  setIsGuestInfoModalOpen(false);
+                }}
                 className="px-4 py-2 bg-[#E46254] hover:bg-[#d55345] text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"
               >
                 Save Details
@@ -8560,6 +9423,9 @@ export default function PosPage() {
                           try {
                             const splitOrderId = generateUUID();
                             const tableLabel = `${activeTableModal} (Split)`;
+                            const splitB2bTag = activeSession?.b2bGstin
+                              ? formatB2BNoteTag(activeSession.b2bGstin, activeSession.b2bCompany)
+                              : "";
                             await supabase.from("orders").insert({
                               id: splitOrderId,
                               restaurant_id: restaurantId,
@@ -8571,13 +9437,16 @@ export default function PosPage() {
                               customer_name: activeSession?.customerName || "Split Check Guest",
                               customer_phone: activeSession?.customerPhone || null,
                               items_json: splitPlan.movedItems,
-                              note: `[SPLIT_CHECK from ${activeTableModal}]`,
+                              note: `[SPLIT_CHECK from ${activeTableModal}]${splitB2bTag ? ` ${splitB2bTag}` : ""}`,
                             });
 
                             for (const c of splitPlan.ordersToCancel) {
+                              const transferredNote = c.nextNote.includes("[SPLIT_TRANSFERRED]")
+                                ? c.nextNote
+                                : `${c.nextNote} [SPLIT_TRANSFERRED]`.trim();
                               await supabase
                                 .from("orders")
-                                .update({ status: "CANCELLED", note: c.nextNote })
+                                .update({ status: "CANCELLED", note: transferredNote })
                                 .eq("id", c.id);
                             }
                             for (const s of splitPlan.ordersToShrink) {
@@ -8595,6 +9464,7 @@ export default function PosPage() {
                               channel: "DINE_IN",
                               customerName: activeSession?.customerName || "Split Check Guest",
                               customerPhone: activeSession?.customerPhone || "",
+                              buyerGstin: activeSession?.b2bGstin || undefined,
                               paymentMethod: splitSettleMethod,
                               items: chosenItems,
                               settings: effectiveDineInTaxSettings,
@@ -8607,6 +9477,8 @@ export default function PosPage() {
                               customDiscount: 0,
                               customCalc: chosenCalc,
                               paymentMode: splitSettleMethod,
+                              b2bGstin: activeSession?.b2bGstin,
+                              b2bCompany: activeSession?.b2bCompany,
                             });
 
                             setSplitSelectedItemKeys(new Set());
@@ -8839,7 +9711,29 @@ export default function PosPage() {
 
       {/* ── THERMAL CHIT PRINT COMPONENT (Hidden from screen, visible during window.print()) ── */}
       {printChit && (
-        <div id="thermal-chit" className="hidden print:block fixed inset-0 bg-white p-4 font-mono text-black text-xs">
+        <>
+          <style jsx global>{`
+            @media print {
+              body * {
+                visibility: hidden !important;
+              }
+              #thermal-chit,
+              #thermal-chit * {
+                visibility: visible !important;
+              }
+              #thermal-chit {
+                position: fixed !important;
+                left: 0 !important;
+                top: 0 !important;
+                width: ${paperWidth === '58MM' ? '58mm' : '80mm'} !important;
+                max-width: ${paperWidth === '58MM' ? '58mm' : '80mm'} !important;
+                margin: 0 !important;
+                padding: 4mm !important;
+                background: #ffffff !important;
+              }
+            }
+          `}</style>
+          <div id="thermal-chit" className="hidden print:block fixed inset-0 bg-white p-4 font-mono text-black text-xs">
           <div className={`${paperWidth === '58MM' ? 'max-w-[58mm] text-[10px]' : 'max-w-[80mm] text-xs'} mx-auto space-y-2`}>
             <div className="text-center border-b pb-2">
               <h2 className="text-base font-black uppercase tracking-tight">{restaurantName}</h2>
@@ -8875,6 +9769,12 @@ export default function PosPage() {
               {printChit.customerName && (
                 <div className="text-left text-[10px] mt-0.5">
                   Guest: {printChit.customerName} {printChit.customerPhone ? `(${printChit.customerPhone})` : ""}
+                </div>
+              )}
+              {printChit.type === "BILL" && printChit.b2bGstin && (
+                <div className="text-left text-[10px] font-bold mt-0.5">
+                  Buyer GSTIN: {printChit.b2bGstin}
+                  {printChit.b2bCompany ? ` (${printChit.b2bCompany})` : ""}
                 </div>
               )}
             </div>
@@ -8997,6 +9897,11 @@ export default function PosPage() {
                       Guest: {printChit.customerName} {printChit.customerPhone ? `(${printChit.customerPhone})` : ""}
                     </div>
                   )}
+                  {printChit.b2bGstin && (
+                    <div className="text-left text-[10px] font-bold mt-0.5">
+                      Buyer GSTIN: {printChit.b2bGstin}
+                    </div>
+                  )}
                 </div>
                 <div className="py-2 space-y-1 text-[11px]">
                   <div className="flex justify-between">
@@ -9026,7 +9931,8 @@ export default function PosPage() {
               </div>
             )}
           </div>
-        </div>
+          </div>
+        </>
       )}
 
       {isShiftModalOpen && restaurantId && (

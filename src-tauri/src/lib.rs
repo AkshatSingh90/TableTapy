@@ -415,12 +415,28 @@ mod winspool_raw {
             || lower.contains("fax")
     }
 
-    pub fn pick_best_physical_printer(printers: &[String]) -> Option<String> {
+    pub fn is_thermal_printer_hint(name: &str) -> bool {
+        let l = name.trim().to_lowercase();
         let thermal_hints = [
             "epson", "tm-", "tvs", "rp", "rugtek", "bixolon", "xprinter", "pos",
             "thermal", "receipt", "80mm", "58mm", "bill", "kot", "star", "citizen",
-            "everycom", "rongta", "goojprt", "bluetooth",
+            "everycom", "rongta", "goojprt", "retsol", "shreyans", "bluetooth",
         ];
+        thermal_hints.iter().any(|h| l.contains(h))
+    }
+
+    pub fn normalize_printer_label(name: &str) -> String {
+        let mut s = name.trim().to_lowercase();
+        if let Some(idx) = s.rfind("(copy") {
+            let tail = &s[idx..];
+            if tail.ends_with(')') && tail[5..tail.len() - 1].trim().chars().all(|c| c.is_ascii_digit()) {
+                s = s[..idx].trim().to_string();
+            }
+        }
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn pick_best_physical_printer(printers: &[String]) -> Option<String> {
         let mut physical: Vec<&String> = printers
             .iter()
             .filter(|p| !is_virtual_printer_name(p))
@@ -428,56 +444,129 @@ mod winspool_raw {
         if physical.is_empty() {
             return None;
         }
-        physical.sort_by_key(|p| {
-            let l = p.to_lowercase();
-            if thermal_hints.iter().any(|h| l.contains(h)) {
-                0
-            } else {
-                1
-            }
-        });
+        physical.sort_by_key(|p| if is_thermal_printer_hint(p) { 0 } else { 1 });
         Some(physical[0].clone())
     }
 
-    pub fn resolve_target_printer(printer_name: &str) -> Result<String, String> {
-        let trimmed = printer_name.trim();
-        let installed = enum_local_printers().unwrap_or_default();
-
-        if trimmed.is_empty() {
-            unsafe {
-                let mut buf_len: DWORD = 0;
-                let _ = GetDefaultPrinterW(null_mut(), &mut buf_len);
-                if buf_len > 0 {
-                    let mut buf: Vec<u16> = vec![0; buf_len as usize];
-                    if GetDefaultPrinterW(buf.as_mut_ptr(), &mut buf_len) != 0 {
-                        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                        let def = String::from_utf16_lossy(&buf[..len]);
-                        if !def.trim().is_empty() && !is_virtual_printer_name(&def) {
-                            return Ok(def);
-                        }
+    fn get_default_windows_printer() -> Option<String> {
+        unsafe {
+            let mut buf_len: DWORD = 0;
+            let _ = GetDefaultPrinterW(null_mut(), &mut buf_len);
+            if buf_len > 0 {
+                let mut buf: Vec<u16> = vec![0; buf_len as usize];
+                if GetDefaultPrinterW(buf.as_mut_ptr(), &mut buf_len) != 0 {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    let def = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+                    if !def.is_empty() {
+                        return Some(def);
                     }
                 }
             }
-            if let Some(best) = pick_best_physical_printer(&installed) {
+        }
+        None
+    }
+
+    pub fn resolve_target_printer_from_list(
+        printer_name: &str,
+        installed: &[String],
+        default_printer: Option<&str>,
+    ) -> Result<String, String> {
+        let trimmed = printer_name.trim();
+        let physical: Vec<&String> = installed
+            .iter()
+            .filter(|p| !is_virtual_printer_name(p))
+            .collect();
+
+        if trimmed.is_empty() {
+            if let Some(def) = default_printer {
+                let d = def.trim();
+                if !d.is_empty() && !is_virtual_printer_name(d) {
+                    if installed.is_empty() || installed.iter().any(|p| p.eq_ignore_ascii_case(d)) {
+                        return Ok(d.to_string());
+                    }
+                }
+            }
+            if let Some(best) = pick_best_physical_printer(installed) {
                 return Ok(best);
             }
             return Err(
-                "No physical printer found on Windows (only PDF/XPS virtual drivers). Connect a USB/LAN/Bluetooth printer and pick it in Settings -> POS & Hardware."
+                "No physical printer found on Windows (only PDF/XPS virtual drivers). Plug in USB, power on the printer, install its Windows driver (or Generic / Text Only on USB001), then click Scan USB in Settings."
                     .to_string(),
             );
         }
 
+        // 1. Exact case-insensitive match
         if let Some(exact) = installed.iter().find(|p| p.eq_ignore_ascii_case(trimmed)) {
             return Ok(exact.clone());
         }
-        if let Some(partial) = installed
-            .iter()
-            .find(|p| !is_virtual_printer_name(p) && p.to_lowercase().contains(&trimmed.to_lowercase()))
-        {
-            return Ok(partial.clone());
+
+        // 2. Normalized match (ignores Windows "(Copy N)" suffix after USB port changes)
+        let norm_target = normalize_printer_label(trimmed);
+        if !norm_target.is_empty() {
+            if let Some(norm_match) = physical
+                .iter()
+                .find(|p| normalize_printer_label(p) == norm_target)
+            {
+                return Ok((*norm_match).clone());
+            }
+
+            // 3. Bidirectional partial match among non-virtual installed printers
+            if let Some(partial) = physical.iter().find(|p| {
+                let norm_p = normalize_printer_label(p);
+                !norm_p.is_empty() && (norm_p.contains(&norm_target) || norm_target.contains(&norm_p))
+            }) {
+                return Ok((*partial).clone());
+            }
         }
 
-        Ok(trimmed.to_string())
+        // 4. Configured / cloud-synced printer name is not installed on this PC:
+        //    safely fall back if only 1 physical printer OR only 1 thermal printer is present.
+        if physical.is_empty() {
+            return Err(format!(
+                "Windows printer '{}' was not found and no physical USB printer driver is installed on this PC. Install the printer driver in Windows Printers & Scanners and click Scan USB in Settings.",
+                trimmed
+            ));
+        }
+
+        if physical.len() == 1 {
+            return Ok(physical[0].clone());
+        }
+
+        let thermal_physical: Vec<&String> = physical
+            .iter()
+            .copied()
+            .filter(|p| is_thermal_printer_hint(p))
+            .collect();
+        if thermal_physical.len() == 1 {
+            return Ok(thermal_physical[0].clone());
+        }
+
+        if let Some(def) = default_printer {
+            let d = def.trim();
+            if !d.is_empty()
+                && !is_virtual_printer_name(d)
+                && is_thermal_printer_hint(d)
+                && physical.iter().any(|p| p.eq_ignore_ascii_case(d))
+            {
+                return Ok(d.to_string());
+            }
+        }
+
+        let available = physical
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "Windows printer '{}' is not installed on this PC. Connected printers: {}. Open Settings -> Printers -> Scan USB to pick the right station.",
+            trimmed, available
+        ))
+    }
+
+    pub fn resolve_target_printer(printer_name: &str) -> Result<String, String> {
+        let installed = enum_local_printers().unwrap_or_default();
+        let default_printer = get_default_windows_printer();
+        resolve_target_printer_from_list(printer_name, &installed, default_printer.as_deref())
     }
 
     pub fn print_raw_bytes(printer_name: &str, data: &[u8]) -> Result<(), String> {
@@ -581,32 +670,39 @@ mod winspool_raw {
             .map_err(|e| format!("Failed writing GDI slip temp file: {}", e))?;
 
         let font_size = if paper_width.trim().eq_ignore_ascii_case("58MM") {
-            "7.5"
+            "7.0"
         } else {
-            "8.5"
+            "8.0"
         };
 
         let ps_script = format!(
             r#"param([string]$PrinterName, [string]$TextFile, [int]$Copies)
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $lines = Get-Content -Path $TextFile -Encoding UTF8
 for ($c = 0; $c -lt $Copies; $c++) {{
   $doc = New-Object System.Drawing.Printing.PrintDocument
   $doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+  $doc.OriginAtMargins = $false
+  $doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 2, 2)
   if ($PrinterName -and $PrinterName.Trim().Length -gt 0) {{
     $doc.PrinterSettings.PrinterName = $PrinterName.Trim()
+  }}
+  if (-not $doc.PrinterSettings.IsValid) {{
+    throw "Windows printer '$PrinterName' is invalid or unavailable."
   }}
   $font = New-Object System.Drawing.Font("Consolas", {font_size})
   $script:lineIdx = 0
   $doc.add_PrintPage({{
     param($sender, $ev)
-    $y = 6
+    $y = 4
     $lineHeight = $font.GetHeight($ev.Graphics) + 1
+    $pageBottom = [Math]::Max(200, $ev.PageBounds.Height - 12)
     while ($script:lineIdx -lt $lines.Count) {{
-      $ev.Graphics.DrawString($lines[$script:lineIdx], $font, [System.Drawing.Brushes]::Black, 4, $y)
+      $ev.Graphics.DrawString($lines[$script:lineIdx], $font, [System.Drawing.Brushes]::Black, 2, $y)
       $y += $lineHeight
       $script:lineIdx++
-      if ($y -gt $ev.MarginBounds.Bottom -and $script:lineIdx -lt $lines.Count) {{
+      if ($y -gt $pageBottom -and $script:lineIdx -lt $lines.Count) {{
         $ev.HasMorePages = $true
         return
       }}
@@ -628,6 +724,8 @@ for ($c = 0; $c -lt $Copies; $c++) {{
         let copy_count = copies.clamp(1, 5);
         let output = std::process::Command::new("powershell")
             .args([
+                "-NoLogo",
+                "-NonInteractive",
                 "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
@@ -649,10 +747,16 @@ for ($c = 0; $c -lt $Copies; $c++) {{
         let out = output.map_err(|e| format!("Failed invoking Windows GDI printer helper: {}", e))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let msg = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
             return Err(format!(
                 "Windows GDI print failed for '{}': {}",
                 target_printer,
-                stderr.trim()
+                msg
             ));
         }
 
@@ -769,7 +873,14 @@ mod win_serial {
             }
             let kind = if dev_key.to_lowercase().contains("bth") || dev_key.to_lowercase().contains("rfcomm") {
                 "Bluetooth Serial"
-            } else if dev_key.to_lowercase().contains("usb") || dev_key.to_lowercase().contains("vcp") || dev_key.to_lowercase().contains("prolific") || dev_key.to_lowercase().contains("silab") || dev_key.to_lowercase().contains("ch34") {
+            } else if dev_key.to_lowercase().contains("usb")
+                || dev_key.to_lowercase().contains("vcp")
+                || dev_key.to_lowercase().contains("prolific")
+                || dev_key.to_lowercase().contains("silab")
+                || dev_key.to_lowercase().contains("ch34")
+                || dev_key.to_lowercase().contains("ftdi")
+                || dev_key.to_lowercase().contains("cdc")
+            {
                 "USB Serial"
             } else {
                 "Serial Port"
@@ -1707,6 +1818,44 @@ mod tests {
             winspool_raw::pick_best_physical_printer(&sample),
             Some("EPSON TM-T82 Receipt".to_string())
         );
+    }
+
+    #[test]
+    fn resolves_copy_suffix_and_stale_cloud_printer_fallback() {
+        let installed = vec![
+            "Microsoft Print to PDF".to_string(),
+            "POS-80 (Copy 1)".to_string(),
+            "HP LaserJet Pro".to_string(),
+        ];
+        assert_eq!(
+            winspool_raw::resolve_target_printer_from_list("POS-80", &installed, None),
+            Ok("POS-80 (Copy 1)".to_string())
+        );
+        // Stale name synced from dev PC falls back to single thermal printer cleanly
+        assert_eq!(
+            winspool_raw::resolve_target_printer_from_list("Old-Dev-Printer", &installed, None),
+            Ok("POS-80 (Copy 1)".to_string())
+        );
+        // Multiple thermal printers with missing target must fail clearly instead of guessing wrong station
+        let two_thermal = vec![
+            "EPSON TM-T82 Receipt".to_string(),
+            "TVS RP-3200 STAR".to_string(),
+        ];
+        let err = winspool_raw::resolve_target_printer_from_list("Missing-Printer", &two_thermal, None)
+            .expect_err("Should reject ambiguous stale multi-thermal fallback");
+        assert!(err.contains("Missing-Printer"));
+        assert!(err.contains("Connected printers:"));
+    }
+
+    #[test]
+    fn rejects_virtual_only_pc_when_configured_name_missing() {
+        let virtual_only = vec![
+            "Microsoft Print to PDF".to_string(),
+            "OneNote (Desktop)".to_string(),
+        ];
+        let err = winspool_raw::resolve_target_printer_from_list("Everycom-80", &virtual_only, None)
+            .expect_err("Virtual-only PC must return actionable error");
+        assert!(err.contains("no physical USB printer driver"));
     }
 
     #[test]

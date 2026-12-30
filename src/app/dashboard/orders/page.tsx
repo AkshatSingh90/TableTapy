@@ -20,7 +20,9 @@ import { LocalSqliteStore, generateUUID } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
-import { getStoredRestaurantConfig } from "@/utils/tax";
+import { getStoredRestaurantConfig, calculateBillTaxes } from "@/utils/tax";
+import { extractB2BFromOrder } from "@/utils/gstCompliance";
+import { computeTablePayableSummary, extractGuestUtrFromNotes, upsertDiscountTag } from "@/utils/paymentHelpers";
 import { fetchAllSettledOrders, persistImmutableInvoice } from "@/utils/invoiceLedger";
 
 interface OrderItem {
@@ -402,9 +404,19 @@ function BillModal({
     computedDiscount = Math.round((subtotal * discountPercent) / 100);
   }
 
-  const discountedSubtotal = Math.max(0, subtotal - computedDiscount);
-  const gst = Number((discountedSubtotal * 0.05).toFixed(2));
-  const finalGrandTotal = Math.max(0, Math.round(discountedSubtotal + gst));
+  const restIdForTax = session.rounds[0]?.restaurant_id || undefined;
+  const storedOrdersRestConfig = getStoredRestaurantConfig(restIdForTax);
+  const billTaxCalc = calculateBillTaxes({
+    subtotal,
+    discountAmount: computedDiscount,
+    isDineIn: true,
+    settings: storedOrdersRestConfig.taxSettings,
+  });
+  const gst = billTaxCalc.totalGst;
+  const finalGrandTotal = billTaxCalc.grandTotal;
+  const billSessionB2b = session.rounds
+    .map((r) => extractB2BFromOrder(r))
+    .find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
 
   const handleApplyQuickDiscount = (pct: number) => {
     setCustomDiscountRupees("");
@@ -853,8 +865,14 @@ function BillModal({
               )}
 
               <div className="flex justify-between">
-                <span>Taxes & GST (5%)</span>
-                <span className="tabular-nums text-zinc-700 font-medium">₹{gst.toFixed(0)}</span>
+                <span>
+                  {billTaxCalc.isComposition
+                    ? "GST (Composition 0%)"
+                    : billTaxCalc.isInclusive
+                      ? `GST Included (${(billTaxCalc.effectiveCgstRate + billTaxCalc.effectiveSgstRate).toFixed(1)}%)`
+                      : `Taxes & GST (${(billTaxCalc.effectiveCgstRate + billTaxCalc.effectiveSgstRate).toFixed(1)}%)`}
+                </span>
+                <span className="tabular-nums text-zinc-700 font-medium">₹{gst.toFixed(2)}</span>
               </div>
             </div>
 
@@ -910,17 +928,34 @@ function BillModal({
                         });
                       }
                       printThermalChit({
+                        restaurantName: (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_name') : null) || 'TableTapy',
+                        gstin: storedOrdersRestConfig.taxSettings.gstin,
+                        fssai: storedOrdersRestConfig.taxSettings.fssai,
+                        sacCode: '996331',
+                        title: billTaxCalc.isComposition ? 'BILL OF SUPPLY' : undefined,
                         type: 'BILL',
                         tableName: session.table_no,
                         orderType: 'DINE_IN',
+                        orderNumber: session.rounds[0]?.id ? session.rounds[0].id.slice(0, 8).toUpperCase() : undefined,
+                        b2bGstin: billSessionB2b.gstin || undefined,
+                        b2bCompany: billSessionB2b.company || undefined,
                         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                         items: billItems,
                         subtotal,
                         discount: computedDiscount > 0 ? computedDiscount : undefined,
+                        serviceCharge: billTaxCalc.serviceChargeAmount > 0 ? billTaxCalc.serviceChargeAmount : undefined,
+                        taxableValue: billTaxCalc.taxableAmount,
+                        cgstRate: billTaxCalc.effectiveCgstRate,
+                        sgstRate: billTaxCalc.effectiveSgstRate,
+                        cgst: billTaxCalc.cgstAmount,
+                        sgst: billTaxCalc.sgstAmount,
                         totalGst: gst,
+                        roundOff: billTaxCalc.roundOff,
+                        isComposition: billTaxCalc.isComposition,
+                        isInclusive: billTaxCalc.isInclusive,
                         grandTotal: finalGrandTotal,
                         paymentMode: session.isPaid ? 'CASH' : 'PRE-BILL',
-                        footerMessage: 'Thank you! Visit again.'
+                        footerMessage: storedOrdersRestConfig.taxSettings.receiptFooter || 'Thank you! Visit again.'
                       }, {
                         fallbackCallback: () => {
                           setTimeout(() => { if (typeof window !== 'undefined') window.print(); }, 100);
@@ -1556,7 +1591,7 @@ export default function LiveOrdersPage() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [menuCatalog, setMenuCatalog] = useState<any[]>([]);
-  const [upiAlert, setUpiAlert] = useState<{ tableNo: string; amount: number; orderId?: string } | null>(null);
+  const [upiAlert, setUpiAlert] = useState<{ tableNo: string; amount: number; orderId?: string; utrLast4?: string } | null>(null);
 
   // Modals & In-App Popups (replacing browser alerts & confirms)
   const [kotModal, setKotModal] = useState<{ round: Order; roundIndex: number; session: TableSession } | null>(null);
@@ -1643,7 +1678,28 @@ export default function LiveOrdersPage() {
 
               // UPI Payment Verification alert
               if (prevOrder && prevOrder.payment_status !== 'UPI_VERIFICATION_PENDING' && o.payment_status === 'UPI_VERIFICATION_PENDING') {
-                setUpiAlert({ tableNo: o.table_no, amount: Number(o.total) || 0, orderId: o.id });
+                const cleanTbl = (o.table_no || '').toLowerCase().trim();
+                const tableSessionOrders = ordersRef.current
+                  .filter((x) =>
+                    x.id === o.id ||
+                    (x.table_no?.toLowerCase().trim() === cleanTbl &&
+                      x.status !== 'COMPLETED' &&
+                      x.status !== 'CANCELLED' &&
+                      x.payment_status !== 'PAID')
+                  )
+                  .map((x) => (x.id === o.id ? o : x));
+                const resolvedOrders = tableSessionOrders.length > 0 ? tableSessionOrders : [o];
+                const upiPayable = computeTablePayableSummary(
+                  resolvedOrders,
+                  getStoredRestaurantConfig(restIdLocal || restId).taxSettings
+                );
+                const guestUtr = extractGuestUtrFromNotes(resolvedOrders);
+                setUpiAlert({
+                  tableNo: o.table_no,
+                  amount: upiPayable.grandTotal > 0 ? upiPayable.grandTotal : Number(o.total) || 0,
+                  orderId: o.id,
+                  utrLast4: guestUtr || undefined,
+                });
                 playUpiNotificationChime(soundEnabled);
               }
 
@@ -1766,10 +1822,11 @@ export default function LiveOrdersPage() {
     try {
       let claimedByThisTerminal = true;
       const routingMode = getStoredRestaurantConfig(restaurantId || undefined).kitchenRoutingMode || 'BOTH';
+      const cleanedBaseNote = (round.note || '').replace(/\[QR_PENDING_APPROVAL\]/gi, '').trim();
       const nextNote =
-        routingMode === 'KOT_ONLY' && !(round.note || '').includes('[KDS_SKIP]')
-          ? `${round.note || ''} [KDS_SKIP]`.trim()
-          : round.note;
+        routingMode === 'KOT_ONLY' && !cleanedBaseNote.includes('[KDS_SKIP]')
+          ? `${cleanedBaseNote} [KDS_SKIP]`.trim()
+          : cleanedBaseNote;
 
       if (round.status === 'NEW' && (typeof navigator === 'undefined' || navigator.onLine)) {
         const { data: claimed, error } = await supabase
@@ -2424,13 +2481,14 @@ export default function LiveOrdersPage() {
 
         if (discountAmount > 0 && session.rounds[0]?.id) {
           const leadRound = session.rounds[0];
-          const nextNote = [leadRound.note, `[Discount: ₹${discountAmount.toFixed(0)}]`].filter(Boolean).join(" ").trim();
+          const nextNote = upsertDiscountTag(leadRound.note, discountAmount);
           const nextTotal = Math.max(0, Number(leadRound.total || 0) - discountAmount);
           await supabase.from('orders').update({ note: nextNote, total: nextTotal }).eq('id', leadRound.id);
         }
 
         if (restaurantId) {
           const settledItems = session.rounds.flatMap((r: any) => (Array.isArray(r.items_json) ? r.items_json : []));
+          const sessionB2b = session.rounds.map((r) => extractB2BFromOrder(r)).find((b) => Boolean(b.gstin));
           void persistImmutableInvoice({
             supabase,
             restaurantId,
@@ -2439,6 +2497,7 @@ export default function LiveOrdersPage() {
             channel: "DINE_IN",
             customerName: session.customer_name || "Dine-in Guest",
             customerPhone: session.customer_phone || "",
+            buyerGstin: sessionB2b?.gstin || undefined,
             paymentMethod: "COUNTER",
             items: settledItems,
             discountAmount,
@@ -2542,17 +2601,43 @@ export default function LiveOrdersPage() {
           });
         });
       });
+      const restCfg = getStoredRestaurantConfig(restaurantId || undefined);
+      const autoCalc = calculateBillTaxes({
+        subtotal: session.totalBill,
+        discountAmount,
+        isDineIn: true,
+        settings: restCfg.taxSettings,
+      });
+      const autoB2b = session.rounds.map((r) => extractB2BFromOrder(r)).find((b) => Boolean(b.gstin));
       printThermalChit({
         restaurantName: (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_name') : null) || 'TableTapy',
+        gstin: restCfg.taxSettings.gstin,
+        fssai: restCfg.taxSettings.fssai,
+        sacCode: '996331',
+        title: autoCalc.isComposition ? 'BILL OF SUPPLY' : undefined,
         type: 'BILL',
         tableName: session.table_no,
         orderType: 'DINE_IN',
+        orderNumber: session.rounds[0]?.id ? session.rounds[0].id.slice(0, 8).toUpperCase() : undefined,
+        b2bGstin: autoB2b?.gstin || undefined,
+        b2bCompany: autoB2b?.company || undefined,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         items: billItems,
         subtotal: session.totalBill,
         discount: discountAmount > 0 ? discountAmount : undefined,
+        serviceCharge: autoCalc.serviceChargeAmount > 0 ? autoCalc.serviceChargeAmount : undefined,
+        taxableValue: autoCalc.taxableAmount,
+        cgstRate: autoCalc.effectiveCgstRate,
+        sgstRate: autoCalc.effectiveSgstRate,
+        cgst: autoCalc.cgstAmount,
+        sgst: autoCalc.sgstAmount,
+        totalGst: autoCalc.totalGst,
+        roundOff: autoCalc.roundOff,
+        isComposition: autoCalc.isComposition,
+        isInclusive: autoCalc.isInclusive,
         grandTotal: finalPaid,
-        footerMessage: 'Thank you! Visit again.'
+        paymentMode: 'PAID',
+        footerMessage: restCfg.taxSettings.receiptFooter || 'Thank you! Visit again.'
       }).catch(err => console.warn('[Orders] Auto Bill print failed:', err));
     }
 
@@ -2738,7 +2823,13 @@ export default function LiveOrdersPage() {
                     <span className="w-2 h-2 rounded-full bg-white animate-ping" />
                   </div>
                   <p className="text-[12px] text-emerald-50">
-                    Table <strong className="text-white font-bold">{upiAlert.tableNo}</strong> submitted UPI payment of <strong className="text-white font-bold">₹{upiAlert.amount}</strong>. Please go to Table {upiAlert.tableNo} or verify on soundbox / UPI app!
+                    Table <strong className="text-white font-bold">{upiAlert.tableNo}</strong> submitted UPI payment of <strong className="text-white font-bold">₹{upiAlert.amount.toFixed(0)}</strong>
+                    {upiAlert.utrLast4 ? (
+                      <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-white/20 text-white font-mono text-[11px] font-bold">
+                        UTR: {upiAlert.utrLast4}
+                      </span>
+                    ) : null}
+                    . Please verify on soundbox / UPI app!
                   </p>
                 </div>
               </div>
