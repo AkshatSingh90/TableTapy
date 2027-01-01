@@ -3,19 +3,30 @@ import { Space_Grotesk } from "next/font/google";
 import { ArrowLeft, CheckCircle2, Download, Printer, ShieldCheck, WifiOff } from "lucide-react";
 import { HomeNavbar } from "@/components/home/HomeNavbar";
 import { FounderDemoDialog } from "@/components/home/FounderDemoDialog";
+import { JsonLd } from "@/components/seo/JsonLd";
+import {
+  DEFAULT_APP_VERSION,
+  buildDownloadPageGraphSchema,
+  buildPageMetadata,
+} from "@/lib/seo";
 
 const spaceGrotesk = Space_Grotesk({ subsets: ["latin"], display: "swap" });
 
-export const metadata = {
+export const metadata = buildPageMetadata({
   title: "Download TableTapy POS for Windows",
   description: "Install the offline-first Windows desktop POS terminal for billing, KOT, and thermal printing.",
-};
+  path: "/download",
+});
 
 export default function DownloadDesktopPosPage() {
   const installerUrl = process.env.NEXT_PUBLIC_WINDOWS_DOWNLOAD_URL || "";
 
   return (
     <main className="min-h-screen bg-[#FCFBFA] text-zinc-900">
+      <JsonLd
+        id="tabletapy-download-schema"
+        data={buildDownloadPageGraphSchema(installerUrl, DEFAULT_APP_VERSION)}
+      />
       <HomeNavbar />
 
       <div className="mx-auto max-w-4xl px-4 py-12 sm:px-6 sm:py-16">
@@ -57,7 +68,7 @@ export default function DownloadDesktopPosPage() {
               )}
               <span className="text-[11px] text-slate-500 text-center sm:text-right">
                 {installerUrl
-                  ? "v0.1.0 · Windows 10 & 11 (x64)"
+                  ? `v${DEFAULT_APP_VERSION} · Windows 10 & 11 (x64)`
                   : "Request access from our founder to receive your Windows installer link"}
               </span>
             </div>

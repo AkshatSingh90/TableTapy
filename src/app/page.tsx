@@ -1,5 +1,11 @@
 import Link from "next/link";
 import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
+import {
+  HOME_FAQS,
+  buildHomepageGraphSchema,
+  buildPageMetadata,
+} from "@/lib/seo";
+import { JsonLd } from "@/components/seo/JsonLd";
 import { Space_Grotesk } from "next/font/google";
 import { Check, MonitorDown } from "lucide-react";
 import { FounderDemoDialog } from "@/components/home/FounderDemoDialog";
@@ -11,11 +17,12 @@ import { QrDiningFeature } from "@/components/home/QrDiningFeature";
 import { StarsLoyaltyFeature } from "@/components/home/StarsLoyaltyFeature";
 import { LocalFirstFeature } from "@/components/home/LocalFirstFeature";
 
-export const metadata = {
+export const metadata = buildPageMetadata({
   title: "TableTapy — Restaurant POS from QR to Kitchen",
   description:
     "See how TableTapy connects guest QR ordering, the restaurant floor plan, counter billing, and kitchen printing.",
-};
+  path: "/",
+});
 
 const plans = [
   {
@@ -44,28 +51,13 @@ const plans = [
   },
 ];
 
-const faqs = [
-  [
-    "Will billing work if my internet drops?",
-    "The local POS can continue using data on the device. Queued changes sync again when connectivity returns.",
-  ],
-  [
-    "Which printers work with TableTapy?",
-    "Compatible ESC/POS thermal printers can connect over USB or LAN. Check your exact printer model and setup before purchasing.",
-  ],
-  [
-    "Can I use TableTapy on a phone?",
-    "The POS app is for Windows. Guests can open the QR menu from a phone browser.",
-  ],
-  [
-    "Can I see it before choosing a plan?",
-    "Book a walkthrough with the founder to see the product and discuss your restaurant’s setup.",
-  ],
-];
-
 export default function MarketingHomepage() {
   return (
     <main className="min-h-screen overflow-x-clip bg-white text-zinc-900">
+      <JsonLd
+        id="tabletapy-homepage-schema"
+        data={buildHomepageGraphSchema()}
+      />
       <HomeNavbar />
 
       <section aria-labelledby="hero-title" className={`${spaceGrotesk.className} border-b border-zinc-200/70 bg-[#FCFBFA] px-4 py-10 sm:px-6 sm:py-14 lg:py-[68px]`}>
@@ -139,7 +131,7 @@ export default function MarketingHomepage() {
           <p className="text-center text-[10px] font-semibold tracking-[0.18em] text-[#C86256]">A FEW PRACTICAL ANSWERS</p>
           <h2 className="mt-3 text-center text-3xl font-semibold tracking-[-0.045em] text-zinc-950 sm:text-4xl">Before you bring it to your counter.</h2>
           <div className="mt-8 divide-y divide-zinc-200 border-y border-zinc-200">
-            {faqs.map(([question, answer]) => (
+            {HOME_FAQS.map(([question, answer]) => (
               <details key={question} className="group py-4">
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-4 text-sm font-semibold text-zinc-900">
                   {question}<span aria-hidden="true" className="text-lg font-normal text-slate-400 transition-transform group-open:rotate-45">+</span>

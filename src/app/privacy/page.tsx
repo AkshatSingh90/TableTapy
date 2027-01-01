@@ -1,11 +1,13 @@
 import Link from "next/link";
 import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
+import { buildPageMetadata } from "@/lib/seo";
 import { ArrowLeft, Lock, ShieldCheck, Database, Key } from "lucide-react";
 
-export const metadata = {
+export const metadata = buildPageMetadata({
   title: "Privacy Policy | TableTapy",
   description: "Privacy policy detailing how TableTapy, a product of FlowTalk Enterprise, collects, uses, and safeguards restaurant and consumer data.",
-};
+  path: "/privacy",
+});
 
 export default function PrivacyPage() {
   return (

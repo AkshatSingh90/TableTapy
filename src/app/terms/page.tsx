@@ -1,11 +1,13 @@
 import Link from "next/link";
 import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
+import { buildPageMetadata } from "@/lib/seo";
 import { ArrowLeft, ShieldCheck, FileText, ChevronRight } from "lucide-react";
 
-export const metadata = {
+export const metadata = buildPageMetadata({
   title: "Terms and Conditions | TableTapy",
   description: "Terms and conditions governing the use of TableTapy restaurant operating system, a product of FlowTalk Enterprise.",
-};
+  path: "/terms",
+});
 
 export default function TermsPage() {
   return (
