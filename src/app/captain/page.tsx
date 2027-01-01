@@ -10,7 +10,7 @@ import {
   X, Coffee, Flame, ShieldAlert, Sparkle, Banknote, HandPlatter,
   User, Phone, Star, Heart, FileText, ChevronDown, ChevronUp, History,
   BellRing, Smartphone, Eye, AlertOctagon, Trash2, Octagon,
-  CreditCard, QrCode, ArrowLeftRight
+  CreditCard, QrCode, ArrowLeftRight, MapPin
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import { 
@@ -29,19 +29,28 @@ import { logOrderAuditEvent } from "@/utils/auditLogger";
 import { persistImmutableInvoice } from "@/utils/invoiceLedger";
 import { extractB2BFromOrder, formatB2BNoteTag } from "@/utils/gstCompliance";
 import {
+  allocateGrandTotalAcrossOrders,
   buildUpiLinks,
+  computeSingleRoundTotal,
   computeTablePayableSummary,
   extractGuestUtrFromNotes,
   resolveMerchantUpiId,
   upsertDiscountTag,
   upsertGuestUtrTag,
 } from "@/utils/paymentHelpers";
+import {
+  PromotionsConfig,
+  DEFAULT_PROMOTIONS_CONFIG,
+  parsePromotionsFromBgImage,
+  isFreeRewardCartEntry,
+} from "@/utils/promotionsEngine";
 import { extractCatalogMeta, isItemActiveForDaypart } from "@/utils/menuCatalogMeta";
 import { buildByItemSplitPlan, splitAmountEvenly } from "@/utils/posSplitCheck";
 import { LocalSqliteStore } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { pushOrdersToLanRelay, pullOrdersFromLanRelay } from "@/lib/lanSyncRelay";
 import CaptainOrderModal, { CaptainCartEntry } from "@/components/captain/CaptainOrderModal";
+import { formatGeoBadgeForStaff } from "@/utils/venueGeolocation";
 
 interface StaffMember {
   id: string;
@@ -96,17 +105,11 @@ const getCleanTableTopic = (tableName: string): string => {
   return (tableName || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
 };
 
-const calculateOrdersItemsTotal = (items: any[], config: RestaurantConfig): number => {
-  const subtotal = (items || []).reduce((sum, it) => {
-    const unitPrice = Number(it?.price ?? it?.item?.basePrice ?? 0);
-    const qty = Number(it?.quantity ?? 1);
-    return sum + unitPrice * qty;
-  }, 0);
-  return calculateBillTaxes({
-    subtotal,
+const calculateOrdersItemsTotal = (items: any[], config: RestaurantConfig, menuItems?: any[]): number => {
+  return computeSingleRoundTotal(items, config.taxSettings, {
+    menuItems,
     isDineIn: true,
-    settings: config.taxSettings,
-  }).grandTotal;
+  });
 };
 
 interface OrderItem {
@@ -157,6 +160,9 @@ export default function CaptainAppPage() {
   // Active Session State
   const [restaurant, setRestaurant] = useState<{ id: string; name: string; slug: string; bg_pattern?: string | null; bg_image?: any } | null>(null);
   const [restaurantConfig, setRestaurantConfig] = useState<RestaurantConfig>(DEFAULT_RESTAURANT_CONFIG);
+  const restaurantConfigRef = React.useRef<RestaurantConfig>(restaurantConfig);
+  restaurantConfigRef.current = restaurantConfig;
+  const [promotionsConfig, setPromotionsConfig] = useState<PromotionsConfig>(DEFAULT_PROMOTIONS_CONFIG);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [activeStaff, setActiveStaff] = useState<StaffMember | null>(null);
   const recentWaiterCallRef = React.useRef<Record<string, number>>({});
@@ -365,6 +371,7 @@ export default function CaptainAppPage() {
 
         setRestaurant(liveRest);
         setRestaurantConfig(parseConfigFromRestaurant(liveRest));
+        setPromotionsConfig(parsePromotionsFromBgImage(liveRest.bg_image));
         localStorage.setItem('tabletapy_captain_restaurant', JSON.stringify(liveRest));
 
         let roster = await fetchScopedStaffRoster(liveRest.id);
@@ -530,6 +537,7 @@ export default function CaptainAppPage() {
           .maybeSingle();
         if (liveRestCfg && !isUnmounted) {
           setRestaurantConfig(parseConfigFromRestaurant(liveRestCfg));
+          setPromotionsConfig(parsePromotionsFromBgImage(liveRestCfg.bg_image));
         }
       } catch {}
 
@@ -710,16 +718,45 @@ export default function CaptainAppPage() {
 
             // Prominent Alert for Floor Staff on New Order
             const itemCount = (newOrd.items_json || []).reduce((acc, curr) => acc + (curr.quantity || 1), 0);
-            setBellNotice(`New Order placed for ${newOrd.table_no} (${itemCount} items)`);
-            setActiveIncomingAlert({
-              id: `new_${newOrd.id}_${Date.now()}`,
-              type: 'NEW_ORDER',
-              tableName: newOrd.table_no,
-              message: "New Order Placed!",
-              subtext: `${itemCount} item(s) ordered. Kitchen KOT fired and active on table.`,
-              timestamp: new Date()
-            });
-            playNewOrderChime(soundEnabled);
+            const geoBadge = formatGeoBadgeForStaff(
+              newOrd.note,
+              restaurantConfigRef.current?.geoFenceRadiusMeters
+            );
+            const needsStaffConfirm = newOrd.status === 'NEW';
+            if (needsStaffConfirm && geoBadge?.needsCaution) {
+              setBellNotice(`⚠️ Confirm ${newOrd.table_no} · ${geoBadge.shortLabel}`);
+              setActiveIncomingAlert({
+                id: `new_${newOrd.id}_${Date.now()}`,
+                type: 'NEW_ORDER',
+                tableName: newOrd.table_no,
+                message: `Location Check · ${newOrd.table_no} (${geoBadge.shortLabel})`,
+                subtext: `${geoBadge.detailText} (${itemCount} item${itemCount === 1 ? '' : 's'})`,
+                timestamp: new Date()
+              });
+              playKitchenHoldUrgentAlert(soundEnabled);
+            } else if (needsStaffConfirm) {
+              setBellNotice(`Confirm Table ${newOrd.table_no} (${itemCount} items)`);
+              setActiveIncomingAlert({
+                id: `new_${newOrd.id}_${Date.now()}`,
+                type: 'NEW_ORDER',
+                tableName: newOrd.table_no,
+                message: `Confirm Order · ${newOrd.table_no}`,
+                subtext: `${itemCount} item(s) awaiting your 1-tap Confirm before cooking starts.`,
+                timestamp: new Date()
+              });
+              playNewOrderChime(soundEnabled);
+            } else {
+              setBellNotice(`New Order placed for ${newOrd.table_no} (${itemCount} items)`);
+              setActiveIncomingAlert({
+                id: `new_${newOrd.id}_${Date.now()}`,
+                type: 'NEW_ORDER',
+                tableName: newOrd.table_no,
+                message: "New Order Placed!",
+                subtext: `${itemCount} item(s) ordered. Kitchen KOT fired and active on table.`,
+                timestamp: new Date()
+              });
+              playNewOrderChime(soundEnabled);
+            }
             triggerHaptic([200, 100, 200]);
             setTimeout(() => setBellNotice(null), 6000);
           } else if (payload.eventType === 'UPDATE') {
@@ -882,6 +919,7 @@ export default function CaptainAppPage() {
           const updatedRest = payload.new as any;
           if (!updatedRest) return;
           setRestaurantConfig(parseConfigFromRestaurant(updatedRest));
+          setPromotionsConfig(parsePromotionsFromBgImage(updatedRest.bg_image));
           const acctGate = evaluateRestaurantAccount(updatedRest);
           if (acctGate.isLocked) {
             localStorage.removeItem('tabletapy_captain_staff');
@@ -1156,6 +1194,7 @@ export default function CaptainAppPage() {
       // Success: Save restaurant, config, and verified PIN token
       setRestaurant(foundRest);
       setRestaurantConfig(parseConfigFromRestaurant(foundRest));
+      setPromotionsConfig(parsePromotionsFromBgImage(foundRest.bg_image));
       localStorage.setItem('tabletapy_captain_restaurant', JSON.stringify(foundRest));
       localStorage.setItem('tabletapy_captain_pin', pin);
 
@@ -1234,15 +1273,20 @@ export default function CaptainAppPage() {
       if (entry.addons.length > 0) noteParts.push(`Addons: ${entry.addons.map(a => a.name).join(', ')}`);
       if (entry.note.trim()) noteParts.push(entry.note.trim());
 
+      const catMeta = extractCatalogMeta(entry.item as any).meta;
       itemsPayload.push({
         item: {
           id: entry.item.id,
           name: displayName,
           basePrice: entry.unitPrice,
           category: entry.item.category,
+          hsnCode: catMeta.hsnCode || '996331',
+          gstRate: catMeta.gstRate ?? null,
         },
         price: entry.unitPrice,
         quantity: entry.count,
+        hsnCode: catMeta.hsnCode || '996331',
+        gstRate: catMeta.gstRate ?? null,
         course: entry.course || 'MAIN',
         note: noteParts.join(' • '),
         portionName: entry.portionName,
@@ -1251,7 +1295,7 @@ export default function CaptainAppPage() {
       });
     });
 
-    const grandTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig);
+    const grandTotal = calculateOrdersItemsTotal(itemsPayload, restaurantConfig, menuItems);
     const formattedCustomerName = guestNameInput.trim() || 'Dine-in Guest';
 
     const compositeNote = [
@@ -1492,7 +1536,7 @@ export default function CaptainAppPage() {
         return;
       }
 
-      const splitGrandTotal = calculateOrdersItemsTotal(plan.movedItems, restaurantConfig);
+      const splitGrandTotal = calculateOrdersItemsTotal(plan.movedItems, restaurantConfig, menuItems);
       const splitOrderId = generateBatchUuid();
       const leadOrder = orders[0];
       const splitB2b = orders.map(extractB2BFromOrder).find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
@@ -1522,7 +1566,7 @@ export default function CaptainAppPage() {
         await supabase.from('orders').update({ status: 'CANCELLED', note: nextCancelNote }).eq('id', cancelItem.id);
       }
       for (const shrink of plan.ordersToShrink) {
-        const taxedRemainTotal = calculateOrdersItemsTotal(shrink.remainingItems, restaurantConfig);
+        const taxedRemainTotal = calculateOrdersItemsTotal(shrink.remainingItems, restaurantConfig, menuItems);
         await supabase.from('orders').update({ items_json: shrink.remainingItems, total: taxedRemainTotal }).eq('id', shrink.id);
       }
 
@@ -1551,7 +1595,7 @@ export default function CaptainAppPage() {
             return {
               ...o,
               items_json: sh.remainingItems,
-              total: calculateOrdersItemsTotal(sh.remainingItems, restaurantConfig),
+              total: calculateOrdersItemsTotal(sh.remainingItems, restaurantConfig, menuItems),
             };
           });
         activeOrdersRef.current = next;
@@ -1754,7 +1798,7 @@ export default function CaptainAppPage() {
         }
       });
 
-      const newTotal = calculateOrdersItemsTotal(updatedItems, restaurantConfig);
+      const newTotal = calculateOrdersItemsTotal(updatedItems, restaurantConfig, menuItems);
       const isCompletelyEmpty = updatedItems.length === 0;
       const captainName = activeStaff?.name || 'Captain';
       const captainRole = activeStaff?.role || 'CAPTAIN';
@@ -1937,7 +1981,11 @@ export default function CaptainAppPage() {
         const allSettledItems = allTargetOrders.flatMap((o: any) =>
           Array.isArray(o.items_json) ? o.items_json : []
         );
-        const payableSummary = computeTablePayableSummary(allTargetOrders, restaurantConfig.taxSettings);
+        const payableSummary = computeTablePayableSummary(allTargetOrders, restaurantConfig.taxSettings, undefined, {
+          promotionsConfig,
+          menuItems,
+          isDineIn: true,
+        });
         const b2bInfo = allTargetOrders.map(extractB2BFromOrder).find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
         void persistImmutableInvoice({
           supabase,
@@ -1955,12 +2003,31 @@ export default function CaptainAppPage() {
         });
       }
 
-      // Attach non-blocking internal settlement attribution on the primary order note
+      // Attach non-blocking internal settlement attribution & align multi-round totals cleanly
       try {
-        const leadOrder = matchedOrders[0] || order;
-        if (leadOrder?.id && !String(leadOrder.note || '').includes('[SettledBy:')) {
-          const nextSettledNote = [leadOrder.note, `[SettledBy:${captainSettler}]`].filter(Boolean).join(' ').trim();
-          await supabase.from('orders').update({ note: nextSettledNote }).eq('id', leadOrder.id);
+        const allTargetOrders = matchedOrders.length > 0 ? matchedOrders : [order];
+        const settledSummary = computeTablePayableSummary(allTargetOrders, restaurantConfig.taxSettings, undefined, {
+          promotionsConfig,
+          menuItems,
+          isDineIn: true,
+        });
+        const allocated = allocateGrandTotalAcrossOrders(allTargetOrders, settledSummary.grandTotal);
+        const allocatedMap = new Map(allocated.map((a) => [a.id, a.nextTotal]));
+        const leadOrder = allTargetOrders[0];
+        if (leadOrder?.id) {
+          const nextSettledNote = !String(leadOrder.note || '').includes('[SettledBy:')
+            ? [leadOrder.note, `[SettledBy:${captainSettler}]`].filter(Boolean).join(' ').trim()
+            : leadOrder.note;
+          const nextLeadTotal = allocatedMap.get(leadOrder.id) ?? Number(leadOrder.total || 0);
+          if (nextSettledNote !== leadOrder.note || Math.abs(nextLeadTotal - Number(leadOrder.total || 0)) >= 1) {
+            await supabase.from('orders').update({ note: nextSettledNote, total: nextLeadTotal }).eq('id', leadOrder.id);
+          }
+          for (const sib of allTargetOrders.slice(1)) {
+            const sibNext = allocatedMap.get(sib.id);
+            if (sibNext !== undefined && Math.abs(sibNext - Number(sib.total || 0)) >= 1) {
+              await supabase.from('orders').update({ total: sibNext }).eq('id', sib.id);
+            }
+          }
         }
       } catch {}
 
@@ -2083,7 +2150,11 @@ export default function CaptainAppPage() {
     const tableOrders = getExactTableOrders(tableName, detailTable?.id);
     const resolvedOrders = tableOrders.length > 0 ? tableOrders : [order];
     const isUnpaid = resolvedOrders.some(o => o.payment_status !== 'PAID');
-    const tableBill = computeTablePayableSummary(resolvedOrders, restaurantConfig.taxSettings).grandTotal;
+    const tableBill = computeTablePayableSummary(resolvedOrders, restaurantConfig.taxSettings, undefined, {
+      promotionsConfig,
+      menuItems,
+      isDineIn: true,
+    }).grandTotal;
 
     setClearTableConfirm({
       order,
@@ -2111,7 +2182,11 @@ export default function CaptainAppPage() {
     const tableName = order.table_no || detailTable?.name || '';
     const tableOrders = getExactTableOrders(tableName, detailTable?.id);
     const resolvedOrders = tableOrders.length > 0 ? tableOrders : [order];
-    const tableBill = computeTablePayableSummary(resolvedOrders, restaurantConfig.taxSettings).grandTotal;
+    const tableBill = computeTablePayableSummary(resolvedOrders, restaurantConfig.taxSettings, undefined, {
+      promotionsConfig,
+      menuItems,
+      isDineIn: true,
+    }).grandTotal;
     const utrLast4 = extractGuestUtrFromNotes(resolvedOrders);
 
     setVerifyUpiConfirm({
@@ -2320,7 +2395,9 @@ export default function CaptainAppPage() {
       (o.note && (o.note.toUpperCase().includes('CALL') || o.note.toUpperCase().includes('WAITER') || o.note.toUpperCase().includes('SERVICE')));
   };
 
-  const showTablePin = restaurantConfig.qrOrderMode === 'PIN_DIRECT_FIRE';
+  const showTablePin =
+    restaurantConfig.qrOrderMode === 'PIN_DIRECT_FIRE' ||
+    Boolean(restaurantConfig.geoFenceEnabled && restaurantConfig.geoFenceAction === 'PIN_OR_CONFIRM');
   const hasKds = restaurantConfig.kitchenRoutingMode !== 'KOT_ONLY';
   const assignedTables = tables.filter(t => isTableAssignedToStaff(activeStaff, t.name));
 
@@ -2786,9 +2863,29 @@ export default function CaptainAppPage() {
                             ? tableOrder.customer_name
                             : null;
                           const isWaiterCalled = tableOrders.some(o => isCallWaiterOrder(o));
+                          const pendingGeoBadge = pendingNewOrder
+                            ? formatGeoBadgeForStaff(pendingNewOrder.note, restaurantConfig.geoFenceRadiusMeters)
+                            : null;
 
                           return (
                             <div className="mt-2.5 space-y-1.5">
+                              {/* Geolocation / Pending Table Verification Pill */}
+                              {pendingGeoBadge && (
+                                <div
+                                  title={pendingGeoBadge.detailText}
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold flex items-center gap-1 border ${
+                                    pendingGeoBadge.tone === 'rose'
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                      : pendingGeoBadge.tone === 'amber'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  }`}
+                                >
+                                  <MapPin size={10} className="shrink-0" />
+                                  <span className="truncate">{pendingGeoBadge.shortLabel}</span>
+                                </div>
+                              )}
+
                               {/* Urgent Waiter Call Alert Badge */}
                               {isWaiterCalled && (
                                 <div className="px-2 py-0.5 rounded-lg bg-amber-500 text-white text-[10px] font-black flex items-center justify-between animate-pulse">
@@ -2829,7 +2926,7 @@ export default function CaptainAppPage() {
                                 <span>{itemCount} dishes</span>
                               </div>
                               <div className="text-[16px] font-bold text-zinc-900 tabular-nums">
-                                ₹{tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0).toFixed(0)}
+                                ₹{computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings, undefined, { promotionsConfig, menuItems, isDineIn: true }).grandTotal.toFixed(0)}
                               </div>
                             </div>
                           );
@@ -3103,7 +3200,11 @@ export default function CaptainAppPage() {
                       {/* Total Running Bill */}
                       {(() => {
                         const tableOrders = activeOrders.filter(o => matchesTableOrder(o, detailTable.name, detailTable.id));
-                        const grandTotal = tableOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+                        const grandTotal = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings, undefined, {
+                          promotionsConfig,
+                          menuItems,
+                          isDineIn: true,
+                        }).grandTotal;
                         return (
                           <div className="text-right shrink-0">
                             <span className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block">
@@ -3364,7 +3465,10 @@ export default function CaptainAppPage() {
 
                                     <div className="space-y-1.5">
                                       {(rnd.items_json || []).map((it, idx) => {
+                                        if ((it as any)?.isVoided || (it as any)?.is_voided || (it as any)?.voided) return null;
                                         const dName = it.item?.name || 'Dish';
+                                        const isReward = isFreeRewardCartEntry(it);
+                                        const linePrice = isReward ? 0 : (it.price || it.item?.basePrice || 0);
                                         const isItemCancelling = cancellingItemId === `${rnd.id}_${idx}` || cancellingItemId === `${rnd.id}_${dName}`;
                                         return (
                                           <div key={idx} className="flex items-center justify-between text-[12px] py-1.5 px-2 rounded-xl border border-zinc-100 hover:border-zinc-200 bg-white transition-colors">
@@ -3376,7 +3480,7 @@ export default function CaptainAppPage() {
                                             </div>
                                             <div className="flex items-center gap-2.5 shrink-0">
                                               <span className="font-bold text-zinc-700 tabular-nums text-[12.5px]">
-                                                ₹{((it.price || 0) * (it.quantity || 1)).toFixed(0)}
+                                                ₹{(linePrice * (it.quantity || 1)).toFixed(0)}
                                               </span>
                                               {rnd.payment_status !== 'PAID' && rnd.status !== 'COMPLETED' && (
                                                 <button
@@ -3400,36 +3504,55 @@ export default function CaptainAppPage() {
                                   </div>
 
                                   {/* NEW TABLE REQUEST: Clean monochrome confirmation bar */}
-                                  {rnd.status === 'NEW' && (
-                                    <div className="pt-2.5 border-t border-zinc-100 bg-zinc-50/70 -mx-3 -mb-3 px-3 py-2.5 rounded-b-2xl flex items-center justify-between gap-2">
-                                      <div className="flex items-center gap-1.5 text-zinc-700 text-[11px] font-semibold">
-                                        <span className="w-2 h-2 rounded-full bg-[#E46254] animate-pulse" />
-                                        <span>Awaiting confirmation</span>
+                                  {rnd.status === 'NEW' && (() => {
+                                    const rndGeo = formatGeoBadgeForStaff(rnd.note, restaurantConfig.geoFenceRadiusMeters);
+                                    return (
+                                      <div className="pt-2.5 border-t border-zinc-100 bg-zinc-50/70 -mx-3 -mb-3 px-3 py-2.5 rounded-b-2xl space-y-2">
+                                        {rndGeo && (
+                                          <div
+                                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-medium flex items-start gap-1.5 ${
+                                              rndGeo.tone === 'rose'
+                                                ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                                : rndGeo.tone === 'amber'
+                                                ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                            }`}
+                                          >
+                                            <MapPin size={12} className="shrink-0 mt-0.5" />
+                                            <span>{rndGeo.detailText}</span>
+                                          </div>
+                                        )}
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="flex items-center gap-1.5 text-zinc-700 text-[11px] font-semibold">
+                                            <span className="w-2 h-2 rounded-full bg-[#E46254] animate-pulse" />
+                                            <span>{rndGeo ? rndGeo.shortLabel : 'Awaiting confirmation'}</span>
+                                          </div>
+                                          <div className="flex items-center gap-1.5">
+                                            <button
+                                              type="button"
+                                              disabled={detailActionLoading}
+                                              onClick={() => handleAcceptAndFireKot(rnd)}
+                                              className="py-1.5 px-3 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.98] text-white font-semibold text-[11.5px] rounded-lg flex items-center gap-1 transition-all cursor-pointer"
+                                            >
+                                              <Check size={12} strokeWidth={2.5} />
+                                              <span>Confirm</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={detailActionLoading}
+                                              onClick={() => {
+                                                setRejectRoundReason('Wrong table / unverified');
+                                                setRejectRoundModal(rnd);
+                                              }}
+                                              className="py-1.5 px-2.5 text-zinc-500 hover:text-rose-600 hover:bg-rose-50 font-medium text-[11.5px] rounded-lg transition-all cursor-pointer"
+                                            >
+                                              Decline
+                                            </button>
+                                          </div>
+                                        </div>
                                       </div>
-                                      <div className="flex items-center gap-1.5">
-                                        <button
-                                          type="button"
-                                          disabled={detailActionLoading}
-                                          onClick={() => handleAcceptAndFireKot(rnd)}
-                                          className="py-1.5 px-3 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.98] text-white font-semibold text-[11.5px] rounded-lg flex items-center gap-1 transition-all cursor-pointer"
-                                        >
-                                          <Check size={12} strokeWidth={2.5} />
-                                          <span>Confirm</span>
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={detailActionLoading}
-                                          onClick={() => {
-                                            setRejectRoundReason('Wrong table / unverified');
-                                            setRejectRoundModal(rnd);
-                                          }}
-                                          className="py-1.5 px-2.5 text-zinc-500 hover:text-rose-600 hover:bg-rose-50 font-medium text-[11.5px] rounded-lg transition-all cursor-pointer"
-                                        >
-                                          Decline
-                                        </button>
-                                      </div>
-                                    </div>
-                                  )}
+                                    );
+                                  })()}
                                 </div>
                               );
                             })}
@@ -3484,7 +3607,7 @@ export default function CaptainAppPage() {
                           <div className="flex items-center gap-1.5">
                             <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse" />
                             <h4 className="text-[12.5px] font-bold text-amber-950">
-                              Bill Requested · ₹{computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal.toFixed(0)}
+                              Bill Requested · ₹{computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings, undefined, { promotionsConfig, menuItems, isDineIn: true }).grandTotal.toFixed(0)}
                             </h4>
                           </div>
                           <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-amber-200 text-amber-900">
@@ -3517,7 +3640,7 @@ export default function CaptainAppPage() {
                             type="button"
                             disabled={detailActionLoading}
                             onClick={() => {
-                              const totalBill = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal;
+                              const totalBill = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings, undefined, { promotionsConfig, menuItems, isDineIn: true }).grandTotal;
                               setDynamicQrTable({
                                 tableName: detailTable.name,
                                 tableBill: totalBill,
@@ -3574,7 +3697,7 @@ export default function CaptainAppPage() {
                         type="button"
                         disabled={detailActionLoading}
                         onClick={() => {
-                          const tableBill = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal;
+                          const tableBill = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings, undefined, { promotionsConfig, menuItems, isDineIn: true }).grandTotal;
                           setSettleSheetTable({
                             tableName: detailTable.name,
                             tableBill,
@@ -3609,24 +3732,19 @@ export default function CaptainAppPage() {
       {/* ── WAITER BILL / RECEIPT BREAKDOWN MODAL ── */}
       {isViewingBill && detailTable && (() => {
         const tableOrders = activeOrders
-          .filter(o => matchesTableOrder(o, detailTable.name, detailTable.id))
+          .filter(o => matchesTableOrder(o, detailTable.name, detailTable.id) && o.status !== 'CANCELLED')
           .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
 
-        const subtotal = tableOrders.reduce((sum, rnd) => {
-          const rndSub = (rnd.items_json || []).reduce(
-            (s, it) => s + Number(it.price ?? it.item?.basePrice ?? 0) * Number(it.quantity ?? 1),
-            0
-          );
-          return sum + rndSub;
-        }, 0);
-        const billCalc = calculateBillTaxes({
-          subtotal,
-          discountAmount: computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).discountAmount,
+        const billSummary = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings, undefined, {
+          promotionsConfig,
+          menuItems,
           isDineIn: true,
-          settings: restaurantConfig.taxSettings,
         });
+        const subtotal = billSummary.subtotal;
+        const billDiscount = billSummary.discountAmount;
+        const billCalc = billSummary.billCalc;
         const totalTaxes = billCalc.totalGst + billCalc.serviceChargeAmount;
-        const grandTotal = computeTablePayableSummary(tableOrders, restaurantConfig.taxSettings).grandTotal;
+        const grandTotal = billSummary.grandTotal;
 
         return (
           <div 
@@ -3662,28 +3780,40 @@ export default function CaptainAppPage() {
 
               {/* Receipt Body */}
               <div className="p-4 overflow-y-auto slim-scrollbar space-y-4 flex-1">
-                {tableOrders.map((rnd, rIdx) => (
-                  <div key={rnd.id} className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-zinc-400 uppercase tracking-wider pb-1 border-b border-zinc-100">
-                      <span>Round {rIdx + 1} ({new Date(rnd.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})</span>
-                      <span className="text-zinc-700">₹{Number(rnd.total || 0).toFixed(0)}</span>
-                    </div>
+                {tableOrders.map((rnd, rIdx) => {
+                  const activeRndItems = (rnd.items_json || []).filter(
+                    (it: any) => !(it?.isVoided || it?.is_voided || it?.voided)
+                  );
+                  const roundItemsSubtotal = activeRndItems.reduce((s, it: any) => {
+                    const price = isFreeRewardCartEntry(it) ? 0 : Number(it?.price ?? it?.item?.basePrice ?? 0);
+                    return s + price * Number(it?.quantity ?? 1);
+                  }, 0);
+                  return (
+                    <div key={rnd.id} className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-zinc-400 uppercase tracking-wider pb-1 border-b border-zinc-100">
+                        <span>Round {rIdx + 1} ({new Date(rnd.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})</span>
+                        <span className="text-zinc-700">₹{roundItemsSubtotal.toFixed(0)}</span>
+                      </div>
 
-                    <div className="space-y-1">
-                      {(rnd.items_json || []).map((it, idx) => (
-                        <div key={idx} className="flex items-center justify-between text-[12.5px]">
-                          <div className="flex items-center gap-1.5 min-w-0 pr-2">
-                            <span className="text-zinc-400 font-bold">{it.quantity || 1}×</span>
-                            <span className="text-zinc-800 truncate font-medium">{it.item?.name || 'Dish'}</span>
-                          </div>
-                          <span className="text-zinc-700 font-bold tabular-nums shrink-0">
-                            ₹{((it.price || 0) * (it.quantity || 1)).toFixed(0)}
-                          </span>
-                        </div>
-                      ))}
+                      <div className="space-y-1">
+                        {activeRndItems.map((it, idx) => {
+                          const unitPrice = isFreeRewardCartEntry(it) ? 0 : Number(it?.price ?? it?.item?.basePrice ?? 0);
+                          return (
+                            <div key={idx} className="flex items-center justify-between text-[12.5px]">
+                              <div className="flex items-center gap-1.5 min-w-0 pr-2">
+                                <span className="text-zinc-400 font-bold">{it.quantity || 1}×</span>
+                                <span className="text-zinc-800 truncate font-medium">{it.item?.name || 'Dish'}</span>
+                              </div>
+                              <span className="text-zinc-700 font-bold tabular-nums shrink-0">
+                                ₹{(unitPrice * (it.quantity || 1)).toFixed(0)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
 
                 {/* Calculation summary */}
                 <div className="pt-3 border-t border-dashed border-zinc-200 space-y-1.5 text-[12px] text-zinc-500">
@@ -3691,23 +3821,24 @@ export default function CaptainAppPage() {
                     <span>Items Subtotal</span>
                     <span className="tabular-nums font-bold text-zinc-800">₹{subtotal.toFixed(2)}</span>
                   </div>
+                  {billDiscount > 0 && (
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span>Discount / Promo</span>
+                      <span className="tabular-nums">-₹{billDiscount.toFixed(2)}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span>{billCalc.isInclusive ? 'Incl. Tax & Charges' : 'Tax & Service Charges'}</span>
                     <span className="tabular-nums font-bold text-zinc-800">₹{totalTaxes.toFixed(2)}</span>
                   </div>
-                  {(() => {
-                    const preRound = billCalc.isInclusive ? subtotal : subtotal + totalTaxes;
-                    const roundDiff = Number((grandTotal - preRound).toFixed(2));
-                    if (Math.abs(roundDiff) < 0.01) return null;
-                    return (
-                      <div className="flex justify-between">
-                        <span>Round Off</span>
-                        <span className="tabular-nums font-bold text-zinc-800">
-                          {roundDiff >= 0 ? `+₹${roundDiff.toFixed(2)}` : `-₹${Math.abs(roundDiff).toFixed(2)}`}
-                        </span>
-                      </div>
-                    );
-                  })()}
+                  {Math.abs(billCalc.roundOff || 0) >= 0.01 && (
+                    <div className="flex justify-between">
+                      <span>Round Off</span>
+                      <span className="tabular-nums font-bold text-zinc-800">
+                        {billCalc.roundOff >= 0 ? `+₹${billCalc.roundOff.toFixed(2)}` : `-₹${Math.abs(billCalc.roundOff).toFixed(2)}`}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between pt-2 border-t border-zinc-200 text-[15px] font-black text-zinc-950">
                     <span>Total Bill</span>
                     <span className="tabular-nums">₹{grandTotal.toFixed(0)}</span>
@@ -4360,12 +4491,17 @@ export default function CaptainAppPage() {
 
       {/* ── SPLIT BILL MODAL (BY ITEM SETTLEMENT & EQUAL SPLIT) ── */}
       {splitBillModal && (() => {
-        const tableBillTotal = computeTablePayableSummary(splitBillModal.orders, restaurantConfig.taxSettings).grandTotal;
+        const tableBillTotal = computeTablePayableSummary(splitBillModal.orders, restaurantConfig.taxSettings, undefined, {
+          promotionsConfig,
+          menuItems,
+          isDineIn: true,
+        }).grandTotal;
         const flatItems: Array<{ key: string; name: string; qty: number; price: number }> = [];
         splitBillModal.orders.forEach((ord) => {
           (ord.items_json || []).forEach((it: any, idx: number) => {
+            if (it?.isVoided || it?.is_voided || it?.voided) return;
             const qty = Number(it?.quantity || 1);
-            const price = Number(it?.price ?? it?.item?.basePrice ?? 0);
+            const price = isFreeRewardCartEntry(it) ? 0 : Number(it?.price ?? it?.item?.basePrice ?? 0);
             flatItems.push({
               key: `${ord.id}-${idx}`,
               name: it?.item?.name || 'Dish Item',
@@ -4388,7 +4524,7 @@ export default function CaptainAppPage() {
         });
         const selectedGrandTotal =
           selectedPlan.movedItems.length > 0
-            ? calculateOrdersItemsTotal(selectedPlan.movedItems, restaurantConfig)
+            ? calculateOrdersItemsTotal(selectedPlan.movedItems, restaurantConfig, menuItems)
             : 0;
         const evenShares = splitAmountEvenly(tableBillTotal, splitWays);
 

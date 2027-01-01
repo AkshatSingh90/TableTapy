@@ -15,6 +15,8 @@ import {
   verifyAdminPinCloudOrLocal,
 } from "@/utils/roleAccess";
 import { ArrowLeft, Delete, Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
+import { isFounderEmail } from "@/utils/accountGate";
+import { FOUNDER_SUPPORT_REST_ID_KEY } from "@/utils/adminConfig";
 
 interface AdminPinGateProps {
   restaurantId?: string | null;
@@ -45,6 +47,7 @@ export function AdminPinGate({ restaurantId, pathname }: AdminPinGateProps) {
   const [configuredPin, setConfiguredPin] = useState<string>("");
   const [cloudChecked, setCloudChecked] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
+  const [founderBypass, setFounderBypass] = useState(false);
 
   // Setup state (when no Admin PIN exists yet)
   const [setupPin, setSetupPin] = useState("");
@@ -59,6 +62,22 @@ export function AdminPinGate({ restaurantId, pathname }: AdminPinGateProps) {
 
   useEffect(() => {
     if (!restaurantId) return;
+
+    const supportRestId =
+      typeof window !== "undefined" ? localStorage.getItem(FOUNDER_SUPPORT_REST_ID_KEY) : null;
+    if (supportRestId && supportRestId === restaurantId) {
+      void supabase.auth
+        .getUser()
+        .then(({ data }) => {
+          if (isFounderEmail(data?.user?.email)) {
+            setFounderBypass(true);
+            setUnlocked(true);
+          }
+        })
+        .catch(() => {});
+    } else {
+      setFounderBypass(false);
+    }
 
     const local = readAdminPinLocal(restaurantId);
     if (local) setConfiguredPin(local);
@@ -104,10 +123,10 @@ export function AdminPinGate({ restaurantId, pathname }: AdminPinGateProps) {
   }, [pathname, restaurantId]);
 
   // Physical keyboard digit input support when lock screen is visible
-  const needsSetup = Boolean(restaurantId && cloudChecked && !configuredPin);
+  const needsSetup = Boolean(!founderBypass && restaurantId && cloudChecked && !configuredPin);
   const isProtected = isAdminPinProtectedPath(pathname);
-  const needsUnlock = Boolean(restaurantId && configuredPin && isProtected && !unlocked);
-  const waitingCloudPin = Boolean(restaurantId && !cloudChecked && !configuredPin && isProtected && !unlocked);
+  const needsUnlock = Boolean(!founderBypass && restaurantId && configuredPin && isProtected && !unlocked);
+  const waitingCloudPin = Boolean(!founderBypass && restaurantId && !cloudChecked && !configuredPin && isProtected && !unlocked);
 
   const tryVerifyPin = async (candidate: string) => {
     if (candidate.length !== 4 || !restaurantId) return;

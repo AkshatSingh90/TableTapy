@@ -1,3 +1,11 @@
+import {
+  GeoFenceActionMode,
+  GeoFenceRadiusMeters,
+  normalizeGeoActionMode,
+  normalizeGeoRadiusMeters,
+  sanitizeCoordinate,
+} from './venueGeolocation';
+
 export interface TaxSettings {
   gstType: "REGULAR" | "COMPOSITION" | "CUSTOM";
   pricingType: "EXCLUSIVE" | "INCLUSIVE";
@@ -53,6 +61,12 @@ export interface RestaurantConfig {
   shiftBlindClose?: boolean;
   shiftDefaultFloat?: number;
   upiId?: string;
+  geoFenceEnabled?: boolean;
+  geoFenceLat?: number | null;
+  geoFenceLng?: number | null;
+  geoFenceRadiusMeters?: GeoFenceRadiusMeters;
+  geoFenceAction?: GeoFenceActionMode;
+  geoFenceAddress?: string;
 }
 
 export const DEFAULT_RESTAURANT_CONFIG: RestaurantConfig = {
@@ -76,7 +90,26 @@ export const DEFAULT_RESTAURANT_CONFIG: RestaurantConfig = {
   shiftBlindClose: true,
   shiftDefaultFloat: 1500,
   upiId: "",
+  geoFenceEnabled: false,
+  geoFenceLat: null,
+  geoFenceLng: null,
+  geoFenceRadiusMeters: 80,
+  geoFenceAction: 'SMART_CONFIRM',
+  geoFenceAddress: "",
 };
+
+function extractGeoConfigFields(raw?: any) {
+  const lat = sanitizeCoordinate(raw?.geoFenceLat, 'lat');
+  const lng = sanitizeCoordinate(raw?.geoFenceLng, 'lng');
+  return {
+    geoFenceEnabled: Boolean(raw?.geoFenceEnabled),
+    geoFenceLat: lat,
+    geoFenceLng: lng,
+    geoFenceRadiusMeters: normalizeGeoRadiusMeters(raw?.geoFenceRadiusMeters),
+    geoFenceAction: normalizeGeoActionMode(raw?.geoFenceAction),
+    geoFenceAddress: typeof raw?.geoFenceAddress === 'string' ? raw.geoFenceAddress.trim() : '',
+  };
+}
 
 export function parseConfigFromRestaurant(restaurantRecord?: any): RestaurantConfig {
   if (restaurantRecord && restaurantRecord.bg_image) {
@@ -112,7 +145,8 @@ export function parseConfigFromRestaurant(restaurantRecord?: any): RestaurantCon
           shiftRequireOpen: Boolean(parsed.shiftRequireOpen),
           shiftBlindClose: parsed.shiftBlindClose !== false,
           shiftDefaultFloat: typeof parsed.shiftDefaultFloat === 'number' && parsed.shiftDefaultFloat >= 0 ? parsed.shiftDefaultFloat : 1500,
-          upiId: resolvedUpi
+          upiId: resolvedUpi,
+          ...extractGeoConfigFields(parsed),
         };
       }
     } catch {}
@@ -145,7 +179,8 @@ export function getStoredRestaurantConfig(restaurantId?: string): RestaurantConf
         shiftRequireOpen: Boolean(parsed.shiftRequireOpen),
         shiftBlindClose: parsed.shiftBlindClose !== false,
         shiftDefaultFloat: typeof parsed.shiftDefaultFloat === 'number' && parsed.shiftDefaultFloat >= 0 ? parsed.shiftDefaultFloat : 1500,
-        taxSettings: { ...DEFAULT_TAX_SETTINGS, ...(parsed.taxSettings || {}) }
+        taxSettings: { ...DEFAULT_TAX_SETTINGS, ...(parsed.taxSettings || {}) },
+        ...extractGeoConfigFields(parsed),
       };
     }
   } catch {}
@@ -171,6 +206,7 @@ export function getStoredRestaurantConfig(restaurantId?: string): RestaurantConf
   const defaultPosRaw = localStorage.getItem(`tabletapy_default_pos_mode_${restaurantId}`) || localStorage.getItem('tabletapy_default_pos_mode_default') || 'DINE_IN';
 
   return {
+    ...DEFAULT_RESTAURANT_CONFIG,
     taxSettings: taxes,
     qrOrderMode: qrMode === 'OPEN_STAFF_APPROVAL' ? 'OPEN_STAFF_APPROVAL' : 'PIN_DIRECT_FIRE',
     qrApprovalScope: qrApprovalScopeRaw === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY',
@@ -211,6 +247,7 @@ export function saveRestaurantConfig(config: RestaurantConfig, restaurantId?: st
       takeawayBagPrice: bagPrice,
       takeawayBoxPrice: boxPrice,
       defaultPosMode: config.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
+      ...extractGeoConfigFields(config),
     };
     const serialized = JSON.stringify(normalizedConfig);
     if (restaurantId) {
@@ -550,10 +587,8 @@ export function calculateMixedBillTaxes(params: {
     } else if (isInclusive) {
       const base = bucket.gross / (1 + bucket.gstRate / 100);
       const itemTax = bucket.gross - base;
-      const scTax = scShare * (bucket.gstRate / 100);
-      const totalSlabTax = itemTax + scTax;
-      cgst = Math.round((totalSlabTax / 2) * 100) / 100;
-      sgst = Math.round((totalSlabTax / 2) * 100) / 100;
+      cgst = Math.round((itemTax / 2) * 100) / 100;
+      sgst = Math.round((itemTax / 2) * 100) / 100;
       slabTaxable = base + scShare;
     } else {
       slabTaxable = bucket.gross + scShare;
@@ -584,7 +619,7 @@ export function calculateMixedBillTaxes(params: {
   const totalGst = Math.round((totalCgst + totalSgst) * 100) / 100;
 
   const exactTotal = isInclusive
-    ? netFoodSubtotal + alcoholSubtotal + serviceChargeAmount + (serviceChargeAmount > 0 && defaultCombinedRate > 0 ? Math.round((serviceChargeAmount * (defaultCombinedRate / 100)) * 100) / 100 : 0) + alcoholVatAmount + packagingAmount
+    ? netFoodSubtotal + alcoholSubtotal + serviceChargeAmount + alcoholVatAmount + packagingAmount
     : totalTaxable + alcoholSubtotal + totalGst + alcoholVatAmount + packagingAmount;
 
   const grandTotal = Math.round(exactTotal);

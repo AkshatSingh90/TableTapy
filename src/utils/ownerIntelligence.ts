@@ -15,6 +15,7 @@ import {
   Gstr1SummaryResult,
 } from "@/utils/gstr1Engine";
 import { extractB2BFromOrder } from "@/utils/gstCompliance";
+import { isFreeRewardCartEntry } from "@/utils/promotionsEngine";
 
 export type TenderKind = "UPI" | "CASH" | "CARD";
 
@@ -35,20 +36,24 @@ export function parseOrderLineItems(
   ord: any,
   menuCategoryMap: Record<string, string> = {}
 ): Array<{ name: string; category: string; qty: number; unitPrice: number; revenue: number }> {
-  return (ord?.items_json || []).map((it: any) => {
-    const name = it?.item?.name || it?.name || "Dish";
-    const qty = Math.max(1, Number(it?.quantity ?? 1));
-    const unitPrice = Number(it?.price ?? it?.basePrice ?? it?.item?.basePrice ?? 0);
-    const category =
-      it?.item?.category || it?.category || menuCategoryMap[name.toLowerCase()] || "Uncategorized";
-    return {
-      name,
-      category,
-      qty,
-      unitPrice,
-      revenue: unitPrice * qty,
-    };
-  });
+  return (ord?.items_json || [])
+    .filter((it: any) => it && !(it?.isVoided || it?.is_voided || it?.voided))
+    .map((it: any) => {
+      const name = it?.item?.name || it?.name || "Dish";
+      const qty = Math.max(1, Number(it?.quantity ?? 1));
+      const unitPrice = isFreeRewardCartEntry(it)
+        ? 0
+        : Number(it?.price ?? it?.basePrice ?? it?.item?.basePrice ?? 0);
+      const category =
+        it?.item?.category || it?.category || menuCategoryMap[name.toLowerCase()] || "Uncategorized";
+      return {
+        name,
+        category,
+        qty,
+        unitPrice,
+        revenue: unitPrice * qty,
+      };
+    });
 }
 
 export function extractB2BInfo(ord: any): { gstin: string; company: string } {
@@ -669,11 +674,15 @@ function resolveOrderTaxAndItems(
   menuMetaMap: Record<string, ItemCatalogMeta> = {}
 ) {
   const takeaway = isTakeawayOrder(o);
-  const itemsList = Array.isArray(o.items_json) ? o.items_json : [];
+  const itemsList = (Array.isArray(o.items_json) ? o.items_json : []).filter(
+    (it: any) => it && !(it?.isVoided || it?.is_voided || it?.voided)
+  );
   const lineItems = itemsList.map((it: any) => {
     const raw = it?.item || it;
     const name = String(raw?.name || it?.name || "Menu Item");
-    const unitPrice = Number(it?.price ?? it?.basePrice ?? raw?.basePrice ?? 0);
+    const unitPrice = isFreeRewardCartEntry(it)
+      ? 0
+      : Number(it?.price ?? it?.basePrice ?? raw?.basePrice ?? 0);
     const count = Math.max(1, Number(it?.quantity ?? 1));
     const catMeta = menuMetaMap[name.toLowerCase().trim()];
     const hsnCode = String(raw?.hsnCode ?? it?.hsnCode ?? catMeta?.hsnCode ?? "996331").trim() || "996331";

@@ -27,7 +27,8 @@ import {
   extractVariantsFromDescription,
 } from "@/utils/menuItemVariants";
 import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
-import { TaxSettings, calculateBillTaxes } from "@/utils/tax";
+import { TaxSettings } from "@/utils/tax";
+import { computeSingleRoundTotal } from "@/utils/paymentHelpers";
 
 export type CaptainCourse = "STARTER" | "MAIN" | "BEVERAGE" | "DESSERT";
 
@@ -195,7 +196,15 @@ export default function CaptainOrderModal({
   const cartStats = useMemo(() => {
     const totalCount = orderCart.reduce((s, e) => s + e.count, 0);
     const subtotal = orderCart.reduce((s, e) => s + e.unitPrice * e.count, 0);
-    const bill = calculateBillTaxes({ subtotal, isDineIn: true, settings: taxSettings });
+    const roundItemsForTax = orderCart.map((e) => ({
+      item: e.item,
+      price: e.unitPrice,
+      quantity: e.count,
+    }));
+    const grandTotal = computeSingleRoundTotal(roundItemsForTax, taxSettings, {
+      menuItems,
+      isDineIn: true,
+    });
     const courseCounts: Record<CaptainCourse, number> = {
       STARTER: 0,
       MAIN: 0,
@@ -212,10 +221,10 @@ export default function CaptainOrderModal({
     return {
       totalCount,
       subtotal,
-      grandTotal: bill.grandTotal,
+      grandTotal,
       activeCourses,
     };
-  }, [orderCart, taxSettings]);
+  }, [orderCart, taxSettings, menuItems]);
 
   if (!isOpen) return null;
 

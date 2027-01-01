@@ -4,7 +4,8 @@ import React, { use, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/utils/supabase/client";
 import { formatInr } from "@/utils/adminConfig";
 import { classifyTender, extractB2BInfo, isTakeawayOrder, parseOrderLineItems } from "@/utils/ownerIntelligence";
-import { calculateBillTaxes, DEFAULT_RESTAURANT_CONFIG, parseConfigFromRestaurant, RestaurantConfig } from "@/utils/tax";
+import { computeTablePayableSummary } from "@/utils/paymentHelpers";
+import { DEFAULT_RESTAURANT_CONFIG, parseConfigFromRestaurant, RestaurantConfig } from "@/utils/tax";
 import {
   Building2,
   Check,
@@ -100,14 +101,13 @@ export default function PublicSmartBillPage({ params }: { params: Promise<{ bill
   const computed = useMemo(() => {
     if (!order) return null;
     const lines = parseOrderLineItems(order);
-    const subtotal = lines.reduce((s, l) => s + l.revenue, 0);
-    const taxCalc = calculateBillTaxes({
-      subtotal,
+    const summary = computeTablePayableSummary([order], restConfig.taxSettings, undefined, {
       isDineIn: !isTakeawayOrder(order),
-      settings: restConfig.taxSettings,
     });
+    const subtotal = summary.subtotal;
+    const taxCalc = summary.billCalc;
     const b2b = extractB2BInfo(order);
-    return { lines, subtotal, taxCalc, b2b };
+    return { lines, subtotal, discountAmount: summary.discountAmount, taxCalc, grandTotal: summary.grandTotal, b2b };
   }, [order, restConfig]);
 
   const handleSaveB2B = async (e: React.FormEvent) => {
@@ -200,7 +200,7 @@ export default function PublicSmartBillPage({ params }: { params: Promise<{ bill
     );
   }
 
-  const grandTotal = Number(order.total || computed.taxCalc.grandTotal || 0);
+  const grandTotal = computed.lines.length > 0 ? computed.grandTotal : Number(order.total || computed.taxCalc.grandTotal || 0);
   const perPerson = splitCount > 1 ? grandTotal / splitCount : grandTotal;
 
   return (

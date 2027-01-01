@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
 import { Space_Grotesk } from "next/font/google";
 import { Check, MonitorDown } from "lucide-react";
 import { FounderDemoDialog } from "@/components/home/FounderDemoDialog";
@@ -163,7 +164,7 @@ export default function MarketingHomepage() {
       <footer className="bg-white px-4 py-7 sm:px-6">
         <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 text-center text-xs text-slate-500 sm:flex-row sm:text-left">
           <p>TableTapy · FlowTalk Enterprise</p>
-          <div className="flex gap-5"><Link href="/terms" className="hover:text-zinc-900">Terms</Link><Link href="/privacy" className="hover:text-zinc-900">Privacy</Link><Link href="/login" className="hover:text-zinc-900">Sign in</Link></div>
+          <div className="flex flex-wrap items-center justify-center gap-5"><a href={`mailto:${TABLETAPY_SUPPORT_EMAIL}`} className="hover:text-zinc-900">{TABLETAPY_SUPPORT_EMAIL}</a><Link href="/terms" className="hover:text-zinc-900">Terms</Link><Link href="/privacy" className="hover:text-zinc-900">Privacy</Link><Link href="/login" className="hover:text-zinc-900">Sign in</Link></div>
         </div>
       </footer>
     </main>

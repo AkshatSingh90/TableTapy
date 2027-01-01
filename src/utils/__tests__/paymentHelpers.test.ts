@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  allocateGrandTotalAcrossOrders,
   buildUpiLinks,
   classifyOrderTenderBreakdown,
+  computeSingleRoundTotal,
   computeTablePayableSummary,
+  extractCoinsRedeemedFromNotes,
   extractDiscountFromNotes,
   extractGuestUtrFromNotes,
   resolveMerchantUpiId,
   upsertDiscountTag,
   upsertGuestUtrTag,
 } from "@/utils/paymentHelpers";
+import { DEFAULT_PROMOTIONS_CONFIG, hasFreeRewardInOrders, isFreeRewardCartEntry } from "@/utils/promotionsEngine";
 import { extractUserNote } from "@/utils/orderSession";
 import { DEFAULT_TAX_SETTINGS } from "@/utils/tax";
 
@@ -128,6 +132,83 @@ describe("Payment Helpers, UPI Links & Tender Classification", () => {
     expect(summary.subtotal).toBe(600);
     expect(summary.discountAmount).toBe(100);
     expect(summary.grandTotal).toBe(525);
+  });
+
+  it("produces identical table payable summary across multi-round promos, boosters, voided items, and mixed GST", () => {
+    const promoCfg = {
+      ...DEFAULT_PROMOTIONS_CONFIG,
+      cartBoosterEnabled: true,
+      cartBoosterType: "FLAT_OFF" as const,
+      cartBoosterMinSpend: 1000,
+      cartBoosterDiscount: 100,
+      couponsEnabled: true,
+      coupons: [
+        {
+          id: "c1",
+          code: "SAVE100",
+          discountType: "FLAT" as const,
+          discountValue: 100,
+          minSpend: 500,
+          maxDiscount: 0,
+          maxUses: 0,
+          active: true,
+        },
+      ],
+    };
+
+    const menuItems = [
+      { id: "m1", name: "Pasta", description: "" },
+      { id: "m2", name: "Sparkling Water", description: "[META_B64:" + Buffer.from(JSON.stringify({ gstRate: 18, hsnCode: "220210" })).toString("base64") + "]" },
+    ];
+
+    const multiRoundOrders = [
+      {
+        id: "r1",
+        status: "SERVED",
+        total: 800,
+        note: "[PROMO:SAVE100:-₹100] [BOOSTER:FLAT:-₹100]",
+        items_json: [
+          { item: { id: "m1", name: "Pasta", basePrice: 800 }, price: 800, quantity: 1 },
+          { item: { id: "m9", name: "Voided Soup", basePrice: 200 }, price: 200, quantity: 1, isVoided: true },
+        ],
+      },
+      {
+        id: "r2",
+        status: "PREPARING",
+        total: 236,
+        // Duplicated promo & booster tag from a second round must NOT double-discount
+        note: "[PROMO:SAVE100:-₹100] [BOOSTER:FLAT:-₹100] [FREE_REWARD:Brownie]",
+        items_json: [
+          { item: { id: "m2", name: "Sparkling Water", basePrice: 200 }, price: 200, quantity: 1 },
+          { item: { id: "free_reward_brownie", name: "Brownie (Free Reward)", basePrice: 250, isFreeReward: true }, price: 250, quantity: 1, isFreeReward: true },
+        ],
+      },
+    ];
+
+    const summary = computeTablePayableSummary(multiRoundOrders, DEFAULT_TAX_SETTINGS, undefined, {
+      promotionsConfig: promoCfg,
+      menuItems,
+      isDineIn: true,
+    });
+
+    // Free reward forced to 0, voided item excluded -> subtotal = 800 + 200 = 1000
+    // Deduplicated SAVE100 (100) + 1x Flat Booster (100) = 200 discount -> net = 800
+    expect(summary.subtotal).toBe(1000);
+    expect(summary.promoDiscount).toBe(100);
+    expect(summary.boosterDiscount).toBe(100);
+    expect(summary.discountAmount).toBe(200);
+    expect(hasFreeRewardInOrders(multiRoundOrders)).toBe(true);
+    expect(isFreeRewardCartEntry(multiRoundOrders[1].items_json[1])).toBe(true);
+
+    // Proportional allocation keeps multi-round order totals summing exactly to settled grandTotal
+    const allocated = allocateGrandTotalAcrossOrders(multiRoundOrders, summary.grandTotal);
+    expect(allocated.reduce((s, a) => s + a.nextTotal, 0)).toBe(summary.grandTotal);
+    expect(allocated.every((a) => a.nextTotal >= 0)).toBe(true);
+
+    // Single round helper excludes voided items and forces free reward items to ₹0
+    const singleRound = computeSingleRoundTotal(multiRoundOrders[1].items_json, DEFAULT_TAX_SETTINGS, { menuItems });
+    expect(singleRound).toBe(236);
+    expect(extractCoinsRedeemedFromNotes([{ note: "[CoinsRedeemed:40]" }, { status: "CANCELLED", note: "[CoinsRedeemed:99]" }])).toBe(40);
   });
 
   it("classifies NC, COUNTER, PAY_LATER+UPI, and SPLIT tenders without misattribution", () => {

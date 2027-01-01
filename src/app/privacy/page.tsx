@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
 import { ArrowLeft, Lock, ShieldCheck, Database, Key } from "lucide-react";
 
 export const metadata = {
@@ -148,7 +149,15 @@ export default function PrivacyPage() {
               <p className="text-zinc-200 font-semibold font-sans text-sm">FlowTalk Enterprise — Data Privacy Group</p>
               <p>MSME Registration: Govt. of India</p>
               <p>Product: TableTapy Restaurant Suite</p>
-              <p>Email: privacy@flowtalk.in / privacy@tabletapy.com</p>
+              <p>
+                Email:{" "}
+                <a
+                  href={`mailto:${TABLETAPY_SUPPORT_EMAIL}`}
+                  className="text-zinc-200 underline underline-offset-4 hover:text-white"
+                >
+                  {TABLETAPY_SUPPORT_EMAIL}
+                </a>
+              </p>
             </div>
           </section>
 

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
 import { ArrowLeft, ShieldCheck, FileText, ChevronRight } from "lucide-react";
 
 export const metadata = {
@@ -149,7 +150,15 @@ export default function TermsPage() {
               <p className="text-zinc-200 font-semibold font-sans text-sm">FlowTalk Enterprise</p>
               <p>Entity: Registered MSME (Micro Enterprise), Govt. of India</p>
               <p>Product: TableTapy Restaurant OS</p>
-              <p>Email: legal@flowtalk.in / support@tabletapy.com</p>
+              <p>
+                Email:{" "}
+                <a
+                  href={`mailto:${TABLETAPY_SUPPORT_EMAIL}`}
+                  className="text-zinc-200 underline underline-offset-4 hover:text-white"
+                >
+                  {TABLETAPY_SUPPORT_EMAIL}
+                </a>
+              </p>
             </div>
           </section>
 

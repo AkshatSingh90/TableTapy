@@ -5,9 +5,10 @@ import {
   Search, Clock, CheckCircle2, ChefHat, Printer,
   RotateCcw, Volume2, VolumeX, Loader2, Receipt,
   ShoppingBag, X, IndianRupee, Trash2, Percent, Tag, UserCheck, AlertTriangle, Edit3,
-  Minus, Plus, GlassWater, Smartphone, AlertOctagon, Octagon, Flame, ShieldAlert
+  Minus, Plus, GlassWater, Smartphone, AlertOctagon, Octagon, Flame, ShieldAlert, MapPin
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
+import { formatGeoBadgeForStaff } from "@/utils/venueGeolocation";
 import { printThermalChit } from "@/lib/thermalPrinterBridge";
 import {
   playNewOrderChime,
@@ -20,9 +21,20 @@ import { LocalSqliteStore, generateUUID } from "@/lib/localSqliteStore";
 import { OfflineSyncEngine } from "@/lib/offlineSyncEngine";
 import { SyncBus } from "@/utils/syncBus";
 import { logOrderAuditEvent } from "@/utils/auditLogger";
-import { getStoredRestaurantConfig, calculateBillTaxes } from "@/utils/tax";
+import {
+  getStoredRestaurantConfig,
+  parseConfigFromRestaurant,
+  RestaurantConfig,
+  DEFAULT_RESTAURANT_CONFIG,
+} from "@/utils/tax";
+import {
+  PromotionsConfig,
+  DEFAULT_PROMOTIONS_CONFIG,
+  parsePromotionsFromBgImage,
+  isFreeRewardCartEntry,
+} from "@/utils/promotionsEngine";
 import { extractB2BFromOrder } from "@/utils/gstCompliance";
-import { computeTablePayableSummary, extractGuestUtrFromNotes, upsertDiscountTag } from "@/utils/paymentHelpers";
+import { allocateGrandTotalAcrossOrders, computeTablePayableSummary, extractGuestUtrFromNotes, upsertDiscountTag } from "@/utils/paymentHelpers";
 import { fetchAllSettledOrders, persistImmutableInvoice } from "@/utils/invoiceLedger";
 
 interface OrderItem {
@@ -310,7 +322,7 @@ interface CustomerVisitStats {
 
 /* ─── Bill Modal ─────────────────────────────────────────── */
 function BillModal({
-  session, restaurantName, onSettle, onClose, settling, onUpdateQuantity, onAddWater, customerStats, modalMode = 'view', onFireKot, menuCatalog = [], onAddMenuItem, onUpdateItemNote
+  session, restaurantName, onSettle, onClose, settling, onUpdateQuantity, onAddWater, customerStats, modalMode = 'view', onFireKot, menuCatalog = [], onAddMenuItem, onUpdateItemNote, restaurantConfig, promotionsConfig
 }: {
   session: TableSession;
   restaurantName: string;
@@ -325,9 +337,19 @@ function BillModal({
   menuCatalog?: any[];
   onAddMenuItem?: (session: TableSession, item: any) => Promise<void>;
   onUpdateItemNote?: (roundId: string, itemName: string, note: string) => Promise<void>;
+  restaurantConfig?: RestaurantConfig;
+  promotionsConfig?: PromotionsConfig;
 }) {
   const [discountPercent, setDiscountPercent] = useState<number>(0);
-  const [customDiscountRupees, setCustomDiscountRupees] = useState<string>("");
+  const [customDiscountRupees, setCustomDiscountRupees] = useState<string>(() => {
+    const initialDisc = computeTablePayableSummary(
+      session.rounds,
+      restaurantConfig?.taxSettings,
+      undefined,
+      { promotionsConfig, menuItems: menuCatalog, isDineIn: true }
+    ).discountAmount;
+    return initialDisc > 0 ? String(initialDisc) : "";
+  });
   const [itemActionLoading, setItemActionLoading] = useState<string | null>(null);
   const [waterLoading, setWaterLoading] = useState<string | null>(null);
   const [dishSearchQuery, setDishSearchQuery] = useState("");
@@ -390,30 +412,38 @@ function BillModal({
   const unfiredRounds = session.rounds.filter(r => r.status === 'NEW');
   const hasUnfiredRounds = unfiredRounds.length > 0;
 
-  // Calculate live subtotal based on current session rounds
-  const subtotal = session.rounds.reduce((sum, r) => {
-    const grouped = getGroupedItems(r.items_json);
-    return sum + grouped.reduce((s, e) => s + (e.price || 0) * e.count, 0);
-  }, 0);
+  const restIdForTax = session.rounds[0]?.restaurant_id || undefined;
+  const storedOrdersRestConfig = restaurantConfig || getStoredRestaurantConfig(restIdForTax);
+  const baseOrdersPayable = computeTablePayableSummary(
+    session.rounds,
+    storedOrdersRestConfig.taxSettings,
+    0,
+    { promotionsConfig, menuItems: menuCatalog, isDineIn: true }
+  );
 
-  // Compute discount
-  let computedDiscount = 0;
+  // Calculate live food subtotal across current session rounds (excluding voided items & free rewards)
+  const subtotal = baseOrdersPayable.subtotal;
+
+  // Compute discount (staff input overrides auto promo/booster cleanly without double counting)
+  let overrideDiscForModal: number | undefined = undefined;
   if (customDiscountRupees.trim() !== "") {
-    computedDiscount = Math.min(subtotal, Math.max(0, Number(customDiscountRupees) || 0));
+    overrideDiscForModal = Math.min(subtotal, Math.max(0, Number(customDiscountRupees) || 0));
   } else if (discountPercent > 0) {
-    computedDiscount = Math.round((subtotal * discountPercent) / 100);
+    overrideDiscForModal = Math.round((subtotal * discountPercent) / 100);
+  } else {
+    overrideDiscForModal = 0;
   }
 
-  const restIdForTax = session.rounds[0]?.restaurant_id || undefined;
-  const storedOrdersRestConfig = getStoredRestaurantConfig(restIdForTax);
-  const billTaxCalc = calculateBillTaxes({
-    subtotal,
-    discountAmount: computedDiscount,
-    isDineIn: true,
-    settings: storedOrdersRestConfig.taxSettings,
-  });
+  const finalOrdersPayable = computeTablePayableSummary(
+    session.rounds,
+    storedOrdersRestConfig.taxSettings,
+    overrideDiscForModal,
+    { promotionsConfig, menuItems: menuCatalog, isDineIn: true }
+  );
+  const computedDiscount = finalOrdersPayable.discountAmount;
+  const billTaxCalc = finalOrdersPayable.billCalc;
   const gst = billTaxCalc.totalGst;
-  const finalGrandTotal = billTaxCalc.grandTotal;
+  const finalGrandTotal = finalOrdersPayable.grandTotal;
   const billSessionB2b = session.rounds
     .map((r) => extractB2BFromOrder(r))
     .find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
@@ -627,11 +657,12 @@ function BillModal({
           {session.rounds.map((round, rIdx) => {
             const grouped = getGroupedItems(round.items_json);
             const roundTotal = grouped.reduce((s, e) => s + (e.price || 0) * e.count, 0);
+            const geoBadge = formatGeoBadgeForStaff(round.note);
 
             return (
               <div key={round.id} className="p-3.5 rounded-2xl bg-white border border-zinc-200">
-                <div className="flex items-center justify-between mb-2.5 pb-2 border-b border-zinc-100">
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2 mb-2.5 pb-2 border-b border-zinc-100 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-[11.5px] font-bold text-zinc-700 uppercase tracking-wide">
                       Round {rIdx + 1}
                     </span>
@@ -644,6 +675,21 @@ function BillModal({
                     }`}>
                       {round.status === 'PREPARING' ? 'Cooking' : round.status === 'SERVED' ? 'Plated' : 'Not Sent to Kitchen'}
                     </span>
+                    {geoBadge && (
+                      <span
+                        title={geoBadge.detailText}
+                        className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
+                          geoBadge.tone === 'rose'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : geoBadge.tone === 'amber'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        }`}
+                      >
+                        <MapPin size={10} />
+                        <span>{geoBadge.shortLabel}</span>
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     {round.status === 'NEW' && onFireKot && (
@@ -1258,17 +1304,20 @@ function BillModal({
 function getGroupedItems(items: OrderItem[]) {
   const map = new Map<string, { item: any; count: number; price: number; notes?: string }>();
   (items || []).forEach(entry => {
+    if ((entry as any)?.isVoided || (entry as any)?.is_voided || (entry as any)?.voided) return;
     const name = entry?.item?.name || 'Dish Item';
-    const existing = map.get(name);
+    const unitPrice = isFreeRewardCartEntry(entry) ? 0 : (entry.price || entry.item?.basePrice || 0);
+    const key = `${name}::${unitPrice}`;
+    const existing = map.get(key);
     if (existing) { 
       existing.count += (entry.quantity || 1); 
       if (entry.notes && !existing.notes) existing.notes = entry.notes;
     }
     else { 
-      map.set(name, { 
+      map.set(key, { 
         item: entry.item, 
         count: entry.quantity || 1, 
-        price: entry.price || entry.item?.basePrice || 0,
+        price: unitPrice,
         notes: entry.notes 
       }); 
     }
@@ -1591,6 +1640,14 @@ export default function LiveOrdersPage() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [menuCatalog, setMenuCatalog] = useState<any[]>([]);
+  const [liveRestConfig, setLiveRestConfig] = useState<RestaurantConfig>(DEFAULT_RESTAURANT_CONFIG);
+  const liveRestConfigRef = React.useRef<RestaurantConfig>(liveRestConfig);
+  liveRestConfigRef.current = liveRestConfig;
+  const [livePromotionsConfig, setLivePromotionsConfig] = useState<PromotionsConfig>(DEFAULT_PROMOTIONS_CONFIG);
+  const livePromotionsConfigRef = React.useRef<PromotionsConfig>(livePromotionsConfig);
+  livePromotionsConfigRef.current = livePromotionsConfig;
+  const menuCatalogRef = React.useRef<any[]>(menuCatalog);
+  menuCatalogRef.current = menuCatalog;
   const [upiAlert, setUpiAlert] = useState<{ tableNo: string; amount: number; orderId?: string; utrLast4?: string } | null>(null);
 
   // Modals & In-App Popups (replacing browser alerts & confirms)
@@ -1631,8 +1688,13 @@ export default function LiveOrdersPage() {
           }
         } catch {}
 
-        const { data: ri } = await supabase.from('restaurants').select('name').eq('id', restId).maybeSingle();
-        if (ri?.name) setRestaurantName(ri.name);
+        setLiveRestConfig(getStoredRestaurantConfig(restId));
+        const { data: ri } = await supabase.from('restaurants').select('name, bg_image, upi_id, upi_vpa').eq('id', restId).maybeSingle();
+        if (ri) {
+          if (ri.name) setRestaurantName(ri.name);
+          setLiveRestConfig(parseConfigFromRestaurant(ri));
+          setLivePromotionsConfig(parsePromotionsFromBgImage(ri.bg_image));
+        }
 
         try {
           const data = await fetchAllSettledOrders(supabase, restId, 1000);
@@ -1645,11 +1707,11 @@ export default function LiveOrdersPage() {
           console.warn("[Orders] Cloud fetch deferred, running from local SQLite:", fetchErr);
         }
 
-        // Fetch menu catalog for quick add in BillModal / POS
+        // Fetch menu catalog for quick add & mixed-GST lookup in BillModal / POS
         try {
           const { data: menuData } = await supabase
             .from('menu_items_v2')
-            .select('id, name, base_price, category, is_veg')
+            .select('id, name, base_price, category, is_veg, description')
             .eq('restaurant_id', restId)
             .eq('is_available', true)
             .order('name');
@@ -1691,7 +1753,9 @@ export default function LiveOrdersPage() {
                 const resolvedOrders = tableSessionOrders.length > 0 ? tableSessionOrders : [o];
                 const upiPayable = computeTablePayableSummary(
                   resolvedOrders,
-                  getStoredRestaurantConfig(restIdLocal || restId).taxSettings
+                  liveRestConfigRef.current.taxSettings,
+                  undefined,
+                  { promotionsConfig: livePromotionsConfigRef.current, menuItems: menuCatalogRef.current, isDineIn: true }
                 );
                 const guestUtr = extractGuestUtrFromNotes(resolvedOrders);
                 setUpiAlert({
@@ -2437,7 +2501,13 @@ export default function LiveOrdersPage() {
 
     setActionLoadingId(`table_${session.table_no}`);
     const ids = session.rounds.map(r => r.id);
-    const finalPaid = Math.max(0, session.totalBill - discountAmount);
+    const settlePayable = computeTablePayableSummary(
+      session.rounds,
+      liveRestConfig.taxSettings,
+      discountAmount,
+      { promotionsConfig: livePromotionsConfig, menuItems: menuCatalog, isDineIn: true }
+    );
+    const finalPaid = settlePayable.grandTotal;
     
     // 1. Instant 0ms Local SQLite update & invoice generation
     if (restaurantId) {
@@ -2479,11 +2549,22 @@ export default function LiveOrdersPage() {
       if (validIds.length > 0) {
         await supabase.from('orders').update({ status: 'COMPLETED', payment_status: 'PAID' }).in('id', validIds);
 
-        if (discountAmount > 0 && session.rounds[0]?.id) {
-          const leadRound = session.rounds[0];
-          const nextNote = upsertDiscountTag(leadRound.note, discountAmount);
-          const nextTotal = Math.max(0, Number(leadRound.total || 0) - discountAmount);
-          await supabase.from('orders').update({ note: nextNote, total: nextTotal }).eq('id', leadRound.id);
+        const validRounds = session.rounds.filter((r) => Boolean(r.id));
+        const allocated = allocateGrandTotalAcrossOrders(validRounds, finalPaid);
+        const allocatedMap = new Map(allocated.map((a) => [a.id, a.nextTotal]));
+        if (validRounds[0]?.id) {
+          const leadRound = validRounds[0];
+          const nextNote = discountAmount > 0 ? upsertDiscountTag(leadRound.note, discountAmount) : leadRound.note;
+          const leadAllocatedTotal = allocatedMap.get(leadRound.id) ?? Number(leadRound.total || 0);
+          if (discountAmount > 0 || Math.abs(leadAllocatedTotal - Number(leadRound.total || 0)) >= 1) {
+            await supabase.from('orders').update({ note: nextNote, total: leadAllocatedTotal }).eq('id', leadRound.id);
+          }
+          for (const sib of validRounds.slice(1)) {
+            const sibNext = allocatedMap.get(sib.id);
+            if (sibNext !== undefined && Math.abs(sibNext - Number(sib.total || 0)) >= 1) {
+              await supabase.from('orders').update({ total: sibNext }).eq('id', sib.id);
+            }
+          }
         }
 
         if (restaurantId) {
@@ -2501,7 +2582,7 @@ export default function LiveOrdersPage() {
             paymentMethod: "COUNTER",
             items: settledItems,
             discountAmount,
-            settings: getStoredRestaurantConfig(restaurantId).taxSettings,
+            settings: liveRestConfig.taxSettings,
           });
         }
       }
@@ -2601,18 +2682,18 @@ export default function LiveOrdersPage() {
           });
         });
       });
-      const restCfg = getStoredRestaurantConfig(restaurantId || undefined);
-      const autoCalc = calculateBillTaxes({
-        subtotal: session.totalBill,
+      const autoPayable = computeTablePayableSummary(
+        session.rounds,
+        liveRestConfig.taxSettings,
         discountAmount,
-        isDineIn: true,
-        settings: restCfg.taxSettings,
-      });
+        { promotionsConfig: livePromotionsConfig, menuItems: menuCatalog, isDineIn: true }
+      );
+      const autoCalc = autoPayable.billCalc;
       const autoB2b = session.rounds.map((r) => extractB2BFromOrder(r)).find((b) => Boolean(b.gstin));
       printThermalChit({
         restaurantName: (typeof window !== 'undefined' ? localStorage.getItem('tabletapy_restaurant_name') : null) || 'TableTapy',
-        gstin: restCfg.taxSettings.gstin,
-        fssai: restCfg.taxSettings.fssai,
+        gstin: liveRestConfig.taxSettings.gstin,
+        fssai: liveRestConfig.taxSettings.fssai,
         sacCode: '996331',
         title: autoCalc.isComposition ? 'BILL OF SUPPLY' : undefined,
         type: 'BILL',
@@ -2623,7 +2704,7 @@ export default function LiveOrdersPage() {
         b2bCompany: autoB2b?.company || undefined,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         items: billItems,
-        subtotal: session.totalBill,
+        subtotal: autoPayable.subtotal,
         discount: discountAmount > 0 ? discountAmount : undefined,
         serviceCharge: autoCalc.serviceChargeAmount > 0 ? autoCalc.serviceChargeAmount : undefined,
         taxableValue: autoCalc.taxableAmount,
@@ -2637,7 +2718,7 @@ export default function LiveOrdersPage() {
         isInclusive: autoCalc.isInclusive,
         grandTotal: finalPaid,
         paymentMode: 'PAID',
-        footerMessage: restCfg.taxSettings.receiptFooter || 'Thank you! Visit again.'
+        footerMessage: liveRestConfig.taxSettings.receiptFooter || 'Thank you! Visit again.'
       }).catch(err => console.warn('[Orders] Auto Bill print failed:', err));
     }
 
@@ -2715,7 +2796,12 @@ export default function LiveOrdersPage() {
           ? newRounds.reduce((min, r) => new Date(r.created_at) < new Date(min) ? r.created_at : min, newRounds[0].created_at)
           : undefined;
 
-        const totalBill = sortedActive.reduce((s, r) => s + (Number(r.total) || 0), 0);
+        const totalBill = computeTablePayableSummary(
+          sortedActive,
+          liveRestConfig.taxSettings,
+          undefined,
+          { promotionsConfig: livePromotionsConfig, menuItems: menuCatalog, isDineIn: true }
+        ).grandTotal;
         const latestGuestName = sortedActive.slice().reverse().find(r => r.customer_name)?.customer_name;
         const latestGuestPhone = sortedActive.slice().reverse().find(r => r.customer_phone)?.customer_phone;
 
@@ -2744,7 +2830,12 @@ export default function LiveOrdersPage() {
       if (paidOrders.length > 0) {
         const settledBatches = groupOrdersIntoSessions(paidOrders);
         settledBatches.forEach(batch => {
-          const totalBill = batch.reduce((s, r) => s + (Number(r.total) || 0), 0);
+          const totalBill = computeTablePayableSummary(
+            batch,
+            liveRestConfig.taxSettings,
+            undefined,
+            { promotionsConfig: livePromotionsConfig, menuItems: menuCatalog, isDineIn: true }
+          ).grandTotal;
           const guestName = batch.slice().reverse().find(r => r.customer_name)?.customer_name;
           const guestPhone = batch.slice().reverse().find(r => r.customer_phone)?.customer_phone;
 
@@ -2780,7 +2871,7 @@ export default function LiveOrdersPage() {
       if (a.sessionStatus === 'SETTLED' && b.sessionStatus === 'ACTIVE') return 1;
       return new Date(b.latest_order_at).getTime() - new Date(a.latest_order_at).getTime();
     });
-  }, [orders]);
+  }, [orders, liveRestConfig, livePromotionsConfig, menuCatalog]);
 
   const filteredSessions = tableGroups.filter(s => {
     if (activeTab === 'ACTIVE' && s.sessionStatus !== 'ACTIVE') return false;
@@ -3016,6 +3107,8 @@ export default function LiveOrdersPage() {
             customerStats={customerStats}
             onFireKot={(round, roundIndex) => setKotModal({ round, roundIndex, session: billModal.session })}
             menuCatalog={menuCatalog}
+            restaurantConfig={liveRestConfig}
+            promotionsConfig={livePromotionsConfig}
             onAddMenuItem={handleAddMenuItemToSession}
             onUpdateItemNote={handleUpdateItemNote}
           />

@@ -39,9 +39,11 @@ import {
 import { createClient } from "@/utils/supabase/client";
 import { isDarkColor } from "@/utils/colorExtractor";
 import { extractSessionId } from "@/utils/orderSession";
-import { TaxSettings, DEFAULT_TAX_SETTINGS, calculateBillTaxes } from "@/utils/tax";
+import { TaxSettings, DEFAULT_TAX_SETTINGS } from "@/utils/tax";
 import {
   buildUpiLinks,
+  computeTablePayableSummary,
+  extractCoinsRedeemedFromNotes,
   resolveMerchantUpiId,
   upsertDiscountTag,
   upsertGuestUtrTag,
@@ -50,6 +52,7 @@ import {
   sanitizePromotionsConfig,
   evaluateCoinsEarned,
   extractPromoTagFromNote,
+  isFreeRewardCartEntry,
   resolveBeforeBillShowcaseItems,
   ResolvedBeforeBillItem,
   BeforeBillIconKey,
@@ -209,39 +212,51 @@ export function DigitalBillModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showDetailedReceipt, setShowDetailedReceipt] = useState(false);
 
-  // Group items by name for an individual order
+  // Group items by name for an individual order (skipping voided items)
   const getGroupedItems = (items: OrderItem[]) => {
     const map = new Map<string, { name: string; count: number; price: number }>();
     (items || []).forEach(entry => {
+      if ((entry as any)?.isVoided || (entry as any)?.is_voided || (entry as any)?.voided) return;
       const name = entry?.item?.name || 'Dish Item';
-      const existing = map.get(name);
+      const unitPrice = isFreeRewardCartEntry(entry) ? 0 : (entry.price || entry.item?.basePrice || 0);
+      const mapKey = `${name}::${unitPrice}`;
+      const existing = map.get(mapKey);
       if (existing) {
         existing.count += (entry.quantity || 1);
       } else {
-        map.set(name, {
+        map.set(mapKey, {
           name,
           count: entry.quantity || 1,
-          price: entry.price || entry.item?.basePrice || 0
+          price: unitPrice
         });
       }
     });
     return Array.from(map.values());
   };
 
-  // Flatten all items across all rounds for the final receipt
+  // Non-cancelled active orders in this check
+  const activeOrders = useMemo(
+    () => (orders || []).filter((o) => String(o?.status || "").toUpperCase() !== "CANCELLED"),
+    [orders]
+  );
+
+  // Flatten all items across all active rounds for the final receipt (skipping voided items)
   const getAllGroupedItems = () => {
     const map = new Map<string, { name: string; count: number; price: number }>();
-    orders.forEach(order => {
+    activeOrders.forEach(order => {
       (order.items_json || []).forEach(entry => {
+        if ((entry as any)?.isVoided || (entry as any)?.is_voided || (entry as any)?.voided) return;
         const name = entry?.item?.name || 'Dish Item';
-        const existing = map.get(name);
+        const unitPrice = isFreeRewardCartEntry(entry) ? 0 : (entry.price || entry.item?.basePrice || 0);
+        const mapKey = `${name}::${unitPrice}`;
+        const existing = map.get(mapKey);
         if (existing) {
           existing.count += (entry.quantity || 1);
         } else {
-          map.set(name, {
+          map.set(mapKey, {
             name,
             count: entry.quantity || 1,
-            price: entry.price || entry.item?.basePrice || 0
+            price: unitPrice
           });
         }
       });
@@ -316,15 +331,16 @@ export function DigitalBillModal({
       return;
     }
 
-    // Fallback: If not in localStorage, calculate from paid orders in Supabase
+    // Fallback: If not in localStorage, calculate net balance from paid orders minus already-redeemed coins
     async function loadCoinsFromDb() {
       try {
         const { data: pastOrders } = await supabase
           .from('orders')
-          .select('total, created_at')
+          .select('total, note, items_json, status, created_at')
           .eq('restaurant_id', restaurantId)
           .eq('customer_phone', cleanPhone)
-          .eq('payment_status', 'PAID');
+          .eq('payment_status', 'PAID')
+          .neq('status', 'CANCELLED');
 
         if (pastOrders && pastOrders.length > 0 && promotionsConfig?.milestones) {
           const milestones = [...promotionsConfig.milestones].sort((a: any, b: any) => b.minSpend - a.minSpend);
@@ -334,9 +350,11 @@ export function DigitalBillModal({
             const match = milestones.find((m: any) => ordTotal >= m.minSpend);
             if (match) totalEarned += (match.coinsEarned || 0);
           }
+          const totalRedeemed = extractCoinsRedeemedFromNotes(pastOrders);
+          const netBalance = Math.max(0, totalEarned - totalRedeemed);
           if (isMounted) {
-            setUserCoinsBalance(totalEarned);
-            localStorage.setItem(key, totalEarned.toString());
+            setUserCoinsBalance(netBalance);
+            localStorage.setItem(key, netBalance.toString());
           }
         } else {
           if (isMounted) setUserCoinsBalance(0);
@@ -353,31 +371,27 @@ export function DigitalBillModal({
     };
   }, [cleanPhone, restaurantId, promotionsConfig?.loyaltyEnabled, promotionsConfig?.milestones, supabase]);
 
-  // Subtotal of food items across all active rounds
-  const rawSubtotal = orders.reduce((sum, o) => {
-    const itemsTotal = (o.items_json || []).reduce((acc, curr) => acc + (curr.price || curr.item?.basePrice || 0) * (curr.quantity || 1), 0);
-    return sum + (itemsTotal > 0 ? itemsTotal : Number(o.total) || 0);
-  }, 0);
+  // Dynamic GST & Service Charge Configuration
+  const effectiveTaxSettings: TaxSettings = taxSettings || {
+    ...DEFAULT_TAX_SETTINGS,
+    gstType: (taxRate === 0 ? "COMPOSITION" : "REGULAR") as any,
+    cgstRate: (taxRate || 5) / 2,
+    sgstRate: (taxRate || 5) / 2,
+    serviceChargeEnabled: (serviceChargeRate || 0) > 0,
+    serviceChargeRate: serviceChargeRate || 0,
+    pricingType: "EXCLUSIVE",
+  };
 
-  // Cart Booster / Cart Privilege: APPLIED ON TOTAL TABLE BILL (Flat Off only; Free Dish is already a ₹0 item)
-  const isFreeItemBooster = promoCfg.cartBoosterType === 'FREE_ITEM' && Boolean(promoCfg.cartBoosterFreeItemName);
-  const boosterEligible =
-    promoCfg.cartBoosterEnabled && !isFreeItemBooster && rawSubtotal >= (promoCfg.cartBoosterMinSpend || 1000);
-  const boosterDiscount = boosterEligible ? (promoCfg.cartBoosterDiscount || 100) : 0;
-
-  // Sum any promo code discounts attached on rounds in this dining session
-  const roundPromoInfo = orders.reduce(
-    (acc, o) => {
-      const parsed = extractPromoTagFromNote(o.note);
-      if (parsed) {
-        acc.amount += parsed.discountAmount;
-        if (!acc.code) acc.code = parsed.code;
-      }
-      return acc;
-    },
-    { amount: 0, code: '' }
-  );
-  const roundPromoDiscount = Math.min(rawSubtotal, roundPromoInfo.amount);
+  // Evaluate shared food subtotal, unique promo & booster via canonical payable engine (skipping CANCELLED & voided items)
+  const basePayable = computeTablePayableSummary(activeOrders, effectiveTaxSettings, 0, {
+    promotionsConfig: promoCfg,
+    menuItems,
+    isDineIn: true,
+  });
+  const rawSubtotal = basePayable.subtotal;
+  const boosterDiscount = basePayable.boosterDiscount;
+  const roundPromoDiscount = basePayable.promoDiscount;
+  const roundPromoInfo = { amount: roundPromoDiscount, code: basePayable.promoCode };
 
   // TableTapy Coins Calculation: Respects owner's minOrderToRedeem + maxCoinsPerOrder + coinValueInRupees
   const loyaltyActive = promoCfg.loyaltyEnabled === true;
@@ -394,23 +408,12 @@ export function DigitalBillModal({
   // Total discounts applied on food subtotal
   const totalDiscount = boosterDiscount + roundPromoDiscount + coinsDiscount;
 
-  // Dynamic GST & Service Charge Calculation via central tax engine
-  const effectiveTaxSettings: TaxSettings = taxSettings || {
-    ...DEFAULT_TAX_SETTINGS,
-    gstType: (taxRate === 0 ? "COMPOSITION" : "REGULAR") as any,
-    cgstRate: (taxRate || 5) / 2,
-    sgstRate: (taxRate || 5) / 2,
-    serviceChargeEnabled: (serviceChargeRate || 0) > 0,
-    serviceChargeRate: serviceChargeRate || 0,
-    pricingType: "EXCLUSIVE",
-  };
-
-  const billTaxCalc = calculateBillTaxes({
-    subtotal: rawSubtotal,
-    discountAmount: totalDiscount,
+  const billSummary = computeTablePayableSummary(activeOrders, effectiveTaxSettings, totalDiscount, {
+    promotionsConfig: promoCfg,
+    menuItems,
     isDineIn: true,
-    settings: effectiveTaxSettings,
   });
+  const billTaxCalc = billSummary.billCalc;
 
   const calcService = billTaxCalc.serviceChargeAmount;
   const calcGst = billTaxCalc.totalGst;
@@ -647,8 +650,8 @@ export function DigitalBillModal({
     const guestAndRoundDiscount = Number((boosterDiscount + coinsDiscount + roundPromoDiscount).toFixed(2));
     const cleanUtr = (utrOverride ?? guestUtrInput).replace(/[^A-Za-z0-9]/g, "").toUpperCase();
 
-    for (let idx = 0; idx < orders.length; idx++) {
-      const order = orders[idx];
+    for (let idx = 0; idx < activeOrders.length; idx++) {
+      const order = activeOrders[idx];
       let cleaned = (order.note || "")
         .replace(/\[SESSION:[^\]]+\]/gi, "")
         .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, "")
@@ -911,8 +914,7 @@ export function DigitalBillModal({
             .replace(/\[(UPI VERIFICATION REQUESTED|CASH REQUESTED|BILL REQUESTED)[^\]]*\]/gi, '')
             .trim();
           cleanExistingNote = upsertGuestUtrTag(cleanExistingNote, "");
-          const orderPromoAmt = extractPromoTagFromNote(order.note)?.discountAmount || 0;
-          cleanExistingNote = upsertDiscountTag(cleanExistingNote, orderPromoAmt, 0);
+          cleanExistingNote = upsertDiscountTag(cleanExistingNote, 0, 0);
           const existingSessionId = extractSessionId(order.note) || `sess_${order.id}`;
           const updatedNote = [
             `[SESSION:${existingSessionId}]`,
@@ -1273,7 +1275,7 @@ export function DigitalBillModal({
                 </span>
               </h3>
               <p className={`text-[11.5px] font-medium ${isDarkBg && !isBrutalist ? 'text-zinc-400' : 'text-zinc-500'}`}>
-                {displayTableLabel} · {orders.length} {orders.length === 1 ? 'order' : 'orders'} placed
+                {displayTableLabel} · {activeOrders.length} {activeOrders.length === 1 ? 'order' : 'orders'} placed
               </p>
             </div>
           </div>
@@ -1327,7 +1329,7 @@ export function DigitalBillModal({
             <>
               {/* Crisp Paper-Style Itemized Check */}
               <div className="bg-white rounded-2xl border border-zinc-200/90 shadow-2xs overflow-hidden divide-y divide-dashed divide-zinc-200">
-                {orders.map((order, orderIdx) => {
+                {activeOrders.map((order, orderIdx) => {
                   const groupedItems = getGroupedItems(order.items_json);
                   const orderTime = new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                   const isPendingApproval = order.status === 'NEW';
@@ -1425,7 +1427,13 @@ export function DigitalBillModal({
                     </div>
                   ) : isInclusive ? (
                     <div className="flex justify-between text-zinc-500 text-[12px]">
-                      <span>Taxes Included ({effectiveTaxSettings.cgstRate + effectiveTaxSettings.sgstRate}% GST)</span>
+                      <span>
+                        Taxes Included (
+                        {effectiveTaxSettings.gstType === 'CUSTOM'
+                          ? effectiveTaxSettings.customGstRate
+                          : effectiveTaxSettings.cgstRate + effectiveTaxSettings.sgstRate}
+                        % GST)
+                      </span>
                       <span className="tabular-nums font-mono text-zinc-600">{formatCurrency(gstAmount)} incl.</span>
                     </div>
                   ) : (

@@ -3,6 +3,10 @@ import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
 
 export const ADMIN_OUTLET_CHANGED_EVENT = "tabletapy_admin_outlet_changed";
 export const ADMIN_SCOPE_STORAGE_KEY = "tabletapy_admin_scope";
+export const FOUNDER_SUPPORT_REST_ID_KEY = "tabletapy_founder_support_rest_id";
+export const FOUNDER_SUPPORT_REST_NAME_KEY = "tabletapy_founder_support_rest_name";
+export const FOUNDER_SUPPORT_REST_SLUG_KEY = "tabletapy_founder_support_rest_slug";
+export const FOUNDER_SUPPORT_PREV_META_KEY = "tabletapy_founder_support_prev_meta";
 
 export function formatInr(amount: number): string {
   return `₹${Math.round(amount || 0).toLocaleString("en-IN")}`;
@@ -286,10 +290,13 @@ export async function resolveOwnerSessionAndRestaurant(supabase: any): Promise<{
     localStorage.setItem("tabletapy_admin_rest_id", restId);
   }
 
-  // Keep auth user_metadata.restaurant_id & restaurant_ids in sync so RLS matches cleanly
+  // Keep auth user_metadata.restaurant_id & restaurant_ids in sync so RLS matches cleanly (skip polluting restaurant_ids when inspecting a client store as Founder)
+  const isFounderSupport =
+    typeof window !== "undefined" && localStorage.getItem(FOUNDER_SUPPORT_REST_ID_KEY) === restId;
   const existingIds = getOwnerOutletIdsFromUser(activeUser);
   const nextIds = Array.from(new Set([...existingIds, restId]));
   if (
+    !isFounderSupport &&
     activeUser &&
     (activeUser.user_metadata?.restaurant_id !== restId ||
       !Array.isArray(activeUser.user_metadata?.restaurant_ids) ||
@@ -625,4 +632,96 @@ export async function saveRestaurantPosPin(
   ]);
 
   return { error: patErr || bgErr || null, bg_pattern: nextPattern };
+}
+
+export function readFounderSupportContext(): { id: string; name: string; slug: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const id = String(localStorage.getItem(FOUNDER_SUPPORT_REST_ID_KEY) || "").trim();
+    if (!id) return null;
+    return {
+      id,
+      name: String(localStorage.getItem(FOUNDER_SUPPORT_REST_NAME_KEY) || "Selected Restaurant").trim(),
+      slug: String(localStorage.getItem(FOUNDER_SUPPORT_REST_SLUG_KEY) || "").trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function enterFounderStoreContext(
+  supabase: any,
+  outlet: { id: string; name?: string | null; slug?: string | null }
+): Promise<void> {
+  if (!outlet?.id) return;
+  if (typeof window !== "undefined") {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const user = sessionData?.session?.user;
+      if (!localStorage.getItem(FOUNDER_SUPPORT_PREV_META_KEY) && user) {
+        localStorage.setItem(
+          FOUNDER_SUPPORT_PREV_META_KEY,
+          JSON.stringify({
+            restaurant_id: user.user_metadata?.restaurant_id || "",
+            slug: user.user_metadata?.slug || "",
+          })
+        );
+      }
+      localStorage.setItem(FOUNDER_SUPPORT_REST_ID_KEY, outlet.id);
+      localStorage.setItem(FOUNDER_SUPPORT_REST_NAME_KEY, String(outlet.name || "Restaurant"));
+      localStorage.setItem(FOUNDER_SUPPORT_REST_SLUG_KEY, String(outlet.slug || ""));
+      localStorage.setItem("tabletapy_restaurant_id", outlet.id);
+      localStorage.setItem("tabletapy_last_active_restaurant_id", outlet.id);
+      localStorage.setItem("tabletapy_admin_rest_id", outlet.id);
+      localStorage.setItem(ADMIN_SCOPE_STORAGE_KEY, outlet.id);
+    } catch {}
+  }
+
+  try {
+    await supabase.auth.updateUser({
+      data: {
+        restaurant_id: outlet.id,
+        slug: outlet.slug || "",
+      },
+    });
+    await supabase.auth.refreshSession().catch(() => {});
+  } catch {}
+}
+
+export async function exitFounderStoreContext(supabase: any): Promise<void> {
+  let prevRestId = "";
+  let prevSlug = "";
+  if (typeof window !== "undefined") {
+    try {
+      const rawPrev = localStorage.getItem(FOUNDER_SUPPORT_PREV_META_KEY);
+      if (rawPrev) {
+        const parsed = JSON.parse(rawPrev);
+        prevRestId = String(parsed?.restaurant_id || "");
+        prevSlug = String(parsed?.slug || "");
+      }
+      localStorage.removeItem(FOUNDER_SUPPORT_REST_ID_KEY);
+      localStorage.removeItem(FOUNDER_SUPPORT_REST_NAME_KEY);
+      localStorage.removeItem(FOUNDER_SUPPORT_REST_SLUG_KEY);
+      localStorage.removeItem(FOUNDER_SUPPORT_PREV_META_KEY);
+      if (prevRestId) {
+        localStorage.setItem("tabletapy_restaurant_id", prevRestId);
+        localStorage.setItem("tabletapy_last_active_restaurant_id", prevRestId);
+        localStorage.setItem("tabletapy_admin_rest_id", prevRestId);
+      } else {
+        localStorage.removeItem("tabletapy_restaurant_id");
+        localStorage.removeItem("tabletapy_last_active_restaurant_id");
+        localStorage.removeItem("tabletapy_admin_rest_id");
+      }
+    } catch {}
+  }
+
+  try {
+    await supabase.auth.updateUser({
+      data: {
+        restaurant_id: prevRestId || null,
+        slug: prevSlug || null,
+      },
+    });
+    await supabase.auth.refreshSession().catch(() => {});
+  } catch {}
 }

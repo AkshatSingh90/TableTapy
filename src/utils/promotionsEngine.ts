@@ -474,6 +474,109 @@ export function evaluateCoinsEarned(
   };
 }
 
+export function isFreeRewardCartEntry(entry: any): boolean {
+  if (!entry) return false;
+  const id = String(entry?.item?.id ?? entry?.id ?? "").trim().toLowerCase();
+  const name = String(entry?.item?.name ?? entry?.name ?? "").trim().toLowerCase();
+  return Boolean(
+    entry?.isFreeReward ||
+      entry?.item?.isFreeReward ||
+      id.startsWith("free_reward_") ||
+      name.includes("(free reward)")
+  );
+}
+
+/**
+ * Checks whether any active non-cancelled round on the table has already claimed a complimentary Cart Booster item.
+ */
+export function hasFreeRewardInOrders(
+  orders: Array<{ status?: string | null; note?: string | null; items_json?: any[] }>
+): boolean {
+  for (const ord of orders || []) {
+    if (String(ord?.status || "").toUpperCase() === "CANCELLED") continue;
+    const note = String(ord?.note || "");
+    if (/\[FREE_REWARD:[^\]]+\]/i.test(note) || /\[BOOSTER:FREE_ITEM[^\]]*\]/i.test(note)) {
+      return true;
+    }
+    const items = Array.isArray(ord?.items_json) ? ord.items_json : [];
+    for (const raw of items) {
+      if (raw?.isVoided || raw?.is_voided || raw?.voided) continue;
+      if (isFreeRewardCartEntry(raw)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts unique promo coupon tags applied across active table rounds (at most once per code).
+ */
+export function extractSessionCouponCodes(
+  orders: Array<{ status?: string | null; note?: string | null }>
+): Array<{ code: string; discountAmount: number }> {
+  const seen = new Set<string>();
+  const result: Array<{ code: string; discountAmount: number }> = [];
+  for (const ord of orders || []) {
+    if (String(ord?.status || "").toUpperCase() === "CANCELLED") continue;
+    const note = String(ord?.note || "");
+    if (!note) continue;
+    const matches = note.matchAll(/\[PROMO:([A-Z0-9_-]+):-?₹?([0-9.]+)\]/gi);
+    for (const match of matches) {
+      const code = String(match[1] || "").trim().toUpperCase();
+      const discountAmount = Math.max(0, Number(match[2]) || 0);
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      result.push({ code, discountAmount });
+    }
+  }
+  return result;
+}
+
+/**
+ * Extracts the flat booster discount tag from active rounds at most once per table session.
+ */
+export function extractFlatBoosterTagFromOrders(
+  orders: Array<{ status?: string | null; note?: string | null }>
+): number {
+  for (const ord of orders || []) {
+    if (String(ord?.status || "").toUpperCase() === "CANCELLED") continue;
+    const match = String(ord?.note || "").match(/\[BOOSTER:FLAT:-?₹?([0-9.]+)\]/i);
+    if (match?.[1]) {
+      const val = parseFloat(match[1]);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Calculates active paid food subtotal across table orders and optional unsent items (skipping voided & ₹0 rewards).
+ */
+export function computePaidItemsSubtotal(
+  orders: Array<{ status?: string | null; items_json?: any[] }>,
+  extraItems: any[] = []
+): number {
+  let sum = 0;
+  const accumulate = (list: any[]) => {
+    for (const raw of list) {
+      if (!raw || raw?.isVoided || raw?.is_voided || raw?.voided || isFreeRewardCartEntry(raw)) continue;
+      const obj = raw?.item || raw;
+      const qty = Math.max(1, Number(raw?.quantity || 1));
+      const unitPrice = Number(raw?.price ?? obj?.basePrice ?? obj?.base_price ?? 0);
+      if (Number.isFinite(unitPrice) && unitPrice > 0) {
+        sum += unitPrice * qty;
+      }
+    }
+  };
+  for (const ord of orders || []) {
+    if (String(ord?.status || "").toUpperCase() === "CANCELLED") continue;
+    if (Array.isArray(ord?.items_json)) accumulate(ord.items_json);
+  }
+  if (Array.isArray(extraItems) && extraItems.length > 0) {
+    accumulate(extraItems);
+  }
+  return Math.round(sum * 100) / 100;
+}
+
 export function extractPromoTagFromNote(note?: string | null): { code: string; discountAmount: number } | null {
   if (!note) return null;
   const match = note.match(/\[PROMO:([A-Z0-9_-]+):-?₹?([0-9.]+)\]/i);

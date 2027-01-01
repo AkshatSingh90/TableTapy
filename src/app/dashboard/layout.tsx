@@ -29,6 +29,7 @@ import { WaterBottleSetupModal } from "@/components/WaterBottleSetupModal";
 import { DashboardAlertBox } from "@/components/DashboardAlertBox";
 import { AdminPinGate } from "@/components/AdminPinGate";
 import { DesktopUpdaterPill } from "@/components/DesktopUpdaterPill";
+import { FounderSupportBanner } from "@/components/FounderSupportBanner";
 import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
 import { extractLiveBillingPopup, getBillingPopupTopic, LiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
@@ -663,6 +664,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   return (
     <div className="h-screen flex flex-col bg-[#FBFBFC] text-zinc-900 overflow-hidden relative">
+      <FounderSupportBanner activeRestaurantId={dashboardRestaurantId} surface="DASHBOARD" />
       {/* Precision Scrollbar Styles for the Drawer */}
       <style jsx global>{`
         .aesthetic-bar::-webkit-scrollbar-button,

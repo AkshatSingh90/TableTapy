@@ -33,17 +33,21 @@ import {
 import { 
   ItemVariantsConfig, 
   extractVariantsFromDescription, 
-  COMMON_PREP_TAGS, 
   PortionOption, 
   AddonOption 
 } from "@/utils/menuItemVariants";
 import { TaxSettings, DEFAULT_TAX_SETTINGS, calculateBillTaxes } from "@/utils/tax";
+import { computeSingleRoundTotal } from "@/utils/paymentHelpers";
 import { isDarkColor, getAdaptiveThemeTokens } from "@/utils/colorExtractor";
 import { extractBackgroundImageUrl, getOptimizedImageUrl } from "@/utils/imagekitUpload";
 import {
   sanitizePromotionsConfig,
   evaluateCouponDiscount,
   formatPromoTag,
+  isFreeRewardCartEntry,
+  hasFreeRewardInOrders,
+  extractSessionCouponCodes,
+  computePaidItemsSubtotal,
 } from "@/utils/promotionsEngine";
 
 export function DishBadgePill({ 
@@ -155,6 +159,252 @@ export function VegSymbol({ isVeg, className = "" }: { isVeg?: boolean; classNam
     >
       <span className="w-0 h-0 border-x-[3px] border-x-transparent border-b-[5.5px] border-b-rose-600 dark:border-b-rose-400" />
     </span>
+  );
+}
+
+/**
+ * Tactile swipe-to-confirm bar for sending an order round to the kitchen.
+ * Prevents accidental taps while snapping back automatically if validation blocks submission.
+ */
+function SlideToSendBar({
+  total,
+  hasActiveSession,
+  isSubmitting,
+  partnerSubmittingBy,
+  primaryColor,
+  cardStyle,
+  activePalette,
+  radBtnClass,
+  onSlideComplete,
+}: {
+  total: number;
+  hasActiveSession?: boolean;
+  isSubmitting: boolean;
+  partnerSubmittingBy?: string | null;
+  primaryColor?: string;
+  cardStyle?: string;
+  activePalette?: any;
+  radBtnClass?: string;
+  onSlideComplete: () => Promise<void> | void;
+}) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLButtonElement>(null);
+  const [dragX, setDragX] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isCompleting, setIsCompleting] = useState(false);
+  const dragStateRef = useRef({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    maxTravel: 0,
+    moved: false,
+  });
+  const nudgeTimerRef = useRef<number | null>(null);
+
+  const disabled = Boolean(isSubmitting || partnerSubmittingBy || isCompleting);
+  const isBrutalist = cardStyle === 'brutalist';
+  const accentColor = isBrutalist
+    ? activePalette?.accent || '#E46254'
+    : primaryColor || '#18181b';
+
+  useEffect(() => {
+    if (!isSubmitting && !partnerSubmittingBy && !isCompleting && !dragStateRef.current.active) {
+      setDragX(0);
+    }
+  }, [isSubmitting, partnerSubmittingBy, isCompleting]);
+
+  useEffect(() => {
+    return () => {
+      if (nudgeTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(nudgeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerNudge = () => {
+    if (disabled || dragStateRef.current.active) return;
+    if (nudgeTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(nudgeTimerRef.current);
+    }
+    setDragX(18);
+    if (typeof window !== 'undefined') {
+      nudgeTimerRef.current = window.setTimeout(() => {
+        if (!dragStateRef.current.active) setDragX(0);
+        nudgeTimerRef.current = null;
+      }, 200);
+    }
+  };
+
+  const executeSlideConfirm = async () => {
+    triggerHaptic([25, 30, 45]);
+    setIsCompleting(true);
+    try {
+      await onSlideComplete();
+    } finally {
+      setIsCompleting(false);
+      setDragX(0);
+    }
+  };
+
+  const maxTravelEstimate = dragStateRef.current.maxTravel || 200;
+  const progress = Math.min(1, Math.max(0, dragX / maxTravelEstimate));
+  const pillRadiusClass = isBrutalist ? 'rounded-full border-[3px]' : radBtnClass === 'rounded-none' ? 'rounded-none' : 'rounded-full';
+
+  if (isSubmitting || partnerSubmittingBy) {
+    return (
+      <div
+        className={`w-full h-14 px-5 font-bold flex items-center justify-center gap-2 select-none opacity-85 ${pillRadiusClass}`}
+        style={
+          isBrutalist
+            ? {
+                backgroundColor: activePalette?.accent,
+                color: activePalette?.text,
+                borderColor: activePalette?.border,
+                boxShadow: `4px 4px 0 0 ${activePalette?.border}`,
+              }
+            : { backgroundColor: accentColor, color: '#fff' }
+        }
+      >
+        <Loader2 size={18} className="animate-spin shrink-0" />
+        <span className="truncate text-sm">
+          {partnerSubmittingBy ? `${partnerSubmittingBy} is sending order...` : 'Sending to Kitchen...'}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={trackRef}
+      role="slider"
+      tabIndex={0}
+      aria-label={hasActiveSession ? 'Slide to send round to kitchen' : 'Slide to send order to kitchen'}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(progress * 100)}
+      onClick={() => triggerNudge()}
+      onKeyDown={(e) => {
+        if (disabled) return;
+        if (e.key === 'Enter' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          void executeSlideConfirm();
+        }
+      }}
+      className={`relative w-full h-14 p-1.5 overflow-hidden select-none flex items-center ${pillRadiusClass} shadow-md`}
+      style={
+        isBrutalist
+          ? {
+              backgroundColor: activePalette?.accent,
+              color: activePalette?.text,
+              borderColor: activePalette?.border,
+              boxShadow: `4px 4px 0 0 ${activePalette?.border}`,
+            }
+          : { backgroundColor: accentColor, color: '#fff' }
+      }
+    >
+      {/* Active swipe fill wash */}
+      <div
+        className="absolute inset-y-0 left-0 bg-white/15 pointer-events-none"
+        style={{
+          width: dragX > 0 ? `${dragX + 44}px` : '0px',
+          transition: isDragging ? 'none' : 'width 200ms ease-out',
+        }}
+      />
+
+      {/* Instruction label & total (keeps clear of resting thumb) */}
+      <div
+        className="relative z-10 w-full flex items-center justify-between gap-2 pl-[58px] pr-2.5 pointer-events-none"
+        style={{ opacity: Math.max(0.15, 1 - progress * 1.35) }}
+      >
+        <span className="font-bold text-[13.5px] sm:text-sm tracking-tight truncate">
+          Slide to Send to Kitchen
+        </span>
+        <span className="font-mono text-xs sm:text-sm font-extrabold px-2.5 py-1 rounded-full bg-black/15 shrink-0">
+          ₹{total.toFixed(2)}
+        </span>
+      </div>
+
+      {/* Draggable kitchen-fire handle */}
+      <button
+        ref={thumbRef}
+        type="button"
+        tabIndex={-1}
+        aria-hidden="true"
+        disabled={disabled}
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => {
+          if (disabled) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (nudgeTimerRef.current !== null && typeof window !== 'undefined') {
+            window.clearTimeout(nudgeTimerRef.current);
+            nudgeTimerRef.current = null;
+          }
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Pointer capture may fail in synthetic test environments
+          }
+          const trackWidth = trackRef.current?.getBoundingClientRect().width || 280;
+          const thumbWidth = thumbRef.current?.getBoundingClientRect().width || 50;
+          const maxTravel = Math.max(1, trackWidth - thumbWidth - 12);
+          dragStateRef.current = {
+            active: true,
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            maxTravel,
+            moved: false,
+          };
+          setIsDragging(true);
+        }}
+        onPointerMove={(e) => {
+          if (!dragStateRef.current.active || e.pointerId !== dragStateRef.current.pointerId) return;
+          const delta = e.clientX - dragStateRef.current.startX;
+          if (Math.abs(delta) > 4) dragStateRef.current.moved = true;
+          const nextX = Math.max(0, Math.min(dragStateRef.current.maxTravel, delta));
+          setDragX(nextX);
+        }}
+        onPointerUp={(e) => {
+          if (!dragStateRef.current.active || e.pointerId !== dragStateRef.current.pointerId) return;
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {
+            // Safe cleanup when capture was not active
+          }
+          const { maxTravel, moved, startX } = dragStateRef.current;
+          const finalX = Math.max(0, Math.min(maxTravel, e.clientX - startX));
+          dragStateRef.current.active = false;
+          setIsDragging(false);
+
+          if (maxTravel > 0 && finalX / maxTravel >= 0.78) {
+            setDragX(maxTravel);
+            void executeSlideConfirm();
+          } else if (!moved) {
+            triggerNudge();
+          } else {
+            setDragX(0);
+          }
+        }}
+        onPointerCancel={(e) => {
+          if (!dragStateRef.current.active || e.pointerId !== dragStateRef.current.pointerId) return;
+          dragStateRef.current.active = false;
+          setIsDragging(false);
+          setDragX(0);
+        }}
+        className={`absolute left-1.5 top-1.5 z-20 w-[50px] h-11 flex items-center justify-center gap-0.5 shadow-md cursor-grab active:cursor-grabbing ${
+          isBrutalist ? 'rounded-full border-2 border-black bg-white' : radBtnClass === 'rounded-none' ? 'rounded-none bg-white' : 'rounded-full bg-white'
+        }`}
+        style={{
+          color: isBrutalist ? activePalette?.border || '#000' : accentColor,
+          transform: `translateX(${dragX}px)`,
+          touchAction: 'none',
+          transition: isDragging ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+      >
+        <Flame size={15} className="shrink-0" />
+        <ArrowRight size={13} strokeWidth={2.5} className="shrink-0" />
+      </button>
+    </div>
   );
 }
 
@@ -320,6 +570,30 @@ export function MenuTemplate({
     return { coinRewardText: text, currentTierCoins: earned, nextMilestone: next };
   }, [cartSubtotal, promotionsConfig, restaurantName]);
 
+  const resolveDishVariantsConfig = (targetItem: any) => {
+    if (targetItem?.variantsConfig) return targetItem.variantsConfig;
+    const rawDesc = targetItem?.desc || targetItem?.description || '';
+    return rawDesc
+      ? extractVariantsFromDescription(rawDesc, Number(targetItem?.basePrice || 0)).config
+      : null;
+  };
+
+  const hasDishCustomizationOptions = (targetItem: any) => {
+    const cfg = resolveDishVariantsConfig(targetItem);
+    if (!cfg) return false;
+    const hasPortions = Boolean(cfg.hasPortions && Array.isArray(cfg.portions) && cfg.portions.length > 0);
+    const hasAddons = Boolean(cfg.hasAddons && Array.isArray(cfg.addons) && cfg.addons.length > 0);
+    return hasPortions || hasAddons;
+  };
+
+  const handleQuickAddAction = (targetItem: any) => {
+    if (hasDishCustomizationOptions(targetItem) || !onUpdateQuantity) {
+      onSelectItem?.(targetItem);
+      return;
+    }
+    onUpdateQuantity(targetItem, 1);
+  };
+
   const serviceCategories = ['Amenities', 'Services'];
   const serviceItems = filteredItems.filter((i: any) => serviceCategories.includes(i.category));
   const foodItems = filteredItems.filter((i: any) => !serviceCategories.includes(i.category));
@@ -412,7 +686,7 @@ export function MenuTemplate({
   }
 
   return (
-    <div className={`flex-1 w-full p-5 pb-36 transition-colors duration-300 relative ${textColor}`} style={rootStyle}>
+    <div className={`flex-1 w-full p-5 pb-12 transition-colors duration-300 relative ${textColor}`} style={rootStyle}>
 
       {/* Paper Texture Overlay */}
       {cardStyle === 'cafe' && !resolvedBgImage && (
@@ -433,7 +707,7 @@ export function MenuTemplate({
       )}
 
       {/* ── LEVEL 2: BOUTIQUE HOSPITALITY HERO HEADER ── */}
-      <div className="pt-2 pb-3.5 relative z-20 space-y-3">
+      <div className="pt-2 pb-3.5 relative z-40 space-y-3">
         <div className="flex items-center justify-between gap-3 sm:gap-4">
           {/* Left Section: Emblem + Brand & Table Seat */}
           <div className="flex items-center gap-3.5 min-w-0 flex-1">
@@ -541,39 +815,49 @@ export function MenuTemplate({
 
             {/* 1-Tap Hospitality Popover (Captain / Water / Cutlery) */}
             {showHospitalityMenu && onCallWaiter && (
-              <div
-                className={`absolute right-0 top-13 w-52 rounded-2xl p-2 shadow-xl border z-50 animate-in fade-in zoom-in-95 duration-150 ${
-                  isDarkBg
-                    ? 'bg-zinc-900 border-white/10 text-zinc-100'
-                    : 'bg-white border-zinc-200/80 text-zinc-900'
-                }`}
-              >
-                <p className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
-                  Table Concierge
-                </p>
-                {[
-                  { label: 'Call Captain', reason: 'Captain Requested' },
-                  { label: 'Drinking Water', reason: 'Drinking Water' },
-                  { label: 'Extra Cutlery & Napkins', reason: 'Cutlery & Napkins' },
-                  { label: 'Clean Table', reason: 'Table Cleanup' },
-                ].map((opt) => (
-                  <button
-                    key={opt.reason}
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic();
-                      onCallWaiter(opt.reason);
-                      setShowHospitalityMenu(false);
-                    }}
-                    className={`w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer flex items-center justify-between ${
-                      isDarkBg ? 'hover:bg-zinc-800' : 'hover:bg-zinc-100'
-                    }`}
-                  >
-                    <span>{opt.label}</span>
-                    <ArrowRight size={12} className="opacity-40" />
-                  </button>
-                ))}
-              </div>
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  aria-hidden="true"
+                  onClick={() => setShowHospitalityMenu(false)}
+                />
+                <div
+                  role="menu"
+                  aria-label="Table Concierge"
+                  className={`absolute right-0 top-full mt-2 w-52 rounded-2xl p-2 shadow-xl border z-50 animate-in fade-in zoom-in-95 duration-150 ${
+                    isDarkBg
+                      ? 'bg-zinc-900 border-white/10 text-zinc-100'
+                      : 'bg-white border-zinc-200/80 text-zinc-900'
+                  }`}
+                >
+                  <p className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${isDarkBg ? 'text-zinc-400' : 'text-zinc-400'}`}>
+                    Table Concierge
+                  </p>
+                  {[
+                    { label: 'Call Captain', reason: 'Captain Requested' },
+                    { label: 'Drinking Water', reason: 'Drinking Water' },
+                    { label: 'Extra Cutlery & Napkins', reason: 'Cutlery & Napkins' },
+                    { label: 'Clean Table', reason: 'Table Cleanup' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.reason}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        triggerHaptic();
+                        onCallWaiter(opt.reason);
+                        setShowHospitalityMenu(false);
+                      }}
+                      className={`w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer flex items-center justify-between ${
+                        isDarkBg ? 'hover:bg-zinc-800' : 'hover:bg-zinc-100'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      <ArrowRight size={12} className="opacity-40" />
+                    </button>
+                  ))}
+                </div>
+              </>
             )}
           </div>
         </div>
@@ -641,8 +925,7 @@ export function MenuTemplate({
                           onClick={(e) => {
                             e.stopPropagation();
                             triggerHaptic();
-                            if (onUpdateQuantity) onUpdateQuantity(item, 1);
-                            else onSelectItem(item);
+                            handleQuickAddAction(item);
                           }}
                           className="px-3 py-1 rounded-full text-[11px] font-bold text-white cursor-pointer active:scale-95"
                           style={{ backgroundColor: primaryColor || '#E46254' }}
@@ -962,8 +1245,7 @@ export function MenuTemplate({
               onClick={(e) => {
                 e.stopPropagation();
                 triggerHaptic();
-                if (onUpdateQuantity) onUpdateQuantity(targetItem, 1);
-                else onSelectItem(targetItem);
+                handleQuickAddAction(targetItem);
               }}
               className={`${compact ? 'px-3 py-1.5 text-[11px]' : 'px-3.5 py-1.5 text-xs'} rounded-full font-bold text-white transition-all duration-150 hover:brightness-110 active:scale-90 shadow-xs flex items-center gap-1 cursor-pointer shrink-0`}
               style={{ backgroundColor: primaryColor || '#E46254' }}
@@ -994,7 +1276,7 @@ export function MenuTemplate({
                 onClick={(e) => {
                   e.stopPropagation();
                   triggerHaptic();
-                  if (onUpdateQuantity) onUpdateQuantity(targetItem, 1);
+                  handleQuickAddAction(targetItem);
                 }}
                 className={`${compact ? 'w-6 h-6' : 'w-7 h-7'} rounded-full flex items-center justify-center text-xs font-black text-white active:scale-90 transition-all cursor-pointer`}
                 style={{ backgroundColor: primaryColor || '#E46254' }}
@@ -1009,11 +1291,7 @@ export function MenuTemplate({
           const isGrid = !forceListStyle && layoutMode === 'grid';
           const effectivePrice = item.basePrice;
           const itemHasPhoto = Boolean(shouldShowImages && item.img && item.img.trim().length > 0);
-          const isCustomizable = Boolean(
-            item.variantsConfig?.hasPortions ||
-            item.variantsConfig?.hasAddons ||
-            (item.variantsConfig?.prepTags && item.variantsConfig.prepTags.length > 0)
-          );
+          const isCustomizable = hasDishCustomizationOptions(item);
           const subMetaText = showCategoryLabel
             ? item.category
             : (item.desc || '').trim();
@@ -1298,6 +1576,11 @@ export function MenuTemplate({
           <span className="font-medium text-sm">No items in {activeCategory}</span>
         </div>
       )}
+      <div
+        aria-hidden="true"
+        className="w-full shrink-0 pointer-events-none"
+        style={{ height: 'calc(9.5rem + env(safe-area-inset-bottom, 0px))' }}
+      />
     </div>
   );
 }
@@ -1328,131 +1611,200 @@ export function ModifiersSheet({ item, primaryColor, radius = 'rounded', cardSty
 
   const [selectedPortion, setSelectedPortion] = useState<PortionOption>(defaultPortion);
   const [selectedAddons, setSelectedAddons] = useState<AddonOption[]>([]);
-  const [selectedPrepTags, setSelectedPrepTags] = useState<string[]>([]);
-  const [customDishNote, setCustomDishNote] = useState<string>('');
 
   useEffect(() => {
     setSelectedPortion(defaultPortion);
     setSelectedAddons([]);
-    setSelectedPrepTags([]);
-    setCustomDishNote('');
   }, [item.id, defaultPortion]);
 
   const portionPrice = variantsConfig.hasPortions && selectedPortion ? selectedPortion.price : item.basePrice;
   const addonsTotal = selectedAddons.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
   const finalPrice = portionPrice + addonsTotal;
 
-  const radSheetClass = cardStyle === 'brutalist' ? 'rounded-none' : radius === 'sharp' ? 'rounded-none' : radius === 'pill' ? 'rounded-t-[3rem]' : 'rounded-t-3xl';
-  const radBtnClass = cardStyle === 'brutalist' ? 'rounded-none' : radius === 'sharp' ? 'rounded-none' : radius === 'pill' ? 'rounded-full' : 'rounded-2xl';
+  const isBrutalist = cardStyle === 'brutalist';
+  const radSheetClass = isBrutalist ? 'rounded-none' : radius === 'sharp' ? 'rounded-none' : radius === 'pill' ? 'rounded-t-[2.5rem]' : 'rounded-t-3xl';
+  const radBtnClass = isBrutalist ? 'rounded-none' : radius === 'sharp' ? 'rounded-none' : radius === 'pill' ? 'rounded-full' : 'rounded-2xl';
+  const accentHex = primaryColor || '#E46254';
 
-  const activePalette = cardStyle === 'brutalist' 
+  const activePalette = isBrutalist
     ? findPalette(NEO_PALETTES, primaryColor, '#CC3333')
     : cardStyle === 'cafe'
     ? findPalette(CAFE_PALETTES, primaryColor, '#4A3B32')
     : cardStyle === 'qsr'
     ? findPalette(QSR_PALETTES, primaryColor, '#E53935')
-    : { bg: '#fff', card: '#fff', accent: primaryColor, text: '#000', border: '#ddd', line: '#ddd' };
+    : { bg: '#fff', card: '#fff', accent: accentHex, text: '#000', border: '#ddd', line: '#ddd' };
+
+  const toggleAddon = (addon: AddonOption) => {
+    triggerHaptic([35]);
+    const exists = selectedAddons.some((a) => (addon.id ? a.id === addon.id : a.name === addon.name));
+    if (exists) {
+      setSelectedAddons((prev) => prev.filter((a) => (addon.id ? a.id !== addon.id : a.name !== addon.name)));
+    } else {
+      setSelectedAddons((prev) => [...prev, addon]);
+    }
+  };
 
   const handleAddCustomizedItem = () => {
     triggerHaptic();
     const isCustomPortion = variantsConfig.hasPortions && selectedPortion && selectedPortion.name.toLowerCase() !== 'full';
     const formattedName = isCustomPortion ? `${item.name} (${selectedPortion.name})` : item.name;
-
-    const noteParts: string[] = [];
-    if (selectedPrepTags.length > 0) noteParts.push(selectedPrepTags.join(', '));
-    if (selectedAddons.length > 0) noteParts.push(`Add-ons: ${selectedAddons.map(a => a.name).join(', ')}`);
-    if (customDishNote.trim()) noteParts.push(customDishNote.trim());
-    const finalNotes = noteParts.join(' • ');
+    const finalNotes = selectedAddons.length > 0
+      ? `Add-ons: ${selectedAddons.map((a) => a.name).join(', ')}`
+      : '';
 
     const customizedItem = {
       ...item,
       name: formattedName,
       portionName: selectedPortion?.name,
       notes: finalNotes,
-      basePrice: portionPrice,
+      basePrice: finalPrice,
     };
 
     onAddToCart(customizedItem, finalPrice, finalNotes);
   };
 
-  const availableTags = variantsConfig.prepTags && variantsConfig.prepTags.length > 0
-    ? variantsConfig.prepTags
-    : COMMON_PREP_TAGS;
+  const hasPortionsList = Boolean(variantsConfig.hasPortions && variantsConfig.portions && variantsConfig.portions.length > 0);
+  const hasAddonsList = Boolean(variantsConfig.hasAddons && variantsConfig.addons && variantsConfig.addons.length > 0);
 
   return (
     <div className={`fixed inset-0 ${zIndexClass} flex flex-col justify-end animate-in fade-in duration-200 pointer-events-auto`}>
       {/* Soft Background Blur */}
-      <div className="absolute inset-0 bg-gray-900/50 backdrop-blur-xs" onClick={onClose} />
-      
-      <div className={`relative w-full flex flex-col max-h-[88%] overflow-hidden animate-in slide-in-from-bottom-full duration-300 text-gray-900 shadow-2xl ${cardStyle === 'brutalist' ? 'bg-white border-t-4 border-l-4 border-r-4 border-black' : 'bg-white'} ${radSheetClass}`}>
-        
-        {item.img && (
-          <div className="relative h-44 shrink-0 overflow-hidden bg-stone-100">
-            <img src={getOptimizedImageUrl(item.img, 600)} alt={item.name} className={`w-full h-full object-cover object-center ${cardStyle === 'brutalist' ? 'border-b-4 border-black' : ''}`} />
-            <button onClick={onClose} className={`absolute top-4 right-4 w-8 h-8 flex items-center justify-center transition-colors cursor-pointer ${cardStyle === 'brutalist' ? 'bg-white border-2 border-black text-black shadow-[2px_2px_0_0_#000]' : 'bg-black/50 backdrop-blur-md text-white rounded-full hover:bg-black/70'}`}>
-              <X size={16} strokeWidth={cardStyle === 'brutalist' ? 3 : 2} />
+      <div className="absolute inset-0 bg-zinc-950/50 backdrop-blur-xs" onClick={onClose} />
+
+      <div className={`relative w-full flex flex-col max-h-[88%] overflow-hidden animate-in slide-in-from-bottom-full duration-300 text-zinc-900 shadow-2xl ${isBrutalist ? 'bg-white border-t-4 border-l-4 border-r-4 border-black' : 'bg-white'} ${radSheetClass}`}>
+
+        {item.img ? (
+          <div className="relative h-44 shrink-0 overflow-hidden bg-zinc-100">
+            <img
+              src={getOptimizedImageUrl(item.img, 600)}
+              alt={item.name}
+              className={`w-full h-full object-cover object-center ${isBrutalist ? 'border-b-4 border-black' : ''}`}
+            />
+            <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/30 to-transparent pointer-events-none" />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close customization sheet"
+              className={`absolute top-4 right-4 w-8 h-8 flex items-center justify-center transition-colors cursor-pointer ${
+                isBrutalist
+                  ? 'bg-white border-2 border-black text-black shadow-[2px_2px_0_0_#000]'
+                  : 'bg-black/50 backdrop-blur-md text-white rounded-full hover:bg-black/70'
+              }`}
+            >
+              <X size={16} strokeWidth={isBrutalist ? 3 : 2} />
             </button>
           </div>
-        )}
-
-        {/* Modal Header if no image */}
-        {!item.img && (
-          <div className="p-4 border-b border-gray-100 flex items-center justify-between">
-            <h2 className="font-bold text-base text-gray-900">{item.name}</h2>
-            <button onClick={onClose} className="w-8 h-8 rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 flex items-center justify-center cursor-pointer">
-              <X size={16} />
-            </button>
+        ) : (
+          <div className="px-5 pt-5 pb-3.5 border-b border-zinc-100 flex items-start justify-between gap-3 shrink-0">
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2">
+                <VegSymbol isVeg={item.isVeg} />
+                <h2 className={`font-extrabold text-lg text-zinc-950 tracking-tight leading-snug ${isBrutalist ? 'uppercase' : ''}`}>
+                  {item.name}
+                </h2>
+              </div>
+              {item.desc && (
+                <p className="text-xs text-zinc-500 leading-relaxed">{item.desc}</p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono font-bold text-sm text-zinc-900 bg-zinc-100 px-2.5 py-1 rounded-full">
+                ₹{item.basePrice}
+              </span>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close customization sheet"
+                className="w-8 h-8 rounded-full bg-zinc-100 text-zinc-500 hover:bg-zinc-200 hover:text-zinc-800 flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <X size={16} />
+              </button>
+            </div>
           </div>
         )}
 
         <div className="p-5 overflow-y-auto custom-scrollbar flex-1 space-y-5">
           {item.img && (
-            <div>
-              <div className="flex items-center justify-between">
-                <h2 className={`text-xl font-bold text-gray-900 ${cardStyle === 'brutalist' ? 'tracking-tight uppercase' : ''}`}>{item.name}</h2>
-                <span className="font-mono font-bold text-base text-gray-900">₹{item.basePrice}</span>
+            <div className="space-y-1.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <VegSymbol isVeg={item.isVeg} />
+                  <h2 className={`text-xl font-extrabold text-zinc-950 tracking-tight leading-snug ${isBrutalist ? 'uppercase' : ''}`}>
+                    {item.name}
+                  </h2>
+                </div>
+                <span className="font-mono font-bold text-sm text-zinc-900 bg-zinc-100 px-2.5 py-1 rounded-full shrink-0">
+                  ₹{item.basePrice}
+                </span>
               </div>
               {item.desc && (
-                <p className={`text-xs mt-1.5 leading-relaxed ${cardStyle === 'brutalist' ? 'text-black font-medium' : 'text-gray-500'}`}>{item.desc}</p>
+                <p className={`text-xs leading-relaxed ${isBrutalist ? 'text-black font-medium' : 'text-zinc-500'}`}>
+                  {item.desc}
+                </p>
               )}
             </div>
           )}
 
           {/* Portion Size Selection */}
-          {variantsConfig.hasPortions && variantsConfig.portions && variantsConfig.portions.length > 0 && (
+          {hasPortionsList && variantsConfig.portions && (
             <div className="space-y-2.5">
-              <h3 className={`text-[11px] font-bold uppercase tracking-wider flex items-center justify-between ${cardStyle === 'brutalist' ? 'text-black' : 'text-gray-500'}`}>
-                <span>Choose Portion Size</span>
-                <span className="text-[10px] text-[#E46254] font-semibold">Required</span>
-              </h3>
-              <div className="grid grid-cols-2 gap-2">
-                {variantsConfig.portions.map(p => {
+              <div className="flex items-center justify-between gap-2">
+                <h3 className={`text-[11px] font-bold uppercase tracking-wider ${isBrutalist ? 'text-black' : 'text-zinc-500'}`}>
+                  Choose Portion
+                </h3>
+                <span
+                  className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+                  style={isBrutalist ? { border: '1px solid #000', color: '#000' } : { backgroundColor: `${accentHex}15`, color: accentHex }}
+                >
+                  Required
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                {variantsConfig.portions.map((p) => {
                   const isSel = selectedPortion?.name === p.name;
                   const isFull = p.name.toLowerCase() === 'full';
                   return (
                     <button
                       key={p.name}
                       type="button"
-                      onClick={() => { triggerHaptic([40]); setSelectedPortion(p); }}
-                      className={`p-3 rounded-2xl border text-left transition-all flex items-center justify-between cursor-pointer ${
+                      onClick={() => { triggerHaptic([35]); setSelectedPortion(p); }}
+                      className={`p-3.5 rounded-2xl border text-left transition-all flex items-center justify-between gap-2 cursor-pointer active:scale-[0.98] ${
                         isSel
-                          ? cardStyle === 'brutalist'
-                            ? 'border-4 border-black bg-yellow-300 text-black shadow-[3px_3px_0_0_#000]'
-                            : 'border-zinc-900 bg-zinc-900 text-white shadow-xs'
-                          : cardStyle === 'brutalist'
-                          ? 'border-2 border-black bg-white hover:bg-gray-50'
-                          : 'border-gray-200 bg-gray-50/70 hover:bg-gray-100/70 text-gray-800'
+                          ? isBrutalist
+                            ? 'border-[3px] border-black bg-zinc-100 shadow-[3px_3px_0_0_#000]'
+                            : 'bg-white shadow-sm font-semibold'
+                          : isBrutalist
+                          ? 'border-2 border-black bg-white hover:bg-zinc-50'
+                          : 'border-zinc-200/90 bg-zinc-50/70 hover:bg-white hover:border-zinc-300 text-zinc-800'
                       }`}
+                      style={
+                        isSel && !isBrutalist
+                          ? { borderColor: accentHex, backgroundColor: `${accentHex}0B`, boxShadow: `0 2px 10px -4px ${accentHex}45` }
+                          : undefined
+                      }
                     >
-                      <div>
-                        <p className="font-bold text-xs">{p.name}</p>
+                      <div className="min-w-0">
+                        <p className="font-bold text-[13px] text-zinc-900 truncate">{p.name}</p>
                         {isFull && (
-                          <p className={`text-[9.5px] ${isSel ? 'text-zinc-300' : 'text-gray-400'}`}>Base Price</p>
+                          <p className="text-[10px] text-zinc-400 font-medium">Standard</p>
                         )}
                       </div>
-                      <span className={`font-mono font-bold text-xs ${isSel ? 'text-amber-300' : 'text-gray-900'}`}>
-                        ₹{p.price}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className="font-mono font-bold text-[12.5px] tabular-nums"
+                          style={!isBrutalist && isSel ? { color: accentHex } : undefined}
+                        >
+                          ₹{p.price}
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full flex items-center justify-center transition-all ${
+                            isSel ? 'text-white' : 'border border-zinc-300 bg-white'
+                          }`}
+                          style={isSel ? { backgroundColor: isBrutalist ? '#000' : accentHex } : undefined}
+                        >
+                          {isSel && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                        </span>
+                      </div>
                     </button>
                   );
                 })}
@@ -1461,119 +1813,113 @@ export function ModifiersSheet({ item, primaryColor, radius = 'rounded', cardSty
           )}
 
           {/* Add-ons & Extras Selection */}
-          {variantsConfig.hasAddons && variantsConfig.addons && variantsConfig.addons.length > 0 && (
-            <div className="space-y-2">
-              <h3 className={`text-[11px] font-bold uppercase tracking-wider ${cardStyle === 'brutalist' ? 'text-black' : 'text-gray-500'}`}>
-                Add-ons & Extras
-              </h3>
-              <div className="space-y-1.5">
-                {variantsConfig.addons.map(addon => {
-                  const isSel = selectedAddons.some(a => a.name === addon.name || a.id === addon.id);
+          {hasAddonsList && variantsConfig.addons && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className={`text-[11px] font-bold uppercase tracking-wider ${isBrutalist ? 'text-black' : 'text-zinc-500'}`}>
+                  Add-ons &amp; Extras
+                </h3>
+                {selectedAddons.length > 0 ? (
+                  <span
+                    className="text-[10.5px] font-bold px-2.5 py-0.5 rounded-full font-mono"
+                    style={
+                      isBrutalist
+                        ? { backgroundColor: '#000', color: '#fff' }
+                        : { backgroundColor: `${accentHex}15`, color: accentHex }
+                    }
+                  >
+                    {selectedAddons.length} selected · +₹{addonsTotal.toFixed(0)}
+                  </span>
+                ) : (
+                  <span className={`text-[10.5px] font-semibold px-2.5 py-0.5 rounded-full ${isBrutalist ? 'border border-black text-black' : 'bg-zinc-100 text-zinc-500'}`}>
+                    Optional
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {variantsConfig.addons.map((addon) => {
+                  const isSel = selectedAddons.some((a) => (addon.id ? a.id === addon.id : a.name === addon.name));
                   return (
                     <button
                       key={addon.id || addon.name}
                       type="button"
-                      onClick={() => {
-                        triggerHaptic([40]);
-                        if (isSel) {
-                          setSelectedAddons(prev => prev.filter(a => a.name !== addon.name));
-                        } else {
-                          setSelectedAddons(prev => [...prev, addon]);
-                        }
-                      }}
-                      className={`w-full p-2.5 rounded-xl border text-left transition-all flex items-center justify-between cursor-pointer ${
+                      onClick={() => toggleAddon(addon)}
+                      className={`w-full px-4 py-3 rounded-2xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer active:scale-[0.99] ${
                         isSel
-                          ? cardStyle === 'brutalist'
-                            ? 'border-3 border-black bg-amber-100 font-bold shadow-[2px_2px_0_0_#000]'
-                            : 'border-amber-300 bg-amber-50/80 text-amber-950 font-medium'
-                          : cardStyle === 'brutalist'
-                          ? 'border-2 border-black bg-white hover:bg-gray-50'
-                          : 'border-gray-200 bg-white hover:bg-gray-50 text-gray-700'
+                          ? isBrutalist
+                            ? 'border-[3px] border-black bg-zinc-100 font-bold shadow-[2px_2px_0_0_#000]'
+                            : 'bg-white text-zinc-950 font-semibold shadow-2xs'
+                          : isBrutalist
+                          ? 'border-2 border-black bg-white hover:bg-zinc-50'
+                          : 'border-zinc-200/90 bg-zinc-50/55 hover:bg-white hover:border-zinc-300 text-zinc-800'
                       }`}
+                      style={
+                        isSel && !isBrutalist
+                          ? { borderColor: accentHex, backgroundColor: `${accentHex}0A`, boxShadow: `0 2px 10px -4px ${accentHex}38` }
+                          : undefined
+                      }
                     >
-                      <div className="flex items-center gap-2.5">
-                        <div className={`w-4 h-4 rounded flex items-center justify-center text-[10px] ${
-                          isSel ? 'bg-amber-600 text-white' : 'border border-gray-300'
-                        }`}>
-                          {isSel && <Check size={10} strokeWidth={3} />}
-                        </div>
-                        <span className="text-xs">{addon.name}</span>
-                      </div>
-                      <span className="font-mono text-xs font-semibold text-gray-600">
-                        +₹{addon.price}
+                      <span className="text-[13.5px] font-semibold leading-snug text-zinc-900 min-w-0 break-words">
+                        {addon.name}
                       </span>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span
+                          className="font-mono text-[13px] font-bold tabular-nums"
+                          style={!isBrutalist && isSel ? { color: accentHex } : undefined}
+                        >
+                          +₹{addon.price}
+                        </span>
+                        <span
+                          className={`w-5 h-5 rounded-full flex items-center justify-center transition-all ${
+                            isSel ? 'text-white scale-105' : 'border-[1.5px] border-zinc-300 bg-white'
+                          }`}
+                          style={isSel ? { backgroundColor: isBrutalist ? '#000' : accentHex } : undefined}
+                        >
+                          {isSel && <Check size={11} strokeWidth={3} />}
+                        </span>
+                      </div>
                     </button>
                   );
                 })}
               </div>
             </div>
           )}
-
-          {/* 1-Tap Kitchen Prep Instructions */}
-          <div className="space-y-2">
-            <h3 className={`text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 ${cardStyle === 'brutalist' ? 'text-black' : 'text-gray-500'}`}>
-              <ChefHat size={12} className="text-[#E46254]" />
-              <span>Cooking Preferences (1-Tap)</span>
-            </h3>
-            <div className="flex flex-wrap gap-1.5">
-              {availableTags.map(tag => {
-                const isSel = selectedPrepTags.includes(tag);
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic([30]);
-                      if (isSel) {
-                        setSelectedPrepTags(prev => prev.filter(t => t !== tag));
-                      } else {
-                        setSelectedPrepTags(prev => [...prev, tag]);
-                      }
-                    }}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                      isSel
-                        ? 'bg-[#E46254] text-white border-[#E46254] shadow-2xs font-semibold'
-                        : cardStyle === 'brutalist'
-                        ? 'border border-black bg-white hover:bg-gray-100 text-black'
-                        : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-700'
-                    }`}
-                  >
-                    {tag}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Special Instructions Note Input */}
-          <div>
-            <label className={`block text-[11px] font-bold uppercase tracking-wider mb-1 ${cardStyle === 'brutalist' ? 'text-black' : 'text-gray-500'}`}>
-              Special Note
-            </label>
-            <input
-              type="text"
-              placeholder="e.g., Extra hot, less salt, sauce on the side..."
-              value={customDishNote}
-              onChange={e => setCustomDishNote(e.target.value)}
-              className="w-full px-3 py-2 text-xs border border-gray-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-zinc-900 bg-gray-50 font-medium"
-            />
-          </div>
         </div>
 
         {/* Modal Bottom CTA */}
-        <div className={`p-4 shrink-0 border-t ${cardStyle === 'brutalist' ? 'bg-white border-black border-t-4' : 'bg-gray-50 border-gray-100'}`}>
-          <button 
+        <div className={`p-4 shrink-0 border-t ${isBrutalist ? 'bg-white border-black border-t-4' : 'bg-white border-zinc-100'}`}>
+          <button
+            type="button"
             onClick={handleAddCustomizedItem}
-            className={`w-full py-3.5 px-5 font-bold flex items-center justify-between transition-transform active:translate-y-0 cursor-pointer ${cardStyle === 'brutalist' ? 'rounded-full border-[3px] hover:-translate-y-[2px] font-stencil text-2xl tracking-widest' : `shadow-md text-base hover:opacity-90 active:scale-[0.98] ${radBtnClass}`}`}
-            style={cardStyle === 'brutalist' ? { 
-              backgroundColor: activePalette.accent, 
-              color: activePalette.text, 
-              borderColor: activePalette.border,
-              boxShadow: `4px 4px 0 0 ${activePalette.border}` 
-            } : { backgroundColor: primaryColor, color: '#fff' }}
+            className={`w-full py-3.5 px-5 font-bold flex items-center justify-between transition-all cursor-pointer ${
+              isBrutalist
+                ? 'rounded-full border-[3px] hover:-translate-y-[2px] font-stencil text-2xl tracking-widest'
+                : `shadow-md text-[15px] hover:brightness-105 active:scale-[0.98] ${radBtnClass}`
+            }`}
+            style={
+              isBrutalist
+                ? {
+                    backgroundColor: activePalette.accent,
+                    color: activePalette.text,
+                    borderColor: activePalette.border,
+                    boxShadow: `4px 4px 0 0 ${activePalette.border}`,
+                  }
+                : { backgroundColor: accentHex, color: '#fff' }
+            }
           >
-            <span>Add to Order</span>
-            <span className="font-mono">₹{finalPrice.toFixed(0)}</span>
+            <span className="flex items-center gap-2 truncate">
+              <span>Add to Order</span>
+              {selectedAddons.length > 0 && (
+                <span className="text-[11px] font-semibold bg-white/20 px-2 py-0.5 rounded-full">
+                  +{selectedAddons.length} {selectedAddons.length === 1 ? 'extra' : 'extras'}
+                </span>
+              )}
+            </span>
+            <span className="font-mono font-extrabold bg-black/15 px-3 py-1 rounded-full text-sm shrink-0">
+              ₹{finalPrice.toFixed(0)}
+            </span>
           </button>
         </div>
       </div>
@@ -1605,6 +1951,7 @@ export function CartSheet({
   onUpdateQuantity,
   runningGrandTotal = 0,
   runningTableSubtotal = 0,
+  activeTableOrders = [],
   activeRoundsCount = 0,
   taxSettings,
   partnerSubmittingBy = null,
@@ -1628,23 +1975,28 @@ export function CartSheet({
     if (savedCustomerPhone) setPhone(savedCustomerPhone);
   }, [savedCustomerName, savedCustomerPhone]);
 
-  const subtotal = (cart || []).reduce((acc: number, curr: any) => acc + curr.price, 0);
+  const subtotal = computePaidItemsSubtotal([], cart || []);
 
   const groupedCart = useMemo(() => {
-    const map = new Map<string, { item: any; count: number; unitPrice: number; totalPrice: number; notes?: string }>();
+    const map = new Map<string, { item: any; count: number; unitPrice: number; totalPrice: number; notes?: string; isReward?: boolean }>();
     for (const c of (cart || [])) {
-      const key = `${c.item?.id || c.item?.name || 'unknown'}_${c.item?.portionName || ''}_${c.item?.notes || c.notes || ''}`;
+      const isReward = isFreeRewardCartEntry(c);
+      const unitPrice = isReward ? 0 : Math.max(0, Number(c?.price ?? c?.item?.basePrice ?? 0));
+      const key = isReward
+        ? `free_reward_singleton`
+        : `${c.item?.id || c.item?.name || 'unknown'}_${c.item?.portionName || ''}_${c.item?.notes || c.notes || ''}`;
       const existing = map.get(key);
       if (existing) {
         existing.count += 1;
-        existing.totalPrice += c.price;
+        existing.totalPrice += unitPrice;
       } else {
         map.set(key, { 
           item: c.item, 
           count: 1, 
-          unitPrice: c.price, 
-          totalPrice: c.price,
-          notes: c.item?.notes || c.notes 
+          unitPrice, 
+          totalPrice: unitPrice,
+          notes: c.item?.notes || c.notes,
+          isReward,
         });
       }
     }
@@ -1666,29 +2018,41 @@ export function CartSheet({
 
   const promoCfg = sanitizePromotionsConfig(promotionsConfig);
 
-  // Cart Value Booster: Evaluated across the total dining table spend!
-  const totalTableSpend = (runningTableSubtotal || 0) + subtotal;
+  // Cart Value Booster: Evaluated strictly across paid table spend!
+  const priorPaidSpend =
+    Array.isArray(activeTableOrders) && activeTableOrders.length > 0
+      ? computePaidItemsSubtotal(activeTableOrders)
+      : Math.max(0, Number(runningTableSubtotal || 0));
+  const totalTableSpend = priorPaidSpend + subtotal;
   const boosterMinSpend = promoCfg.cartBoosterMinSpend || 1000;
   const boosterEligible = promoCfg.cartBoosterEnabled && totalTableSpend >= boosterMinSpend;
   const isFreeItemBooster = promoCfg.cartBoosterType === 'FREE_ITEM' && Boolean(promoCfg.cartBoosterFreeItemName);
   const boosterDiscount = boosterEligible && !isFreeItemBooster ? (promoCfg.cartBoosterDiscount || 100) : 0;
 
   const freeRewardCartId = `free_reward_${promoCfg.cartBoosterFreeItemId || 'item'}`;
-  const isFreeRewardInCart = (cart || []).some(
-    (c: any) => c?.isFreeReward || c?.item?.isFreeReward || c?.item?.id === freeRewardCartId
+  const isFreeRewardInCart = (cart || []).some((c: any) => isFreeRewardCartEntry(c));
+  const hasClaimedFreeRewardInSession = hasFreeRewardInOrders(activeTableOrders || []);
+  const hasAlreadyClaimedBoosterTagInSession = (activeTableOrders || []).some(
+    (o: any) => String(o?.status || '').toUpperCase() !== 'CANCELLED' && /\[BOOSTER:/i.test(String(o?.note || ''))
   );
 
-  // Optional Promo Code evaluation on this round's subtotal
+  // Enforce 1 promo coupon per dining session
+  const existingSessionPromos = extractSessionCouponCodes(activeTableOrders || []);
+  const hasExistingSessionPromo = existingSessionPromos.length > 0;
   const matchedPromoObj =
-    promoCfg.couponsEnabled && appliedPromoCode
+    !hasExistingSessionPromo && promoCfg.couponsEnabled && appliedPromoCode
       ? promoCfg.coupons.find((c) => c.code.toUpperCase() === appliedPromoCode.toUpperCase())
       : undefined;
   const promoEval = matchedPromoObj
-    ? evaluateCouponDiscount(matchedPromoObj, subtotal)
+    ? evaluateCouponDiscount(matchedPromoObj, totalTableSpend)
     : { valid: false, discountAmount: 0 };
-  const activePromoDiscount = promoEval.valid ? promoEval.discountAmount : 0;
+  const activePromoDiscount = promoEval.valid ? Math.min(subtotal, promoEval.discountAmount) : 0;
 
   const handleApplyPromoCode = () => {
+    if (hasExistingSessionPromo) {
+      setPromoError(`Code "${existingSessionPromos[0].code}" is already active on this table.`);
+      return;
+    }
     const clean = promoCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
     if (!clean) {
       setPromoError('Enter a promo code.');
@@ -1699,7 +2063,7 @@ export function CartSheet({
       setPromoError(`Code "${clean}" not found.`);
       return;
     }
-    const res = evaluateCouponDiscount(found, subtotal);
+    const res = evaluateCouponDiscount(found, totalTableSpend);
     if (!res.valid) {
       setPromoError(res.reason || 'Code not eligible for this order.');
       return;
@@ -1709,7 +2073,7 @@ export function CartSheet({
     triggerHaptic();
   };
 
-  // Calculate bill taxes dynamically using the taxSettings configuration
+  // Calculate bill taxes dynamically using unified payable engine (handles mixed per-item GST slabs)
   const effectiveTaxSettings: TaxSettings = taxSettings || {
     ...DEFAULT_TAX_SETTINGS,
     gstType: 'REGULAR',
@@ -1718,17 +2082,11 @@ export function CartSheet({
     pricingType: 'EXCLUSIVE',
   };
 
-  const cartBillCalc = calculateBillTaxes({
-    subtotal,
+  const total = computeSingleRoundTotal(cart || [], effectiveTaxSettings, {
     discountAmount: activePromoDiscount,
+    menuItems,
     isDineIn: true,
-    settings: effectiveTaxSettings,
   });
-
-  const isComposition = cartBillCalc.isComposition;
-  const isInclusive = cartBillCalc.isInclusive;
-  const gstAmount = cartBillCalc.totalGst;
-  const total = cartBillCalc.grandTotal;
 
   const radSheetClass = cardStyle === 'brutalist' ? 'rounded-none' : radius === 'sharp' ? 'rounded-none' : radius === 'pill' ? 'rounded-t-[3rem]' : 'rounded-t-3xl';
   const radBtnClass = cardStyle === 'brutalist' ? 'rounded-none' : radius === 'sharp' ? 'rounded-none' : radius === 'pill' ? 'rounded-full' : 'rounded-2xl';
@@ -1755,6 +2113,15 @@ export function CartSheet({
       }
     }
 
+    if (isFreeRewardInCart && (hasClaimedFreeRewardInSession || !boosterEligible || !isFreeItemBooster)) {
+      setInputError(
+        hasClaimedFreeRewardInSession
+          ? 'Free reward has already been claimed on this table. Please remove it from your tray to continue.'
+          : `Spend ₹${Math.max(0, boosterMinSpend - totalTableSpend).toFixed(0)} more (or remove the free reward) to place this order.`
+      );
+      return;
+    }
+
     setInputError(null);
     triggerHaptic();
     submittingLockRef.current = true;
@@ -1771,7 +2138,7 @@ export function CartSheet({
           coinsEarned: 0,
           boosterDiscount,
           boosterTag:
-            boosterEligible && !isFreeItemBooster
+            boosterEligible && !isFreeItemBooster && !hasAlreadyClaimedBoosterTagInSession
               ? `[BOOSTER:FLAT:-₹${promoCfg.cartBoosterDiscount || 100}]`
               : '',
           promoDiscount: activePromoDiscount,
@@ -1849,7 +2216,7 @@ export function CartSheet({
                         {g.item?.name}
                       </h4>
                       {g.notes && (
-                        <p className="text-[11px] text-amber-800 font-medium leading-snug mt-0.5 truncate">
+                        <p className="text-[11px] text-zinc-600 bg-zinc-100/90 border border-zinc-200/70 px-2 py-0.5 rounded-md font-medium leading-snug mt-1 w-fit max-w-full">
                           {g.notes}
                         </p>
                       )}
@@ -1857,44 +2224,63 @@ export function CartSheet({
                     
                     <div className="flex items-center gap-3 shrink-0">
                       {onUpdateQuantity && (
-                        <div className={`flex items-center gap-1 p-0.5 border ${
-                          cardStyle === 'brutalist' 
-                            ? 'border-black bg-white rounded-none' 
-                            : 'rounded-xl border-zinc-200 bg-white shadow-xs'
-                        }`}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic();
-                              onUpdateQuantity(g.item, -1);
-                            }}
-                            className={`w-6 h-6 flex items-center justify-center text-xs font-black transition-all cursor-pointer active:scale-90 ${
-                              cardStyle === 'brutalist'
-                                ? 'bg-yellow-400 text-black border border-black'
-                                : 'rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-800'
-                            }`}
-                          >
-                            -
-                          </button>
-                          <span className="w-5 text-center font-black text-xs text-zinc-900 tabular-nums select-none">
-                            {g.count}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic();
-                              onUpdateQuantity(g.item, 1);
-                            }}
-                            className={`w-6 h-6 flex items-center justify-center text-xs font-black transition-all cursor-pointer active:scale-90 ${
-                              cardStyle === 'brutalist'
-                                ? 'bg-yellow-400 text-black border border-black'
-                                : 'rounded-lg text-white shadow-xs'
-                            }`}
-                            style={cardStyle !== 'brutalist' ? { backgroundColor: primaryColor || '#E46254' } : {}}
-                          >
-                            +
-                          </button>
-                        </div>
+                        g.isReward ? (
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900 font-black text-[11px]">
+                              1× Free
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic();
+                                onUpdateQuantity({ ...g.item, isFreeReward: true }, -1);
+                              }}
+                              className="w-6 h-6 flex items-center justify-center text-xs font-black rounded-lg bg-zinc-100 hover:bg-rose-100 text-zinc-700 hover:text-rose-700 cursor-pointer transition-colors"
+                              title="Remove free reward"
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className={`flex items-center gap-1 p-0.5 border ${
+                            cardStyle === 'brutalist' 
+                              ? 'border-black bg-white rounded-none' 
+                              : 'rounded-xl border-zinc-200 bg-white shadow-xs'
+                          }`}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic();
+                                onUpdateQuantity({ ...g.item, basePrice: g.unitPrice }, -1);
+                              }}
+                              className={`w-6 h-6 flex items-center justify-center text-xs font-black transition-all cursor-pointer active:scale-90 ${
+                                cardStyle === 'brutalist'
+                                  ? 'bg-yellow-400 text-black border border-black'
+                                  : 'rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-800'
+                              }`}
+                            >
+                              -
+                            </button>
+                            <span className="w-5 text-center font-black text-xs text-zinc-900 tabular-nums select-none">
+                              {g.count}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic();
+                                onUpdateQuantity({ ...g.item, basePrice: g.unitPrice }, 1);
+                              }}
+                              className={`w-6 h-6 flex items-center justify-center text-xs font-black transition-all cursor-pointer active:scale-90 ${
+                                cardStyle === 'brutalist'
+                                  ? 'bg-yellow-400 text-black border border-black'
+                                  : 'rounded-lg text-white shadow-xs'
+                              }`}
+                              style={cardStyle !== 'brutalist' ? { backgroundColor: primaryColor || '#E46254' } : {}}
+                            >
+                              +
+                            </button>
+                          </div>
+                        )
                       )}
                       <span className={`text-[14px] font-black tabular-nums font-mono min-w-[50px] text-right ${cardStyle === 'brutalist' ? 'text-black' : 'text-zinc-900'}`}>
                         ₹{g.totalPrice.toFixed(0)}
@@ -1919,32 +2305,42 @@ export function CartSheet({
 
               {/* CART PRIVILEGE (FLAT OFF OR FREE DISH UNLOCK) */}
               {promoCfg.cartBoosterEnabled && (
-                <div className="p-4 rounded-2xl bg-gradient-to-br from-zinc-950 via-zinc-900 to-zinc-950 text-white shadow-md border border-white/10 relative overflow-hidden">
-                  <div className="absolute top-0 right-0 w-32 h-32 bg-amber-400/10 rounded-full blur-2xl pointer-events-none" />
-                  
+                <div
+                  className={`p-3.5 transition-all ${
+                    cardStyle === 'brutalist' ? 'rounded-none border-2 border-black' : 'rounded-2xl border'
+                  } ${
+                    boosterEligible
+                      ? 'bg-emerald-50/85 border-emerald-200/90 text-zinc-900 shadow-2xs'
+                      : 'bg-white border-zinc-200/90 text-zinc-900 shadow-[0_2px_10px_-4px_rgba(0,0,0,0.05)]'
+                  }`}
+                >
                   {boosterEligible ? (
-                    <div className="flex items-center justify-between gap-2 text-xs relative z-10">
+                    <div className="flex items-center justify-between gap-2.5 text-xs">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-7 h-7 rounded-full bg-amber-400/20 text-amber-300 flex items-center justify-center shrink-0">
-                          {isFreeItemBooster ? <Gift size={14} /> : <Check size={14} strokeWidth={3} />}
+                        <div className="w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                          {isFreeItemBooster ? <Gift size={14} /> : <Check size={14} strokeWidth={2.5} />}
                         </div>
                         <div className="min-w-0">
-                          <span className="block font-black text-sm text-amber-300 tracking-tight truncate">
+                          <span className="block font-bold text-[13px] text-emerald-950 tracking-tight truncate">
                             {isFreeItemBooster
-                              ? `Free ${promoCfg.cartBoosterFreeItemName} Unlocked!`
-                              : 'VIP Privilege Unlocked!'}
+                              ? `Free ${promoCfg.cartBoosterFreeItemName} unlocked`
+                              : 'Table privilege applied'}
                           </span>
-                          <span className="text-[11px] text-zinc-300 font-medium block truncate">
+                          <span className="text-[11px] text-emerald-800/85 font-medium block truncate">
                             {isFreeItemBooster
-                              ? `Complimentary gift worth ₹${promoCfg.cartBoosterFreeItemValue || 0}`
-                              : `Flat ₹${promoCfg.cartBoosterDiscount || 100} privilege applied to final table bill`}
+                              ? `Complimentary treat worth ₹${promoCfg.cartBoosterFreeItemValue || 0}`
+                              : `Flat ₹${promoCfg.cartBoosterDiscount || 100} saved on final table bill`}
                           </span>
                         </div>
                       </div>
                       {isFreeItemBooster ? (
-                        isFreeRewardInCart ? (
-                          <span className="text-[11px] font-bold text-emerald-300 bg-emerald-500/20 border border-emerald-400/30 px-2.5 py-1 rounded-full shrink-0">
-                            Claimed ✓
+                        hasClaimedFreeRewardInSession ? (
+                          <span className="text-[11px] font-bold text-emerald-800 bg-white border border-emerald-200 px-2.5 py-1 rounded-full shrink-0 shadow-2xs">
+                            Claimed on Table ✓
+                          </span>
+                        ) : isFreeRewardInCart ? (
+                          <span className="text-[11px] font-bold text-emerald-800 bg-white border border-emerald-200 px-2.5 py-1 rounded-full shrink-0 shadow-2xs">
+                            Added ✓
                           </span>
                         ) : (
                           <button
@@ -1964,37 +2360,52 @@ export function CartSheet({
                                 );
                               }
                             }}
-                            className="px-3 py-1.5 rounded-full bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black text-[11px] cursor-pointer shrink-0 transition-colors"
+                            className="px-3 py-1.5 rounded-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px] cursor-pointer shrink-0 transition-colors shadow-2xs"
                           >
-                            + Claim ₹0
+                            + Claim Free
                           </button>
                         )
                       ) : (
-                        <span className="text-xs font-black uppercase tracking-wider text-amber-300 bg-amber-400/15 border border-amber-400/30 px-2.5 py-1 rounded-full font-mono shrink-0">
+                        <span className="text-xs font-bold tracking-tight text-emerald-800 bg-white border border-emerald-200 px-2.5 py-1 rounded-full font-mono shrink-0 shadow-2xs">
                           -₹{promoCfg.cartBoosterDiscount || 100}
                         </span>
                       )}
                     </div>
                   ) : (
-                    <div className="relative z-10 space-y-2.5">
+                    <div className="space-y-2.5">
                       <div className="flex justify-between items-center text-xs gap-2">
-                        <span className="font-bold tracking-tight text-amber-300 flex items-center gap-1.5 shrink-0">
-                          <Sparkles size={13} className="text-amber-400" />
-                          <span>Cart Privilege</span>
+                        <span className="font-bold tracking-tight text-zinc-900 flex items-center gap-1.5 shrink-0">
+                          <span
+                            className="w-6 h-6 rounded-full flex items-center justify-center shrink-0"
+                            style={{
+                              backgroundColor: `${primaryColor || '#18181b'}15`,
+                              color: primaryColor || '#18181b',
+                            }}
+                          >
+                            {isFreeItemBooster ? <Gift size={12} /> : <Sparkles size={12} />}
+                          </span>
+                          <span>{isFreeItemBooster ? 'Complimentary Treat' : 'Table Privilege'}</span>
                         </span>
-                        <span className="font-mono text-zinc-300 text-[11px] text-right">
-                          Add <span className="font-bold text-amber-300 font-mono">₹{Math.max(0, boosterMinSpend - totalTableSpend).toFixed(0)}</span> more for{' '}
-                          <span className="font-bold text-white font-mono">
+                        <span className="text-zinc-600 text-[11.5px] text-right font-medium">
+                          Add{' '}
+                          <span className="font-bold text-zinc-950 font-mono">
+                            ₹{Math.max(0, boosterMinSpend - totalTableSpend).toFixed(0)}
+                          </span>{' '}
+                          for{' '}
+                          <span className="font-bold" style={{ color: primaryColor || '#18181b' }}>
                             {isFreeItemBooster
                               ? `FREE ${promoCfg.cartBoosterFreeItemName}`
                               : `Flat ₹${promoCfg.cartBoosterDiscount || 100} OFF`}
                           </span>
                         </span>
                       </div>
-                      <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
-                        <div 
-                          className="h-full bg-gradient-to-r from-amber-400 to-amber-300 rounded-full transition-all duration-300 shadow-[0_0_10px_rgba(251,191,36,0.5)]"
-                          style={{ width: `${Math.min(100, (totalTableSpend / boosterMinSpend) * 100)}%` }}
+                      <div className="w-full h-1.5 bg-zinc-100 rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${Math.min(100, (totalTableSpend / boosterMinSpend) * 100)}%`,
+                            backgroundColor: primaryColor || '#18181b',
+                          }}
                         />
                       </div>
                     </div>
@@ -2005,7 +2416,14 @@ export function CartSheet({
               {/* QUIET OPTIONAL PROMO CODE INPUT */}
               {promoCfg.couponsEnabled && promoCfg.coupons.some((c) => c.active) && (
                 <div className="space-y-2">
-                  {activePromoDiscount > 0 && appliedPromoCode ? (
+                  {hasExistingSessionPromo ? (
+                    <div className="px-3.5 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200/70 flex items-center gap-2 text-xs text-emerald-800">
+                      <Tag size={13} className="text-emerald-700 shrink-0" />
+                      <span className="font-semibold">
+                        Promo <span className="font-mono font-bold">{existingSessionPromos[0].code}</span> is already active on this table
+                      </span>
+                    </div>
+                  ) : activePromoDiscount > 0 && appliedPromoCode ? (
                     <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200/80 flex items-center justify-between text-xs">
                       <div className="flex items-center gap-2">
                         <Tag size={13} className="text-emerald-700" />
@@ -2145,30 +2563,20 @@ export function CartSheet({
 
         </div>
 
-        {/* BOTTOM ACTION BAR - DIRECT FIRE TO KITCHEN */}
+        {/* BOTTOM ACTION BAR - SLIDE TO FIRE TO KITCHEN */}
         {cart.length > 0 && (
           <div className={`p-4 shrink-0 ${cardStyle === 'brutalist' ? 'bg-white border-t-[3px] border-black' : 'bg-gray-50 border-t border-gray-100'}`} style={cardStyle === 'brutalist' ? { backgroundColor: activePalette.bg, borderColor: activePalette.border } : {}}>
-            <button 
-              disabled={isSubmitting || Boolean(partnerSubmittingBy)}
-              onClick={handleDirectFireToKitchen}
-              className={`w-full py-4 px-5 font-bold flex items-center justify-between transition-transform active:translate-y-0 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed ${cardStyle === 'brutalist' ? 'rounded-full border-[3px] hover:-translate-y-[2px] font-stencil text-2xl tracking-widest' : `shadow-md text-base hover:opacity-90 active:scale-[0.98] ${radBtnClass}`}`}
-              style={cardStyle === 'brutalist' ? { backgroundColor: activePalette.accent, color: activePalette.text, borderColor: activePalette.border, boxShadow: `4px 4px 0 0 ${activePalette.border}` } : { backgroundColor: primaryColor, color: '#fff' }}
-            >
-              {isSubmitting || partnerSubmittingBy ? (
-                <div className="flex items-center justify-center gap-2 w-full">
-                  <Loader2 size={18} className="animate-spin" />
-                  <span>{partnerSubmittingBy ? `${partnerSubmittingBy} is sending order...` : 'Sending to Kitchen...'}</span>
-                </div>
-              ) : (
-                <>
-                  <span className="flex items-center gap-2">
-                    <Flame size={18} className="text-amber-300" />
-                    <span>{hasActiveSession ? 'Add to Table Order' : 'Confirm & Place Order'}</span>
-                  </span>
-                  <span className="font-mono text-base font-extrabold">₹{total.toFixed(2)}</span>
-                </>
-              )}
-            </button>
+            <SlideToSendBar
+              total={total}
+              hasActiveSession={hasActiveSession}
+              isSubmitting={isSubmitting}
+              partnerSubmittingBy={partnerSubmittingBy}
+              primaryColor={primaryColor}
+              cardStyle={cardStyle}
+              activePalette={activePalette}
+              radBtnClass={radBtnClass}
+              onSlideComplete={handleDirectFireToKitchen}
+            />
           </div>
         )}
 

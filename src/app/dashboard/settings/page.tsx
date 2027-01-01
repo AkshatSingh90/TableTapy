@@ -37,7 +37,11 @@ import {
   Eye,
   EyeOff,
   QrCode,
-  ArrowRight
+  ArrowRight,
+  MapPin,
+  Crosshair,
+  Navigation,
+  ExternalLink
 } from "lucide-react";
 import Link from "next/link";
 import { createClient } from "@/utils/supabase/client";
@@ -86,6 +90,16 @@ import {
   calculateBillTaxes 
 } from "@/utils/tax";
 import { validateGstin } from "@/utils/gstCompliance";
+import {
+  GEO_RADIUS_PRESETS,
+  GeoFenceActionMode,
+  GeoFenceRadiusMeters,
+  captureBrowserLocation,
+  normalizeGeoActionMode,
+  normalizeGeoRadiusMeters,
+  parseCoordinatesInput,
+  sanitizeCoordinate,
+} from "@/utils/venueGeolocation";
 
 export default function SettingsPage() {
   const supabase = createClient();
@@ -102,6 +116,17 @@ export default function SettingsPage() {
   // QR Menu Order Security Mode: 'PIN_DIRECT_FIRE' vs 'OPEN_STAFF_APPROVAL'
   const [qrOrderMode, setQrOrderMode] = useState<'PIN_DIRECT_FIRE' | 'OPEN_STAFF_APPROVAL'>('PIN_DIRECT_FIRE');
   const [qrApprovalScope, setQrApprovalScope] = useState<'FIRST_ORDER_ONLY' | 'EVERY_ORDER'>('FIRST_ORDER_ONLY');
+
+  // Venue Geolocation Guard
+  const [geoFenceEnabled, setGeoFenceEnabled] = useState<boolean>(false);
+  const [geoFenceLat, setGeoFenceLat] = useState<string>('');
+  const [geoFenceLng, setGeoFenceLng] = useState<string>('');
+  const [geoFenceRadiusMeters, setGeoFenceRadiusMeters] = useState<GeoFenceRadiusMeters>(80);
+  const [geoFenceAction, setGeoFenceAction] = useState<GeoFenceActionMode>('SMART_CONFIRM');
+  const [geoFenceAddress, setGeoFenceAddress] = useState<string>('');
+  const [geoPasteInput, setGeoPasteInput] = useState<string>('');
+  const [locatingVenue, setLocatingVenue] = useState<boolean>(false);
+  const [geoPinFeedback, setGeoPinFeedback] = useState<{ type: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
   // Billing & Settlement Mode: 'STAFF_ASSISTED' or 'SELF_PAY'
   const [billingMode, setBillingMode] = useState<'STAFF_ASSISTED' | 'SELF_PAY'>('STAFF_ASSISTED');
@@ -211,6 +236,15 @@ export default function SettingsPage() {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const isLoadedRef = useRef(false);
 
+  const applyGeoFromConfig = (cfg: RestaurantConfig) => {
+    setGeoFenceEnabled(Boolean(cfg.geoFenceEnabled));
+    setGeoFenceLat(typeof cfg.geoFenceLat === 'number' ? String(cfg.geoFenceLat) : '');
+    setGeoFenceLng(typeof cfg.geoFenceLng === 'number' ? String(cfg.geoFenceLng) : '');
+    setGeoFenceRadiusMeters(normalizeGeoRadiusMeters(cfg.geoFenceRadiusMeters));
+    setGeoFenceAction(normalizeGeoActionMode(cfg.geoFenceAction));
+    setGeoFenceAddress(cfg.geoFenceAddress || '');
+  };
+
   useEffect(() => {
     if (isLoadedRef.current) return;
 
@@ -238,6 +272,7 @@ export default function SettingsPage() {
           fetchAdminPinFromCloud(supabase, restId).then((pin) => {
             if (pin) setAdminPinCurrent(pin);
           }).catch(() => {});
+          let loadedFromCloud = false;
           const { data: rest } = await supabase.from('restaurants').select('*').eq('id', restId).single();
           if (rest) {
             if (rest.name) setRestaurantName(rest.name);
@@ -247,12 +282,18 @@ export default function SettingsPage() {
 
             // Populate settings from Supabase if present
             if (rest.bg_image) {
-              let hasCloudTax = false;
+              let hasCloudConfig = false;
               let parsedBg: any = null;
               try {
                 parsedBg = typeof rest.bg_image === 'string' ? JSON.parse(rest.bg_image) : rest.bg_image;
-                if (parsedBg && (parsedBg.taxSettings || parsedBg.gstType)) {
-                  hasCloudTax = true;
+                if (
+                  parsedBg &&
+                  (parsedBg.taxSettings ||
+                    parsedBg.gstType ||
+                    parsedBg.qrOrderMode ||
+                    typeof parsedBg.geoFenceEnabled === 'boolean')
+                ) {
+                  hasCloudConfig = true;
                 }
                 if (parsedBg?.upiId) {
                   setUpiId(parsedBg.upiId);
@@ -262,7 +303,8 @@ export default function SettingsPage() {
               } catch {}
 
               const cloudConfig = parseConfigFromRestaurant(rest);
-              if (hasCloudTax) {
+              if (hasCloudConfig) {
+                loadedFromCloud = true;
                 setTaxSettings(cloudConfig.taxSettings);
                 setQrOrderMode(cloudConfig.qrOrderMode);
                 setQrApprovalScope(cloudConfig.qrApprovalScope === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY');
@@ -282,6 +324,8 @@ export default function SettingsPage() {
                 setShiftBlindClose(cloudConfig.shiftBlindClose !== false);
                 setShiftDefaultFloat(typeof cloudConfig.shiftDefaultFloat === 'number' ? cloudConfig.shiftDefaultFloat : 1500);
                 setDefaultPosMode(cloudConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
+                applyGeoFromConfig(cloudConfig);
+                saveRestaurantConfig(cloudConfig, restId);
                 if (parsedBg?.printerSettings) {
                   const ps = parsedBg.printerSettings;
                   if (ps.selectedPrinter) setSelectedPrinter(ps.selectedPrinter);
@@ -309,27 +353,30 @@ export default function SettingsPage() {
             }
           }
 
-          // Fallback to local stored config
-          const localConfig = getStoredRestaurantConfig(restId);
-          setTaxSettings(localConfig.taxSettings);
-          setQrOrderMode(localConfig.qrOrderMode);
-          setQrApprovalScope(localConfig.qrApprovalScope === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY');
-          setBillingMode(localConfig.billingMode);
-          setPaperWidth(localConfig.paperWidth);
-          setPrintCopies(localConfig.printCopies);
-          setAutoPrintOnSettle(localConfig.autoPrintOnSettle);
-          setKitchenRoutingMode(localConfig.kitchenRoutingMode || 'BOTH');
-          setDineInSettleMode(localConfig.dineInSettleMode === 'TWO_STEP_HOLD' ? 'TWO_STEP_HOLD' : 'ONE_CLICK_FREE');
-          setTakeawayFlowMode(localConfig.takeawayFlowMode || 'EXPRESS');
-          setTakeawayTokenStart(localConfig.takeawayTokenStart === 101 ? 101 : 1);
-          setAutoPrintTakeawayKot(localConfig.autoPrintTakeawayKot !== false);
-          setTakeawayPackagingMode(localConfig.takeawayPackagingMode === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT');
-          setTakeawayBagPrice(typeof localConfig.takeawayBagPrice === 'number' ? localConfig.takeawayBagPrice : 5);
-          setTakeawayBoxPrice(typeof localConfig.takeawayBoxPrice === 'number' ? localConfig.takeawayBoxPrice : 15);
-          setShiftRequireOpen(Boolean(localConfig.shiftRequireOpen));
-          setShiftBlindClose(localConfig.shiftBlindClose !== false);
-          setShiftDefaultFloat(typeof localConfig.shiftDefaultFloat === 'number' ? localConfig.shiftDefaultFloat : 1500);
-          setDefaultPosMode(localConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
+          // Fallback to local stored config only when cloud config isn't present
+          if (!loadedFromCloud) {
+            const localConfig = getStoredRestaurantConfig(restId);
+            setTaxSettings(localConfig.taxSettings);
+            setQrOrderMode(localConfig.qrOrderMode);
+            setQrApprovalScope(localConfig.qrApprovalScope === 'EVERY_ORDER' ? 'EVERY_ORDER' : 'FIRST_ORDER_ONLY');
+            setBillingMode(localConfig.billingMode);
+            setPaperWidth(localConfig.paperWidth);
+            setPrintCopies(localConfig.printCopies);
+            setAutoPrintOnSettle(localConfig.autoPrintOnSettle);
+            setKitchenRoutingMode(localConfig.kitchenRoutingMode || 'BOTH');
+            setDineInSettleMode(localConfig.dineInSettleMode === 'TWO_STEP_HOLD' ? 'TWO_STEP_HOLD' : 'ONE_CLICK_FREE');
+            setTakeawayFlowMode(localConfig.takeawayFlowMode || 'EXPRESS');
+            setTakeawayTokenStart(localConfig.takeawayTokenStart === 101 ? 101 : 1);
+            setAutoPrintTakeawayKot(localConfig.autoPrintTakeawayKot !== false);
+            setTakeawayPackagingMode(localConfig.takeawayPackagingMode === 'PER_ITEM' ? 'PER_ITEM' : 'FLAT');
+            setTakeawayBagPrice(typeof localConfig.takeawayBagPrice === 'number' ? localConfig.takeawayBagPrice : 5);
+            setTakeawayBoxPrice(typeof localConfig.takeawayBoxPrice === 'number' ? localConfig.takeawayBoxPrice : 15);
+            setShiftRequireOpen(Boolean(localConfig.shiftRequireOpen));
+            setShiftBlindClose(localConfig.shiftBlindClose !== false);
+            setShiftDefaultFloat(typeof localConfig.shiftDefaultFloat === 'number' ? localConfig.shiftDefaultFloat : 1500);
+            setDefaultPosMode(localConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
+            applyGeoFromConfig(localConfig);
+          }
           isLoadedRef.current = true;
         } else {
           const genericConfig = getStoredRestaurantConfig();
@@ -352,6 +399,7 @@ export default function SettingsPage() {
           setShiftBlindClose(genericConfig.shiftBlindClose !== false);
           setShiftDefaultFloat(typeof genericConfig.shiftDefaultFloat === 'number' ? genericConfig.shiftDefaultFloat : 1500);
           setDefaultPosMode(genericConfig.defaultPosMode === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN');
+          applyGeoFromConfig(genericConfig);
           isLoadedRef.current = true;
         }
 
@@ -961,7 +1009,67 @@ export default function SettingsPage() {
     }
   };
 
+  const handleCaptureVenueLocation = async () => {
+    setLocatingVenue(true);
+    setGeoPinFeedback(null);
+    try {
+      const res = await captureBrowserLocation({ enableHighAccuracy: true, timeoutMs: 8500, maximumAgeMs: 0 });
+      if (!res.ok || res.lat === undefined || res.lng === undefined) {
+        const msg =
+          res.errorStatus === 'DENIED'
+            ? 'Browser blocked location access. Allow Location in browser site settings or paste your Google Maps coordinates below.'
+            : res.errorStatus === 'TIMEOUT'
+            ? 'GPS took too long indoors. Step near the entrance or paste your Google Maps pin below.'
+            : 'Location services unavailable on this device. Paste your Google Maps coordinates below.';
+        setGeoPinFeedback({ type: 'error', message: msg });
+        return;
+      }
+      setGeoFenceLat(res.lat.toFixed(6));
+      setGeoFenceLng(res.lng.toFixed(6));
+      if (!geoFenceEnabled) setGeoFenceEnabled(true);
+      const acc = res.accuracyMeters ?? 999;
+      if (acc > 100) {
+        setGeoPinFeedback({
+          type: 'warning',
+          message: `Captured (±${acc}m laptop/Wi-Fi drift). Verify on Google Maps below or paste exact Google Maps coordinates for pinpoint accuracy.`,
+        });
+      } else {
+        setGeoPinFeedback({
+          type: 'success',
+          message: `Venue location pinned accurately (±${acc}m accuracy). Click Save Settings to apply.`,
+        });
+      }
+    } finally {
+      setLocatingVenue(false);
+    }
+  };
+
+  const handleApplyGeoPaste = (raw: string) => {
+    setGeoPasteInput(raw);
+    const parsed = parseCoordinatesInput(raw);
+    if (parsed) {
+      setGeoFenceLat(parsed.lat.toFixed(6));
+      setGeoFenceLng(parsed.lng.toFixed(6));
+      setGeoPinFeedback({
+        type: 'success',
+        message: `Parsed coordinates (${parsed.lat.toFixed(6)}, ${parsed.lng.toFixed(6)}). Click Save Settings to lock them in.`,
+      });
+    }
+  };
+
   const handleSave = async () => {
+    const cleanLat = sanitizeCoordinate(geoFenceLat, 'lat');
+    const cleanLng = sanitizeCoordinate(geoFenceLng, 'lng');
+    if (geoFenceEnabled && (cleanLat === null || cleanLng === null)) {
+      setActiveTab('SECURITY');
+      setGeoPinFeedback({
+        type: 'error',
+        message: 'Pin or paste valid Latitude & Longitude before saving with Location Guard enabled.',
+      });
+      showDashboardAlert('Please pin or paste restaurant coordinates before saving Location Guard.', 'error');
+      return;
+    }
+
     setSaving(true);
     try {
       // Persist local thermal hardware preferences
@@ -1001,7 +1109,13 @@ export default function SettingsPage() {
         shiftRequireOpen,
         shiftBlindClose,
         shiftDefaultFloat,
-        upiId: upiId || taxSettings.upiId || ''
+        upiId: upiId || taxSettings.upiId || '',
+        geoFenceEnabled,
+        geoFenceLat: cleanLat,
+        geoFenceLng: cleanLng,
+        geoFenceRadiusMeters: normalizeGeoRadiusMeters(geoFenceRadiusMeters),
+        geoFenceAction: normalizeGeoActionMode(geoFenceAction),
+        geoFenceAddress: geoFenceAddress.trim(),
       };
 
       // 1. Resolve restaurant id reliably
@@ -1870,6 +1984,286 @@ export default function SettingsPage() {
                     >
                       Every Order
                     </button>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* 1b. Venue Geolocation Guard (Anti-Prank Geofence) */}
+            <section className="bg-white rounded-2xl border border-zinc-200/80 p-6 shadow-xs sm:p-7 space-y-5">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base font-bold text-zinc-900 tracking-tight">
+                      Geolocation Ordering Menu (Anti-Prank Guard)
+                    </h2>
+                    <span
+                      className={`text-[10.5px] font-bold px-2 py-0.5 rounded-full border ${
+                        geoFenceEnabled
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-zinc-100 text-zinc-500 border-zinc-200/80'
+                      }`}
+                    >
+                      {geoFenceEnabled ? 'Active' : 'Off'}
+                    </span>
+                  </div>
+                  <p className="text-zinc-500 text-xs leading-relaxed max-w-xl">
+                    Confirms the customer is physically inside your venue before Round 1 enters the kitchen.
+                    Menu browsing is never blocked, and Round 2+ on active tables fire immediately.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={geoFenceEnabled}
+                  aria-label="Enable Geolocation Ordering Guard"
+                  onClick={() => setGeoFenceEnabled((prev) => !prev)}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none ${
+                    geoFenceEnabled ? 'bg-[#E46254]' : 'bg-zinc-200'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ${
+                      geoFenceEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {geoFenceEnabled && (
+                <div className="space-y-5 pt-4 border-t border-zinc-100 animate-in fade-in duration-150">
+                  {/* Step 1: Venue Pin Coordinates */}
+                  <div className="p-4 rounded-2xl bg-zinc-50/80 border border-zinc-200/80 space-y-3.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-xs font-bold text-zinc-900 flex items-center gap-1.5">
+                          <MapPin size={14} className="text-[#E46254]" />
+                          <span>1. Pin Your Restaurant Location</span>
+                        </h3>
+                        <p className="text-[11px] text-zinc-500 mt-0.5">
+                          Stand near the dining area or paste coordinates directly from Google Maps.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={locatingVenue}
+                        onClick={handleCaptureVenueLocation}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-60 text-white text-xs font-semibold transition-all cursor-pointer shrink-0 active:scale-95"
+                      >
+                        {locatingVenue ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <Crosshair size={13} />
+                        )}
+                        <span>{locatingVenue ? 'Getting GPS...' : 'Use Current Location'}</span>
+                      </button>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-zinc-600 mb-1">
+                        Quick Paste (Google Maps Link or &quot;Lat, Lng&quot;)
+                      </label>
+                      <input
+                        type="text"
+                        value={geoPasteInput}
+                        onChange={(e) => handleApplyGeoPaste(e.target.value)}
+                        placeholder="e.g. 19.076090, 72.877426 or paste Google Maps URL"
+                        className="w-full px-3 py-2 text-xs bg-white border border-zinc-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-zinc-900 font-medium"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-zinc-600 mb-1">
+                          Latitude
+                        </label>
+                        <input
+                          type="text"
+                          value={geoFenceLat}
+                          onChange={(e) => setGeoFenceLat(e.target.value)}
+                          placeholder="e.g. 19.076090"
+                          className="w-full px-3 py-2 text-xs font-mono bg-white border border-zinc-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-zinc-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-zinc-600 mb-1">
+                          Longitude
+                        </label>
+                        <input
+                          type="text"
+                          value={geoFenceLng}
+                          onChange={(e) => setGeoFenceLng(e.target.value)}
+                          placeholder="e.g. 72.877426"
+                          className="w-full px-3 py-2 text-xs font-mono bg-white border border-zinc-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-zinc-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-zinc-600 mb-1">
+                          Landmark Label (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={geoFenceAddress}
+                          onChange={(e) => setGeoFenceAddress(e.target.value)}
+                          placeholder="e.g. Ground Floor Dining"
+                          className="w-full px-3 py-2 text-xs bg-white border border-zinc-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-zinc-900"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      {geoPinFeedback ? (
+                        <span
+                          className={`text-[11px] font-medium flex items-center gap-1.5 ${
+                            geoPinFeedback.type === 'error'
+                              ? 'text-rose-600'
+                              : geoPinFeedback.type === 'warning'
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          <Info size={12} className="shrink-0" />
+                          <span>{geoPinFeedback.message}</span>
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-zinc-500">
+                          {sanitizeCoordinate(geoFenceLat, 'lat') !== null && sanitizeCoordinate(geoFenceLng, 'lng') !== null
+                            ? `Active Pin: ${Number(geoFenceLat).toFixed(5)}, ${Number(geoFenceLng).toFixed(5)}`
+                            : 'No venue coordinates pinned yet.'}
+                        </span>
+                      )}
+
+                      {sanitizeCoordinate(geoFenceLat, 'lat') !== null &&
+                        sanitizeCoordinate(geoFenceLng, 'lng') !== null && (
+                          <a
+                            href={`https://www.google.com/maps?q=${encodeURIComponent(
+                              `${Number(geoFenceLat).toFixed(6)},${Number(geoFenceLng).toFixed(6)}`
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#E46254] hover:underline shrink-0"
+                          >
+                            <span>Verify Pin on Maps</span>
+                            <ExternalLink size={11} />
+                          </a>
+                        )}
+                    </div>
+                  </div>
+
+                  {/* Step 2: Realistic Venue Radius */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <h3 className="text-xs font-bold text-zinc-900 flex items-center gap-1.5">
+                          <Navigation size={13} className="text-[#E46254]" />
+                          <span>2. Dining Area Radius</span>
+                        </h3>
+                        <p className="text-[11px] text-zinc-500 mt-0.5">
+                          Realistic restaurant footprint (automatically tolerates up to ±40m indoor signal drift).
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {GEO_RADIUS_PRESETS.map((preset) => {
+                        const isSelected = geoFenceRadiusMeters === preset.meters;
+                        return (
+                          <button
+                            key={preset.meters}
+                            type="button"
+                            onClick={() => setGeoFenceRadiusMeters(preset.meters)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              isSelected
+                                ? 'border-[#E46254] bg-[#E46254]/5 ring-1 ring-[#E46254]/20'
+                                : 'border-zinc-200 bg-white hover:border-zinc-300'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-sm font-black text-zinc-900 font-mono">
+                                {preset.label}
+                              </span>
+                              {isSelected && (
+                                <span className="w-4 h-4 rounded-full bg-[#E46254] text-white flex items-center justify-center">
+                                  <Check size={10} strokeWidth={3} />
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[11px] text-zinc-500 font-medium block mt-0.5">
+                              {preset.subtitle}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Step 3: Fallback Behavior when GPS Fails or Outside Radius */}
+                  <div className="space-y-2.5">
+                    <div>
+                      <h3 className="text-xs font-bold text-zinc-900 flex items-center gap-1.5">
+                        <ShieldCheck size={13} className="text-[#E46254]" />
+                        <span>3. If Guest Is Outside Range or GPS Is Blocked</span>
+                      </h3>
+                      <p className="text-[11px] text-zinc-500 mt-0.5">
+                        Choose how real-world indoor GPS failures, denied permissions, or remote orders behave.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {[
+                        {
+                          mode: 'SMART_CONFIRM' as GeoFenceActionMode,
+                          title: 'Smart Staff Confirm',
+                          badge: 'Recommended',
+                          desc: 'Holds order out of kitchen and alerts Captain & POS with distance/reason for 1-tap Confirm or Decline.',
+                        },
+                        {
+                          mode: 'PIN_OR_CONFIRM' as GeoFenceActionMode,
+                          title: 'Table Code + Confirm',
+                          badge: 'Hybrid',
+                          desc: 'Asks for the 4-digit Table Code when GPS fails, or lets guest send a confirmation request to Captain.',
+                        },
+                        {
+                          mode: 'STRICT_BLOCK' as GeoFenceActionMode,
+                          title: 'Strict Dine-In Lock',
+                          badge: 'Strict',
+                          desc: 'Blocks QR ordering when outside radius or GPS is denied; guest must retry GPS or call server.',
+                        },
+                      ].map((opt) => {
+                        const active = geoFenceAction === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            onClick={() => setGeoFenceAction(opt.mode)}
+                            className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                              active
+                                ? 'border-[#E46254] bg-[#E46254]/5 ring-1 ring-[#E46254]/20'
+                                : 'border-zinc-200 bg-white hover:border-zinc-300'
+                            }`}
+                          >
+                            <div>
+                              <div className="flex items-center justify-between gap-2 mb-1">
+                                <span className="text-xs font-bold text-zinc-900">{opt.title}</span>
+                                <span
+                                  className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded ${
+                                    active
+                                      ? 'bg-[#E46254] text-white'
+                                      : 'bg-zinc-100 text-zinc-600'
+                                  }`}
+                                >
+                                  {opt.badge}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-500 leading-relaxed">
+                                {opt.desc}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               )}

@@ -1,4 +1,5 @@
 import { calculateMixedBillTaxes, getFinancialYearLabel, TaxSettings, TaxSlabBreakdown } from "./tax";
+import { isFreeRewardCartEntry } from "./promotionsEngine";
 
 export interface IssuedInvoiceRow {
   id?: string;
@@ -161,14 +162,18 @@ export async function persistImmutableInvoice(params: {
   if (!restaurantId || !orderId) return null;
 
   const fy = getFinancialYearLabel(new Date());
-  const taxableItems = (items || []).map((it: any) => ({
-    name: String(it.name || it.item?.name || "Item"),
-    quantity: Math.max(1, Number(it.quantity || 1)),
-    unitPrice: Number(it.price ?? it.item?.basePrice ?? 0),
-    gstRate: it.gstRate ?? it.item?.gstRate ?? null,
-    hsnCode: it.hsnCode ?? it.item?.hsnCode ?? "996331",
-    isAlcohol: Boolean(it.isAlcohol),
-  }));
+  const taxableItems = (items || [])
+    .filter((it: any) => it && !(it?.isVoided || it?.is_voided || it?.voided))
+    .map((it: any) => ({
+      name: String(it.name || it.item?.name || "Item"),
+      quantity: Math.max(1, Number(it.quantity || 1)),
+      unitPrice: isFreeRewardCartEntry(it)
+        ? 0
+        : Math.max(0, Number(it.price ?? it.item?.basePrice ?? 0)),
+      gstRate: it.gstRate ?? it.item?.gstRate ?? null,
+      hsnCode: it.hsnCode ?? it.item?.hsnCode ?? "996331",
+      isAlcohol: Boolean(it.isAlcohol),
+    }));
 
   const calc = calculateMixedBillTaxes({
     items: taxableItems,

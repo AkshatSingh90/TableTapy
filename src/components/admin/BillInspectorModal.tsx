@@ -14,7 +14,8 @@ import {
 } from "lucide-react";
 import { formatInr } from "@/utils/adminConfig";
 import { BillIntelligence, classifyTender, isTakeawayOrder, parseOrderLineItems } from "@/utils/ownerIntelligence";
-import { calculateBillTaxes, TaxSettings } from "@/utils/tax";
+import { computeTablePayableSummary } from "@/utils/paymentHelpers";
+import { TaxSettings } from "@/utils/tax";
 
 export function BillInspectorModal({
   bill,
@@ -50,13 +51,12 @@ export function BillInspectorModal({
   }, [bill?.id, intel?.b2b.gstin, intel?.b2b.company]);
 
   const lines = parseOrderLineItems(bill);
-  const subtotal = lines.reduce((s, l) => s + l.revenue, 0);
   const takeaway = isTakeawayOrder(bill);
-  const taxCalc = calculateBillTaxes({
-    subtotal,
+  const summary = computeTablePayableSummary([bill], taxSettings, undefined, {
     isDineIn: !takeaway,
-    settings: taxSettings,
   });
+  const subtotal = summary.subtotal;
+  const taxCalc = summary.billCalc;
 
   const billUrl =
     typeof window !== "undefined" ? `${window.location.origin}/bill/${bill.id}` : `/bill/${bill.id}`;

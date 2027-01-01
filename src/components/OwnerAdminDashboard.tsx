@@ -5,7 +5,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import { normalizeTableIdentifier } from "@/utils/tableSessionPin";
-import { parseConfigFromRestaurant, calculateBillTaxes, DEFAULT_RESTAURANT_CONFIG, RestaurantConfig } from "@/utils/tax";
+import { parseConfigFromRestaurant, DEFAULT_RESTAURANT_CONFIG, RestaurantConfig } from "@/utils/tax";
+import { computeTablePayableSummary } from "@/utils/paymentHelpers";
 import { buildNewTrialSaasMetadata } from "@/utils/accountGate";
 import {
   ensureRestaurantPosCredentials,
@@ -458,19 +459,12 @@ export function OwnerAdminDashboard() {
     const cancelledValue = cancelledOrders.reduce((s, o) => s + (Number(o.total) || 0), 0);
     const runningFloorValue = activeFloorOrders.reduce((s, o) => s + (Number(o.total) || 0), 0);
 
-    // Sum per-order tax estimates cleanly using configured settings (after discounts)
+    // Sum per-order tax estimates cleanly using configured settings (after discounts & void filtering)
     let estimatedTaxes = 0;
     settledOrders.forEach((ord) => {
-      const ordSub = (ord.items_json || []).reduce(
-        (s, it) => s + Number(it.price ?? it.basePrice ?? it.item?.basePrice ?? 0) * Number(it.quantity ?? 1),
-        0
-      );
-      const calc = calculateBillTaxes({
-        subtotal: ordSub,
-        discountAmount: extractOrderDiscount(ord),
+      const calc = computeTablePayableSummary([ord], restConfig.taxSettings, extractOrderDiscount(ord), {
         isDineIn: !(ord.table_no || "").toLowerCase().includes("takeaway"),
-        settings: restConfig.taxSettings,
-      });
+      }).billCalc;
       estimatedTaxes += calc.totalGst + calc.serviceChargeAmount;
     });
 

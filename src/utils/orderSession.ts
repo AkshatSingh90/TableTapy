@@ -52,6 +52,7 @@ export function extractUserNote(rawNote?: string | null): string {
     .replace(/\[Server:[^\]]+\]/gi, ' ')
     .replace(/\[KDS_SKIP\]/gi, ' ')
     .replace(/\[QR_PENDING_APPROVAL\]/gi, ' ')
+    .replace(/\[GEO:[^\]]+\]/gi, ' ')
     .replace(/\[VOID_ITEM:[^\]]+\]/gi, ' ')
     .replace(/\[VOID_ROUND:[^\]]+\]/gi, ' ')
     .replace(/\[REJECT_REASON:[^\]]+\]/gi, ' ')

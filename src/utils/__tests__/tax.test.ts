@@ -39,6 +39,33 @@ describe("Tax & Mixed GST Slab Engine", () => {
     expect(res.grandTotal).toBe(328);
   });
 
+  it("matches inclusive GST + Service Charge exact totals between single-slab and mixed-slab calculators", () => {
+    const inclusiveSettings = {
+      ...DEFAULT_TAX_SETTINGS,
+      pricingType: "INCLUSIVE" as const,
+      serviceChargeEnabled: true,
+      serviceChargeRate: 10,
+      cgstRate: 2.5,
+      sgstRate: 2.5,
+    };
+    const flat = calculateBillTaxes({
+      subtotal: 400,
+      isDineIn: true,
+      settings: inclusiveSettings,
+    });
+    const mixed = calculateMixedBillTaxes({
+      items: [
+        { name: "Masala Chai", quantity: 2, unitPrice: 100, gstRate: 5, hsnCode: "996331" },
+        { name: "Cold Coffee", quantity: 1, unitPrice: 200, gstRate: 5, hsnCode: "996331" },
+      ],
+      isDineIn: true,
+      settings: inclusiveSettings,
+    });
+    expect(mixed.grandTotal).toBe(flat.grandTotal);
+    expect(mixed.serviceChargeAmount).toBe(flat.serviceChargeAmount);
+    expect(mixed.grandTotal).toBe(440);
+  });
+
   it("handles Indian FY label transition across March 31 and April 1 IST", () => {
     expect(getFinancialYearLabel("2026-03-31T18:20:00Z")).toBe("25-26");
     expect(getFinancialYearLabel("2026-03-31T18:40:00Z")).toBe("26-27");

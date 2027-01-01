@@ -4,7 +4,7 @@ import React, { useState, useEffect, use, useMemo } from 'react';
 
 import { createClient } from '@/utils/supabase/client';
 
-import { Loader2, Check, Flame, Clock, Star, Camera, Receipt, Utensils, CheckCircle2, ChevronUp, Users, Sparkles as SparklesIcon, AlertCircle, Coins, ArrowRight, Bell, X } from 'lucide-react';
+import { Loader2, Check, Flame, Clock, Star, Camera, Receipt, Utensils, CheckCircle2, ChevronUp, Users, Sparkles as SparklesIcon, AlertCircle, Coins, ArrowRight, Bell, X, MapPin, KeyRound, ShieldCheck } from 'lucide-react';
 
 import { 
 
@@ -56,16 +56,33 @@ import {
   calculateMixedBillTaxes,
 
 } from "@/utils/tax";
-import { resolveMerchantUpiId } from "@/utils/paymentHelpers";
+import {
+  computeTablePayableSummary,
+  computeSingleRoundTotal,
+  extractCoinsRedeemedFromNotes,
+  resolveMerchantUpiId,
+} from "@/utils/paymentHelpers";
 import { SyncBus } from "@/utils/syncBus";
+import {
+  GeoVerifyStatus,
+  captureBrowserLocation,
+  evaluateGuestLocation,
+  formatDistanceLabel,
+  formatGeoNoteTag,
+  normalizeGeoActionMode,
+  normalizeGeoRadiusMeters,
+  sanitizeCoordinate,
+} from "@/utils/venueGeolocation";
 import {
   PromotionsConfig,
   DEFAULT_PROMOTIONS_CONFIG,
   sanitizePromotionsConfig,
   parsePromotionsFromBgImage,
-  resolveBeforeBillShowcaseItems,
-  formatCategoryTeaser,
-  getBeforeBillInviteLabel,
+  evaluateCoinsEarned,
+  isFreeRewardCartEntry,
+  hasFreeRewardInOrders,
+  extractSessionCouponCodes,
+  computePaidItemsSubtotal,
 } from "@/utils/promotionsEngine";
 import { getOptimizedImageUrl } from "@/utils/imagekitUpload";
 import {
@@ -125,29 +142,31 @@ function buildSettlementSnapshot(
 
   payerName?: string,
 
-  taxSettings?: TaxSettings
+  taxSettings?: TaxSettings,
+
+  menuItems?: any[]
 
 ): SettlementData {
 
-  let subtotal = 0;
+  const activeOrders = (orders || []).filter((o) => String(o?.status || '').toUpperCase() !== 'CANCELLED');
 
   const itemsMap = new Map<string, { name: string; count: number; price: number }>();
 
-  
-
-  (orders || []).forEach(ord => {
+  activeOrders.forEach(ord => {
 
     (ord.items_json || []).forEach((entry: any) => {
+
+      if (entry?.isVoided || entry?.is_voided || entry?.voided) return;
 
       const name = entry?.item?.name || entry?.name || 'Dish Item';
 
       const count = Number(entry?.quantity || 1);
 
-      const price = Number(entry?.price || entry?.item?.basePrice || 0);
+      const price = isFreeRewardCartEntry(entry) ? 0 : Number(entry?.price || entry?.item?.basePrice || 0);
 
-      subtotal += price * count;
+      const key = `${name}::${price}`;
 
-      const existing = itemsMap.get(name);
+      const existing = itemsMap.get(key);
 
       if (existing) {
 
@@ -155,7 +174,7 @@ function buildSettlementSnapshot(
 
       } else {
 
-        itemsMap.set(name, { name, count, price });
+        itemsMap.set(key, { name, count, price });
 
       }
 
@@ -163,51 +182,25 @@ function buildSettlementSnapshot(
 
   });
 
-
-
-  const ordersSumTotal = (orders || []).reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-
-  if (subtotal === 0 && ordersSumTotal > 0) {
-
-    subtotal = Number(ordersSumTotal.toFixed(2));
-
-  }
-
-
-
   const effectiveTax: TaxSettings = taxSettings || (rest ? parseConfigFromRestaurant(rest).taxSettings : DEFAULT_TAX_SETTINGS);
 
-  const billCalc = calculateBillTaxes({
+  const promoCfg = sanitizePromotionsConfig(promotions);
 
-    subtotal,
-
+  const payableSummary = computeTablePayableSummary(activeOrders, effectiveTax, undefined, {
+    promotionsConfig: promoCfg,
+    menuItems,
     isDineIn: true,
-
-    settings: effectiveTax,
-
   });
 
+  const subtotal = payableSummary.subtotal;
+  const discount = payableSummary.discountAmount;
+  const billCalc = payableSummary.billCalc;
+  const grandTotal = payableSummary.grandTotal;
 
-
-  const grandTotal = ordersSumTotal > 0 && billCalc.grandTotal === 0 ? Number(ordersSumTotal.toFixed(2)) : billCalc.grandTotal;
-
-  
-
-  let earnedCoins = 0;
-
-  if (promotions?.loyaltyEnabled !== false) {
-
-    const milestones = promotions?.milestones || [];
-
-    const sorted = [...milestones].sort((a: any, b: any) => b.minSpend - a.minSpend);
-
-    const m = sorted.find((ms: any) => grandTotal >= ms.minSpend);
-
-    earnedCoins = m ? m.coinsEarned : Math.max(0, Math.floor(grandTotal * 0.1));
-
-  }
-
-
+  const coinsRedeemed = extractCoinsRedeemedFromNotes(activeOrders);
+  const earnedCoins = promoCfg.loyaltyEnabled
+    ? evaluateCoinsEarned(subtotal, promoCfg).totalCoins
+    : 0;
 
   const isValidReceiptGuestName = (raw?: string | null): boolean => {
     const trimmed = (raw || '').trim();
@@ -215,12 +208,12 @@ function buildSettlementSnapshot(
     return !/^(captain:|table\s+|dine-in guest|takeaway guest|table guest|guest$)/i.test(trimmed);
   };
 
-  const effectivePayerPhone = (payerPhone || orders.map(o => o.customer_phone).find(Boolean) || '').replace(/\D/g, '');
+  const effectivePayerPhone = (payerPhone || activeOrders.map(o => o.customer_phone).find(Boolean) || '').replace(/\D/g, '');
 
-  const rawGuestName = [payerName, ...orders.map(o => o.customer_name)].find(isValidReceiptGuestName) || '';
+  const rawGuestName = [payerName, ...activeOrders.map(o => o.customer_name)].find(isValidReceiptGuestName) || '';
   const effectivePayerName = rawGuestName || 'Table Guest';
 
-
+  const netCoinsAfterSettle = Math.max(0, storedCoinsBalance - coinsRedeemed) + earnedCoins;
 
   return {
 
@@ -238,7 +231,7 @@ function buildSettlementSnapshot(
 
     subtotal,
 
-    discount: 0,
+    discount,
 
     taxAmount: billCalc.totalGst,
 
@@ -258,7 +251,7 @@ function buildSettlementSnapshot(
 
     earnedCoins,
 
-    totalCoins: isPayer ? (storedCoinsBalance + earnedCoins) : storedCoinsBalance,
+    totalCoins: isPayer ? netCoinsAfterSettle : storedCoinsBalance,
 
     previousCoins: storedCoinsBalance,
 
@@ -356,7 +349,6 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   const [isBillModalOpen, setIsBillModalOpen] = useState(false);
   const [billModalInitialView, setBillModalInitialView] = useState<'BILL' | 'FINALE_UPSELL'>('BILL');
-  const [diningInviteDismissed, setDiningInviteDismissed] = useState(false);
 
   const [orderToast, setOrderToast] = useState<string | null>(null);
 
@@ -710,9 +702,187 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
     return match?.[1]?.trim() || '';
   };
 
+  type GeoModalStep = 'PRE_PROMPT' | 'LOCATING' | 'PIN_FALLBACK' | 'BLOCKED';
+  interface GeoOrderResolution {
+    geoTag: string;
+    status: GeoVerifyStatus;
+    requiresStaffApproval: boolean;
+    distanceMeters?: number | null;
+    reasonText?: string;
+  }
+  interface GeoVerifyModalState {
+    step: GeoModalStep;
+    pendingCheckout: any;
+    statusReason?: GeoVerifyStatus;
+    distanceMeters?: number | null;
+    accuracyMeters?: number | null;
+    message?: string;
+  }
+  const [geoVerifyModal, setGeoVerifyModal] = useState<GeoVerifyModalState | null>(null);
+  const [geoPinInput, setGeoPinInput] = useState('');
+  const [geoPinError, setGeoPinError] = useState('');
+  const [geoModalBusy, setGeoModalBusy] = useState(false);
+  const geoVerifiedSessionRef = React.useRef<boolean>(false);
+
+  const getGeoVerifiedStorageKey = (restId?: string, table?: string) => {
+    const cleanTbl = (table || locationNameRef.current || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+    return restId && cleanTbl ? `tabletapy_geo_verified_${restId}_${cleanTbl}` : '';
+  };
+
+  const hasGeoSessionVerified = (restId?: string): boolean => {
+    if (geoVerifiedSessionRef.current) return true;
+    const key = getGeoVerifiedStorageKey(restId);
+    if (!key || typeof window === 'undefined') return false;
+    try {
+      return sessionStorage.getItem(key) === '1';
+    } catch {
+      return false;
+    }
+  };
+
+  const markGeoSessionVerified = (restId?: string) => {
+    geoVerifiedSessionRef.current = true;
+    const key = getGeoVerifiedStorageKey(restId);
+    if (!key || typeof window === 'undefined') return;
+    try {
+      sessionStorage.setItem(key, '1');
+    } catch {}
+  };
+
+  const clearGeoSessionVerified = (restId?: string, table?: string) => {
+    geoVerifiedSessionRef.current = false;
+    const key = getGeoVerifiedStorageKey(restId, table);
+    if (!key || typeof window === 'undefined') return;
+    try {
+      sessionStorage.removeItem(key);
+    } catch {}
+  };
+
+  const runSmartVenueGeoCheck = async (
+    venueLat: number,
+    venueLng: number,
+    radiusMeters: number
+  ): Promise<{
+    verified: boolean;
+    status: GeoVerifyStatus;
+    distanceMeters: number | null;
+    accuracyMeters: number | null;
+  }> => {
+    const first = await captureBrowserLocation({
+      enableHighAccuracy: false,
+      timeoutMs: 5000,
+      maximumAgeMs: 60000,
+    });
+    if (!first.ok || first.lat === undefined || first.lng === undefined) {
+      return {
+        verified: false,
+        status: first.errorStatus || 'UNAVAILABLE',
+        distanceMeters: null,
+        accuracyMeters: null,
+      };
+    }
+
+    const firstEval = evaluateGuestLocation({
+      guestLat: first.lat,
+      guestLng: first.lng,
+      accuracyMeters: first.accuracyMeters,
+      venueLat,
+      venueLng,
+      radiusMeters,
+    });
+    if (firstEval.withinFence) {
+      return {
+        verified: true,
+        status: 'VERIFIED',
+        distanceMeters: firstEval.distanceMeters,
+        accuracyMeters: firstEval.accuracyMeters,
+      };
+    }
+
+    // Only do one bounded high-accuracy retry if the initial coarse reading had wide drift
+    if (
+      firstEval.status === 'LOW_ACCURACY' ||
+      (firstEval.accuracyMeters !== null && firstEval.accuracyMeters > 90)
+    ) {
+      const retry = await captureBrowserLocation({
+        enableHighAccuracy: true,
+        timeoutMs: 4500,
+        maximumAgeMs: 0,
+      });
+      if (retry.ok && retry.lat !== undefined && retry.lng !== undefined) {
+        const retryEval = evaluateGuestLocation({
+          guestLat: retry.lat,
+          guestLng: retry.lng,
+          accuracyMeters: retry.accuracyMeters,
+          venueLat,
+          venueLng,
+          radiusMeters,
+        });
+        if (
+          retryEval.withinFence ||
+          (retryEval.accuracyMeters ?? 9999) <= (firstEval.accuracyMeters ?? 9999)
+        ) {
+          return {
+            verified: retryEval.withinFence,
+            status: retryEval.status,
+            distanceMeters: retryEval.distanceMeters,
+            accuracyMeters: retryEval.accuracyMeters,
+          };
+        }
+      }
+    }
+
+    return {
+      verified: false,
+      status: firstEval.status,
+      distanceMeters: firstEval.distanceMeters,
+      accuracyMeters: firstEval.accuracyMeters,
+    };
+  };
+
+  const describeGeoIssueForGuest = (
+    status: GeoVerifyStatus,
+    distanceMeters: number | null | undefined,
+    restTitle: string
+  ): string => {
+    if (status === 'OUT_OF_RANGE') {
+      const distText = distanceMeters !== null && distanceMeters !== undefined ? formatDistanceLabel(distanceMeters) : 'outside';
+      return `Your device shows ~${distText} away from ${restTitle}. Please confirm you're seated inside the dining area.`;
+    }
+    if (status === 'LOW_ACCURACY') {
+      return `Indoor GPS signal is too weak to pinpoint your table inside ${restTitle}.`;
+    }
+    if (status === 'DENIED') {
+      return `Location permission is blocked in your browser or QR scanner app.`;
+    }
+    if (status === 'TIMEOUT') {
+      return `Indoor GPS took too long to respond.`;
+    }
+    return `Location services appear turned off on your phone.`;
+  };
+
   const promotionsConfigRef = React.useRef<any>(promotionsConfig);
 
   const customerCoinsBalanceRef = React.useRef<number>(customerCoinsBalance);
+  const syncedCoinSessionsRef = React.useRef<Set<string>>(new Set());
+
+  const applySettledCoinsOnce = (
+    restId: string | undefined,
+    phoneDigits: string,
+    snapshot: SettlementData,
+    candidateOrders: any[]
+  ) => {
+    if (!restId || phoneDigits.length !== 10) return;
+    const sessionKey = candidateOrders.map((o: any) => o?.id).filter(Boolean).sort().join(',') || String(snapshot.settledAt);
+    if (syncedCoinSessionsRef.current.has(sessionKey)) return;
+    syncedCoinSessionsRef.current.add(sessionKey);
+    const nextBalance = Math.max(0, Number(snapshot.totalCoins ?? customerCoinsBalanceRef.current));
+    try {
+      localStorage.setItem(`tabletapy_customer_coins_${restId}_${phoneDigits}`, nextBalance.toString());
+    } catch {}
+    customerCoinsBalanceRef.current = nextBalance;
+    setCustomerCoinsBalance(nextBalance);
+  };
 
 
 
@@ -787,6 +957,10 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         const currentUrl = new URL(window.location.href);
 
         if (currentUrl.searchParams.has('scan') || currentUrl.searchParams.has('s')) {
+
+          try {
+            sessionStorage.setItem('tabletapy_pending_qr_source', 'QR');
+          } catch {}
 
           currentUrl.searchParams.delete('scan');
 
@@ -1240,6 +1414,29 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         setLocationId(loc.id);
 
         locationIdRef.current = loc.id;
+
+        if (typeof window !== 'undefined' && typeof navigator !== 'undefined' && navigator.onLine) {
+          try {
+            const scanKey = `tabletapy_scan_logged_${rest.id}_${loc.id}`;
+            if (!sessionStorage.getItem(scanKey)) {
+              sessionStorage.setItem(scanKey, '1');
+              const scanSource = sessionStorage.getItem('tabletapy_pending_qr_source') || 'QR';
+              sessionStorage.removeItem('tabletapy_pending_qr_source');
+              void fetch('/api/public/scan', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                keepalive: true,
+                body: JSON.stringify({
+                  restaurantId: rest.id,
+                  locationId: loc.id,
+                  secureCode: loc.secure_code || locationCode,
+                  tableName: loc.name,
+                  source: scanSource,
+                }),
+              }).catch(() => {});
+            }
+          } catch {}
+        }
 
 
 
@@ -1739,7 +1936,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                         resolvedPayerName,
 
-                        restaurantConfigRef.current?.taxSettings
+                        restaurantConfigRef.current?.taxSettings,
+
+                        items
 
                       );
 
@@ -1747,11 +1946,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                       if (isPayer && cleanMyPhone.length === 10 && rest?.id) {
 
-                        const newTotal = customerCoinsBalanceRef.current + (snapshot.earnedCoins || 0);
-
-                        localStorage.setItem(`tabletapy_customer_coins_${rest.id}_${cleanMyPhone}`, newTotal.toString());
-
-                        setCustomerCoinsBalance(newTotal);
+                        applySettledCoinsOnce(rest.id, cleanMyPhone, snapshot, candidateOrders);
 
                       }
 
@@ -1776,6 +1971,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                       localStorage.removeItem(`tabletapy_cart_${rest.id}_${loc.name}`);
 
                     } catch {}
+
+                    clearGeoSessionVerified(rest.id, loc.name);
 
                     setActivePaymentLock(null);
 
@@ -2038,7 +2235,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   resolvedPayerName,
 
-                  restaurantConfigRef.current?.taxSettings
+                  restaurantConfigRef.current?.taxSettings,
+
+                  items
 
                 );
 
@@ -2048,11 +2247,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 if (isPayer && cleanMyPhone.length === 10 && rest?.id) {
 
-                  const newTotal = customerCoinsBalanceRef.current + (snapshot.earnedCoins || 0);
-
-                  localStorage.setItem(`tabletapy_customer_coins_${rest.id}_${cleanMyPhone}`, newTotal.toString());
-
-                  setCustomerCoinsBalance(newTotal);
+                  applySettledCoinsOnce(rest.id, cleanMyPhone, snapshot, candidateOrders);
 
                 }
 
@@ -2178,7 +2373,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                   resolvedPayerName,
 
-                  restaurantConfigRef.current?.taxSettings
+                  restaurantConfigRef.current?.taxSettings,
+
+                  items
 
                 );
 
@@ -2188,11 +2385,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                 if (isPayer && cleanMyPhone.length === 10 && rest?.id) {
 
-                  const newTotal = customerCoinsBalanceRef.current + (snapshot.earnedCoins || 0);
-
-                  localStorage.setItem(`tabletapy_customer_coins_${rest.id}_${cleanMyPhone}`, newTotal.toString());
-
-                  setCustomerCoinsBalance(newTotal);
+                  applySettledCoinsOnce(rest.id, cleanMyPhone, snapshot, candidateOrders);
 
                 }
 
@@ -2642,7 +2835,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           configGlobalChannel = supabase
 
-            .channel(`restaurant_config_global_${clientIdRef.current}`)
+            .channel('restaurant_config_global')
 
             .on('broadcast', { event: 'config_updated' }, ({ payload }: any) => {
 
@@ -2668,7 +2861,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
           configScopedChannel = supabase
 
-            .channel(`restaurant_config_${rest.id}_${clientIdRef.current}`)
+            .channel(`restaurant_config_${rest.id}`)
 
             .on('broadcast', { event: 'config_updated' }, ({ payload }: any) => {
 
@@ -3117,9 +3310,16 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
                     undefined,
 
-                    restaurantConfigRef.current?.taxSettings
+                    restaurantConfigRef.current?.taxSettings,
+
+                    items
 
                   );
+
+                  const cleanMyPhone = (customerPhone || '').replace(/\D/g, '');
+                  if (cleanMyPhone.length === 10 && restData?.id) {
+                    applySettledCoinsOnce(restData.id, cleanMyPhone, snapshot, candidateOrders);
+                  }
 
                   setSettlementSnapshot(snapshot);
 
@@ -3140,6 +3340,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                   localStorage.removeItem(`tabletapy_cart_${restData.id}_${locationName}`);
 
                 } catch {}
+
+                clearGeoSessionVerified(restData.id, locationName);
 
                 setCart([]);
 
@@ -3382,54 +3584,26 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   );
 
-
-
-  const runningTableSubtotal = activeRunningOrders.reduce((sum, o) => {
-
-    const itemsTotal = (o.items_json || []).reduce((acc: number, curr: any) => acc + (curr.price || curr.item?.basePrice || 0) * (curr.quantity || 1), 0);
-
-    return sum + (itemsTotal > 0 ? itemsTotal : Number(o.total) || 0);
-
-  }, 0);
-
-  const runningTaxableLines = activeRunningOrders.flatMap((o) =>
-    (o.items_json || []).map((curr: any) => {
-      const matched = items.find((m: any) => m.id === curr?.item?.id || m.name === (curr?.name || curr?.item?.name)) as any;
-      return {
-        name: String(curr?.name || curr?.item?.name || "Item"),
-        quantity: Math.max(1, Number(curr?.quantity || 1)),
-        unitPrice: Number(curr?.price ?? curr?.item?.basePrice ?? 0),
-        gstRate: matched?.gstRate ?? curr?.gstRate ?? curr?.item?.gstRate ?? null,
-        hsnCode: matched?.hsnCode ?? curr?.hsnCode ?? curr?.item?.hsnCode ?? "996331",
-      };
-    })
+  const runningPayableSummary = computeTablePayableSummary(
+    activeRunningOrders,
+    restaurantConfig.taxSettings,
+    undefined,
+    { promotionsConfig, menuItems: items, isDineIn: true }
   );
-  const runningHasMixedGst = runningTaxableLines.some((l) => l.gstRate !== null && l.gstRate !== undefined);
-  const runningBillCalc = runningHasMixedGst && runningTaxableLines.length > 0
-    ? calculateMixedBillTaxes({
-        items: runningTaxableLines,
-        isDineIn: true,
-        settings: restaurantConfig.taxSettings,
-      })
-    : calculateBillTaxes({
 
-    subtotal: runningTableSubtotal,
+  const runningTableSubtotal = runningPayableSummary.subtotal;
 
-    isDineIn: true,
-
-    settings: restaurantConfig.taxSettings,
-
-  });
+  const runningBillCalc = runningPayableSummary.billCalc;
 
   const runningTableGST = runningBillCalc.totalGst;
 
-  const runningGrandTotal = runningBillCalc.grandTotal;
-
-
+  const runningGrandTotal = runningPayableSummary.grandTotal;
 
   const totalOrderedDishesCount = activeRunningOrders.reduce((sum, o) => {
 
-    return sum + (o.items_json || []).reduce((acc: number, curr: any) => acc + (curr.quantity || 1), 0);
+    return sum + (o.items_json || []).reduce((acc: number, curr: any) => (
+      curr?.isVoided || curr?.is_voided || curr?.voided ? acc : acc + (curr.quantity || 1)
+    ), 0);
 
   }, 0);
 
@@ -3622,15 +3796,31 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
   const handleUpdateQuantity = (item: MenuItem, delta: number) => {
 
+    const isRewardItem = isFreeRewardCartEntry(item);
+
     updateCartAndBroadcast(prev => {
 
       if (delta > 0) {
 
-        return [...prev, { item, price: item.basePrice, _lineId: generateBatchUuid(), _addedBy: clientIdRef.current }];
+        if (isRewardItem && prev.some(c => isFreeRewardCartEntry(c))) {
+          return prev;
+        }
+
+        const matchedExisting = prev.find(
+          c => c.item.id === item.id && (c.item.notes || '') === (item.notes || '') && (c.item.portionName || '') === (item.portionName || '')
+        );
+
+        const resolvedUnitPrice = isRewardItem
+          ? 0
+          : Number(matchedExisting?.price ?? item.basePrice ?? 0);
+
+        return [...prev, { item, price: resolvedUnitPrice, _lineId: generateBatchUuid(), _addedBy: clientIdRef.current }];
 
       }
 
-      const idx = prev.findIndex(c => c.item.id === item.id && (c.item.notes || '') === (item.notes || '') && (c.item.portionName || '') === (item.portionName || ''));
+      const idx = isRewardItem
+        ? prev.findIndex(c => isFreeRewardCartEntry(c))
+        : prev.findIndex(c => c.item.id === item.id && (c.item.notes || '') === (item.notes || '') && (c.item.portionName || '') === (item.portionName || ''));
 
       const fallbackIdx = idx !== -1 ? idx : prev.findIndex(c => c.item.id === item.id);
 
@@ -3729,6 +3919,106 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       return true;
 
+    }
+
+    // ─── VENUE GEOLOCATION GUARD (ROUND 1 ONLY; REPEAT ROUNDS FIRE IMMEDIATELY) ───
+    const liveGeoCfg = restaurantConfigRef.current || restaurantConfig;
+    const venueLat = sanitizeCoordinate(liveGeoCfg.geoFenceLat, 'lat');
+    const venueLng = sanitizeCoordinate(liveGeoCfg.geoFenceLng, 'lng');
+    const venueRadius = normalizeGeoRadiusMeters(liveGeoCfg.geoFenceRadiusMeters);
+    const geoActionMode = normalizeGeoActionMode(liveGeoCfg.geoFenceAction);
+    const hasConfirmedActiveSessionNow = tableOrdersRef.current.some(
+      (o: any) => o.status !== 'NEW' && o.status !== 'CANCELLED' && o.payment_status !== 'PAID'
+    );
+
+    let resolvedGeoForOrder: GeoOrderResolution | undefined = checkoutData?.geoResolution;
+
+    if (
+      liveGeoCfg.geoFenceEnabled &&
+      venueLat !== null &&
+      venueLng !== null &&
+      !hasConfirmedActiveSessionNow &&
+      !hasGeoSessionVerified(targetRestId) &&
+      !resolvedGeoForOrder
+    ) {
+      let permState: string = 'prompt';
+      try {
+        if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+          const perm = await navigator.permissions.query({ name: 'geolocation' as PermissionName });
+          permState = perm?.state || 'prompt';
+        }
+      } catch {}
+
+      const restDisplay = restData?.name || theme?.name || 'this restaurant';
+
+      if (permState === 'granted') {
+        const probe = await runSmartVenueGeoCheck(venueLat, venueLng, venueRadius);
+        if (probe.verified) {
+          markGeoSessionVerified(targetRestId);
+          resolvedGeoForOrder = {
+            status: 'VERIFIED',
+            geoTag: formatGeoNoteTag({
+              status: 'VERIFIED',
+              distanceMeters: probe.distanceMeters,
+              accuracyMeters: probe.accuracyMeters,
+            }),
+            requiresStaffApproval: false,
+            distanceMeters: probe.distanceMeters,
+          };
+        } else if (geoActionMode === 'SMART_CONFIRM') {
+          resolvedGeoForOrder = {
+            status: probe.status,
+            geoTag: formatGeoNoteTag({
+              status: probe.status,
+              distanceMeters: probe.distanceMeters,
+              accuracyMeters: probe.accuracyMeters,
+            }),
+            requiresStaffApproval: true,
+            distanceMeters: probe.distanceMeters,
+            reasonText: describeGeoIssueForGuest(probe.status, probe.distanceMeters, restDisplay),
+          };
+        } else {
+          setGeoPinInput('');
+          setGeoPinError('');
+          setGeoVerifyModal({
+            step: geoActionMode === 'PIN_OR_CONFIRM' ? 'PIN_FALLBACK' : 'BLOCKED',
+            pendingCheckout: checkoutData,
+            statusReason: probe.status,
+            distanceMeters: probe.distanceMeters,
+            accuracyMeters: probe.accuracyMeters,
+            message: describeGeoIssueForGuest(probe.status, probe.distanceMeters, restDisplay),
+          });
+          return false;
+        }
+      } else if (permState === 'denied') {
+        if (geoActionMode === 'SMART_CONFIRM') {
+          resolvedGeoForOrder = {
+            status: 'DENIED',
+            geoTag: formatGeoNoteTag({ status: 'DENIED' }),
+            requiresStaffApproval: true,
+            reasonText: describeGeoIssueForGuest('DENIED', null, restDisplay),
+          };
+        } else {
+          setGeoPinInput('');
+          setGeoPinError('');
+          setGeoVerifyModal({
+            step: geoActionMode === 'PIN_OR_CONFIRM' ? 'PIN_FALLBACK' : 'BLOCKED',
+            pendingCheckout: checkoutData,
+            statusReason: 'DENIED',
+            message: describeGeoIssueForGuest('DENIED', null, restDisplay),
+          });
+          return false;
+        }
+      } else {
+        setGeoPinInput('');
+        setGeoPinError('');
+        setGeoVerifyModal({
+          step: 'PRE_PROMPT',
+          pendingCheckout: checkoutData,
+          message: `Quick 1-time check so ${restDisplay} confirms your order is for ${locationName || 'your table'}.`,
+        });
+        return false;
+      }
     }
 
     placingOrderLockRef.current = true;
@@ -3911,22 +4201,76 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         : noteWithSession;
 
-      const cartSubtotal = currentCart.reduce((acc, c) => acc + Number(c.price || 0), 0);
-      const promoDiscount = Math.max(0, Number(checkoutData?.promoDiscount || 0));
+      const promoCfgLive = sanitizePromotionsConfig(promotionsConfigRef.current || promotionsConfig);
+      const alreadyClaimedRewardOnTable = hasFreeRewardInOrders(activeExistingOrders);
+      const paidTableSpendBeforeRound = computePaidItemsSubtotal(activeExistingOrders);
+      const paidCartSpendNow = computePaidItemsSubtotal([], currentCart);
+      const totalPaidTableSpend = paidTableSpendBeforeRound + paidCartSpendNow;
+      const freeItemBoosterActive =
+        promoCfgLive.cartBoosterEnabled &&
+        promoCfgLive.cartBoosterType === 'FREE_ITEM' &&
+        Boolean(promoCfgLive.cartBoosterFreeItemName);
+      const qualifiesForFreeReward =
+        freeItemBoosterActive && totalPaidTableSpend >= (promoCfgLive.cartBoosterMinSpend || 0);
 
-      const cartBillCalc = calculateBillTaxes({
+      let seenRewardInThisCart = false;
+      let strippedRewardReason: 'ALREADY_CLAIMED' | 'MIN_SPEND' | null = null;
+      const validatedCart: any[] = [];
 
-        subtotal: cartSubtotal,
+      for (const entry of currentCart) {
+        if (isFreeRewardCartEntry(entry)) {
+          if (alreadyClaimedRewardOnTable || seenRewardInThisCart) {
+            strippedRewardReason = strippedRewardReason || 'ALREADY_CLAIMED';
+            continue;
+          }
+          if (!qualifiesForFreeReward) {
+            strippedRewardReason = 'MIN_SPEND';
+            continue;
+          }
+          seenRewardInThisCart = true;
+          validatedCart.push({
+            ...entry,
+            price: 0,
+            isFreeReward: true,
+            item: { ...(entry.item || {}), basePrice: 0, isFreeReward: true },
+          });
+        } else {
+          const matchedDish = items.find(
+            (m: any) => m.id === entry?.item?.id || m.name === (entry?.item?.name || entry?.name)
+          ) as any;
+          validatedCart.push({
+            ...entry,
+            gstRate: entry?.gstRate ?? entry?.item?.gstRate ?? matchedDish?.gstRate ?? null,
+            hsnCode: entry?.hsnCode ?? entry?.item?.hsnCode ?? matchedDish?.hsnCode ?? '996331',
+          });
+        }
+      }
 
+      if (strippedRewardReason) {
+        updateCartAndBroadcast(() => validatedCart, { action: 'remove' });
+      }
+
+      if (validatedCart.length === 0) {
+        emitSubmitFailed();
+        setGuestAlertModal({
+          title: strippedRewardReason === 'ALREADY_CLAIMED' ? 'Reward Already Claimed' : 'Minimum Spend Required',
+          message:
+            strippedRewardReason === 'ALREADY_CLAIMED'
+              ? 'Complimentary Cart Privilege rewards can only be claimed once per table session.'
+              : `Please spend at least ₹${Math.round(promoCfgLive.cartBoosterMinSpend || 0)} on paid dishes to claim your free item.`,
+        });
+        return false;
+      }
+
+      const existingSessionCoupons = extractSessionCouponCodes(activeExistingOrders);
+      const canApplyRoundPromo = existingSessionCoupons.length === 0;
+      const promoDiscount = canApplyRoundPromo ? Math.max(0, Number(checkoutData?.promoDiscount || 0)) : 0;
+
+      const roundTotal = computeSingleRoundTotal(validatedCart, restaurantConfig.taxSettings, {
         discountAmount: promoDiscount,
-
+        menuItems: items,
         isDineIn: true,
-
-        settings: restaurantConfig.taxSettings,
-
       });
-
-      const roundTotal = cartBillCalc.grandTotal;
 
       const approvalScope = restaurantConfig.qrApprovalScope || 'FIRST_ORDER_ONLY';
 
@@ -3934,9 +4278,12 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
         (o: any) => o.status !== 'NEW' && o.status !== 'CANCELLED' && o.payment_status !== 'PAID'
       );
 
+      const geoForcesApproval = Boolean(resolvedGeoForOrder?.requiresStaffApproval);
+
       const isApprovalMode =
-        restaurantConfig.qrOrderMode === 'OPEN_STAFF_APPROVAL' &&
-        (approvalScope === 'EVERY_ORDER' || !hasVerifiedActiveSession);
+        (restaurantConfig.qrOrderMode === 'OPEN_STAFF_APPROVAL' &&
+          (approvalScope === 'EVERY_ORDER' || !hasVerifiedActiveSession)) ||
+        geoForcesApproval;
 
       const finalNote = isApprovalMode
 
@@ -3946,20 +4293,25 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       const upsellNames = Array.from(
         new Set<string>(
-          currentCart
+          validatedCart
             .filter((c: any) => Boolean(c?._isUpsell || c?.item?._isUpsell))
             .map((c: any) => String(c?.item?.name || '').trim())
             .filter(Boolean)
         )
       );
-      const freeRewardItems = currentCart
-        .filter((c: any) => Boolean(c?.isFreeReward || c?.item?.isFreeReward))
+      const freeRewardItems = validatedCart
+        .filter((c: any) => isFreeRewardCartEntry(c))
         .map((c: any) => String(c?.item?.name || '').trim())
         .filter(Boolean);
 
+      const alreadyHasBoosterTag = activeExistingOrders.some(
+        (o: any) => String(o?.status || '').toUpperCase() !== 'CANCELLED' && /\[BOOSTER:/i.test(String(o?.note || ''))
+      );
+
       const extraPromoParts = [
-        checkoutData?.promoTag ? String(checkoutData.promoTag) : '',
-        checkoutData?.boosterTag ? String(checkoutData.boosterTag) : '',
+        resolvedGeoForOrder?.geoTag || '',
+        canApplyRoundPromo && checkoutData?.promoTag ? String(checkoutData.promoTag) : '',
+        !alreadyHasBoosterTag && checkoutData?.boosterTag ? String(checkoutData.boosterTag) : '',
         ...upsellNames.map((n: string) => `[UPSELL:${n}]`),
         ...freeRewardItems.map((n: string) => `[FREE_REWARD:${n}]`),
       ].filter(Boolean);
@@ -3990,7 +4342,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         note: finalNoteWithTid,
 
-        items_json: currentCart,
+        items_json: validatedCart,
 
         table_no: locationName,
 
@@ -4174,9 +4526,14 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
           });
         } catch {}
 
-        // Show confirmation toast
+        // Clear geo modal & show confirmation toast
+        setGeoVerifyModal(null);
 
-        if (isApprovalMode) {
+        if (geoForcesApproval) {
+
+          setOrderToast(`Sent for quick Captain confirmation! Kitchen starts once confirmed.`);
+
+        } else if (isApprovalMode) {
 
           setOrderToast(`Order placed! Floor captain will confirm & send to kitchen.`);
 
@@ -4208,6 +4565,132 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
     }
 
+  };
+
+  const handleGeoModalVerifyLocation = async () => {
+    if (!geoVerifyModal) return;
+    const pendingCheckout = geoVerifyModal.pendingCheckout;
+    const targetRestId = restData?.id || theme?.id;
+    const cfg = restaurantConfigRef.current || restaurantConfig;
+    const venueLat = sanitizeCoordinate(cfg.geoFenceLat, 'lat');
+    const venueLng = sanitizeCoordinate(cfg.geoFenceLng, 'lng');
+    const venueRadius = normalizeGeoRadiusMeters(cfg.geoFenceRadiusMeters);
+    const geoActionMode = normalizeGeoActionMode(cfg.geoFenceAction);
+    const restDisplay = restData?.name || theme?.name || 'this restaurant';
+
+    if (venueLat === null || venueLng === null) {
+      setGeoVerifyModal(null);
+      await handlePlaceOrder(pendingCheckout);
+      return;
+    }
+
+    setGeoVerifyModal(prev => (prev ? { ...prev, step: 'LOCATING' } : null));
+    const probe = await runSmartVenueGeoCheck(venueLat, venueLng, venueRadius);
+
+    if (probe.verified) {
+      markGeoSessionVerified(targetRestId);
+      const okRes = await handlePlaceOrder({
+        ...pendingCheckout,
+        geoResolution: {
+          status: 'VERIFIED',
+          geoTag: formatGeoNoteTag({
+            status: 'VERIFIED',
+            distanceMeters: probe.distanceMeters,
+            accuracyMeters: probe.accuracyMeters,
+          }),
+          requiresStaffApproval: false,
+          distanceMeters: probe.distanceMeters,
+        },
+      });
+      if (!okRes) setGeoVerifyModal(null);
+      return;
+    }
+
+    if (geoActionMode === 'SMART_CONFIRM') {
+      const staffRes = await handlePlaceOrder({
+        ...pendingCheckout,
+        geoResolution: {
+          status: probe.status,
+          geoTag: formatGeoNoteTag({
+            status: probe.status,
+            distanceMeters: probe.distanceMeters,
+            accuracyMeters: probe.accuracyMeters,
+          }),
+          requiresStaffApproval: true,
+          distanceMeters: probe.distanceMeters,
+          reasonText: describeGeoIssueForGuest(probe.status, probe.distanceMeters, restDisplay),
+        },
+      });
+      if (!staffRes) setGeoVerifyModal(null);
+      return;
+    }
+
+    setGeoPinInput('');
+    setGeoPinError('');
+    setGeoVerifyModal({
+      step: geoActionMode === 'PIN_OR_CONFIRM' ? 'PIN_FALLBACK' : 'BLOCKED',
+      pendingCheckout,
+      statusReason: probe.status,
+      distanceMeters: probe.distanceMeters,
+      accuracyMeters: probe.accuracyMeters,
+      message: describeGeoIssueForGuest(probe.status, probe.distanceMeters, restDisplay),
+    });
+  };
+
+  const handleGeoModalSubmitPin = async () => {
+    if (!geoVerifyModal || geoModalBusy) return;
+    const cleaned = geoPinInput.replace(/\D/g, '');
+    if (cleaned.length !== 4 || cleaned !== tableSessionPin) {
+      setGeoPinError('Incorrect 4-digit table code. Please check the table standee or ask your Captain.');
+      return;
+    }
+    setGeoModalBusy(true);
+    try {
+      const targetRestId = restData?.id || theme?.id;
+      markGeoSessionVerified(targetRestId);
+      const pendingCheckout = geoVerifyModal.pendingCheckout;
+      const dist = geoVerifyModal.distanceMeters;
+      const okRes = await handlePlaceOrder({
+        ...pendingCheckout,
+        geoResolution: {
+          status: 'PIN_VERIFIED',
+          geoTag: formatGeoNoteTag({
+            status: 'PIN_VERIFIED',
+            distanceMeters: dist,
+          }),
+          requiresStaffApproval: false,
+          distanceMeters: dist,
+        },
+      });
+      if (!okRes) setGeoVerifyModal(null);
+    } finally {
+      setGeoModalBusy(false);
+    }
+  };
+
+  const handleGeoModalRequestStaffConfirm = async () => {
+    if (!geoVerifyModal || geoModalBusy) return;
+    setGeoModalBusy(true);
+    try {
+      const pendingCheckout = geoVerifyModal.pendingCheckout;
+      const reasonStatus: GeoVerifyStatus = geoVerifyModal.statusReason || 'STAFF_REQUESTED';
+      const okRes = await handlePlaceOrder({
+        ...pendingCheckout,
+        geoResolution: {
+          status: reasonStatus,
+          geoTag: formatGeoNoteTag({
+            status: reasonStatus,
+            distanceMeters: geoVerifyModal.distanceMeters,
+            accuracyMeters: geoVerifyModal.accuracyMeters,
+          }),
+          requiresStaffApproval: true,
+          distanceMeters: geoVerifyModal.distanceMeters,
+        },
+      });
+      if (!okRes) setGeoVerifyModal(null);
+    } finally {
+      setGeoModalBusy(false);
+    }
   };
 
 
@@ -4573,7 +5056,7 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
       {/* PERSISTENT RUNNING TAB / CART FLOATING DOCK */}
 
-      <div className="fixed bottom-5 left-0 right-0 px-4 z-40 flex justify-center pointer-events-none">
+      <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-0 right-0 px-4 z-40 flex justify-center pointer-events-none">
 
         <div className="w-full max-w-md pointer-events-auto flex flex-col gap-2">
 
@@ -4801,68 +5284,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
                 ? 'Served · Enjoy your meal'
                 : `${activeTableOrders.length} active ${activeTableOrders.length === 1 ? 'round' : 'rounds'}`;
 
-              const liveShowcaseItems = resolveBeforeBillShowcaseItems(promotionsConfig, items);
-              const liveShowcaseCategories = Array.from(new Set(liveShowcaseItems.map((i) => i.category)));
-              const showDiningInvitePill =
-                liveShowcaseItems.length > 0 &&
-                !diningInviteDismissed &&
-                (preparingCount > 0 || servedCount > 0) &&
-                !isCashRequested &&
-                !isUpiPending;
-              const inviteAccent = theme?.primary_color || '#E46254';
-              const inviteTitle =
-                (promotionsConfig.beforeBillHeadline || '').trim() ||
-                formatCategoryTeaser(liveShowcaseCategories);
-              const inviteCta = getBeforeBillInviteLabel(promotionsConfig, liveShowcaseCategories);
-
               return (
                 <div className="space-y-1.5 animate-in slide-in-from-bottom-3 duration-200">
-                  {/* Quiet, dismissible on-table hospitality invite while dining */}
-                  {showDiningInvitePill && (
-                    <div
-                      className="flex items-center justify-between gap-2 pl-3.5 pr-2 py-2 rounded-2xl border backdrop-blur-md shadow-sm bg-white/95"
-                      style={{
-                        borderColor: `${inviteAccent}30`,
-                        boxShadow: `0 6px 20px -8px ${inviteAccent}35`,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(20);
-                          setBillModalInitialView('FINALE_UPSELL');
-                          setIsBillModalOpen(true);
-                        }}
-                        className="flex items-center justify-between gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="w-2 h-2 rounded-full shrink-0"
-                            style={{ backgroundColor: inviteAccent }}
-                          />
-                          <span className="text-[12px] font-bold text-zinc-900 truncate">
-                            {inviteTitle}
-                          </span>
-                        </div>
-                        <span
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold text-white shrink-0"
-                          style={{ backgroundColor: inviteAccent }}
-                        >
-                          <span className="whitespace-nowrap">{inviteCta}</span>
-                          <ArrowRight size={11.5} />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDiningInviteDismissed(true)}
-                        aria-label="Dismiss suggestion"
-                        className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 shrink-0 cursor-pointer"
-                      >
-                        <X size={12.5} />
-                      </button>
-                    </div>
-                  )}
-
                   <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 rounded-full bg-white/88 backdrop-blur-md border border-zinc-200/80 shadow-xs text-[11px] font-semibold text-zinc-700 mx-auto w-fit max-w-full">
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
@@ -5049,7 +5472,9 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
         runningTableSubtotal={runningTableSubtotal}
 
-        activeRoundsCount={tableOrders.length}
+        activeTableOrders={activeRunningOrders}
+
+        activeRoundsCount={activeRunningOrders.length}
 
         taxSettings={restaurantConfig.taxSettings}
 
@@ -5172,6 +5597,11 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
               setSettlementSnapshot(snapshot);
 
+              const activePhone = (customerPhone || tableOrders[0]?.customer_phone || '').replace(/\D/g, '');
+              if (snapshot.isPayer && activePhone.length === 10 && targetRestId) {
+                applySettledCoinsOnce(targetRestId, activePhone, snapshot, tableOrdersRef.current);
+              }
+
             }
 
             try {
@@ -5192,6 +5622,8 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
 
             } catch {}
 
+            clearGeoSessionVerified(targetRestId, locationName);
+
             setIsBillModalOpen(false);
 
             setTableOrders([]);
@@ -5209,6 +5641,218 @@ export default function CustomerMenuPage({ params }: { params: Promise<{ domain:
       )}
 
 
+
+      {/* Venue Geolocation Verification & Friendly Fallback Modal */}
+      {geoVerifyModal && (() => {
+        const geoActionMode = normalizeGeoActionMode(
+          (restaurantConfigRef.current || restaurantConfig)?.geoFenceAction
+        );
+        const accentHex = templateProps.primaryColor || '#E46254';
+        const restTitle = restData?.name || theme?.name || 'Restaurant';
+        const cleanTableTitle = /^table\b/i.test((locationName || '').trim())
+          ? locationName.trim()
+          : `Table ${locationName || '1'}`;
+
+        return (
+          <div className="fixed inset-0 z-[115] bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150">
+            <div className="bg-white w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl border border-zinc-200 relative animate-in slide-in-from-bottom-4 sm:zoom-in-95 duration-200">
+              {geoVerifyModal.step !== 'LOCATING' && (
+                <button
+                  type="button"
+                  onClick={() => setGeoVerifyModal(null)}
+                  aria-label="Close location check"
+                  className="absolute right-4 top-4 w-8 h-8 rounded-full bg-zinc-100 hover:bg-zinc-200 text-zinc-500 flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  <X size={15} />
+                </button>
+              )}
+
+              {geoVerifyModal.step === 'PRE_PROMPT' && (
+                <div className="text-center space-y-4">
+                  <div
+                    className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
+                    style={{ backgroundColor: `${accentHex}15`, color: accentHex }}
+                  >
+                    <MapPin size={22} />
+                  </div>
+                  <div>
+                    <h4 className="text-[17px] font-bold text-zinc-900 tracking-tight">
+                      Quick Dine-In Check
+                    </h4>
+                    <p className="text-[13px] text-zinc-500 mt-1.5 leading-relaxed">
+                      Confirm you&apos;re dining at <span className="font-semibold text-zinc-800">{restTitle}</span> ({cleanTableTitle}) so your tray fires straight to the kitchen. Checked only once.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleGeoModalVerifyLocation()}
+                      className="w-full py-3.5 px-4 rounded-2xl text-white font-bold text-[14px] shadow-md flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.98] hover:brightness-105"
+                      style={{ backgroundColor: accentHex }}
+                    >
+                      <MapPin size={16} />
+                      <span>Verify Location &amp; Send Order</span>
+                    </button>
+
+                    {geoActionMode === 'PIN_OR_CONFIRM' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGeoPinInput('');
+                          setGeoPinError('');
+                          setGeoVerifyModal((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  step: 'PIN_FALLBACK',
+                                  statusReason: 'STAFF_REQUESTED',
+                                  message: `Enter the 4-digit table code shown on ${cleanTableTitle} to send directly.`,
+                                }
+                              : null
+                          );
+                        }}
+                        className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 hover:bg-zinc-200/80 text-zinc-800 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <KeyRound size={13} />
+                        <span>Use 4-Digit Table Code instead</span>
+                      </button>
+                    )}
+
+                    {geoActionMode === 'SMART_CONFIRM' && (
+                      <button
+                        type="button"
+                        disabled={geoModalBusy}
+                        onClick={() => void handleGeoModalRequestStaffConfirm()}
+                        className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 hover:bg-zinc-200/80 disabled:opacity-60 text-zinc-700 font-semibold text-xs cursor-pointer transition-colors flex items-center justify-center gap-1.5"
+                      >
+                        {geoModalBusy && <Loader2 size={13} className="animate-spin" />}
+                        <span>Having GPS trouble? Ask Captain to confirm</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {geoVerifyModal.step === 'LOCATING' && (
+                <div className="py-6 text-center space-y-3">
+                  <div
+                    className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
+                    style={{ backgroundColor: `${accentHex}15`, color: accentHex }}
+                  >
+                    <Loader2 size={22} className="animate-spin" />
+                  </div>
+                  <div>
+                    <h4 className="text-[16px] font-bold text-zinc-900">
+                      Checking Venue Proximity...
+                    </h4>
+                    <p className="text-[12.5px] text-zinc-500 mt-1">
+                      Confirming you&apos;re at {restTitle}. Only takes a moment.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {geoVerifyModal.step === 'PIN_FALLBACK' && (
+                <div className="text-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 mx-auto flex items-center justify-center border border-amber-200/70">
+                    <KeyRound size={22} />
+                  </div>
+                  <div>
+                    <h4 className="text-[17px] font-bold text-zinc-900 tracking-tight">
+                      Verify {cleanTableTitle}
+                    </h4>
+                    <p className="text-[12.5px] text-zinc-500 mt-1 leading-relaxed">
+                      {geoVerifyModal.message}
+                    </p>
+                  </div>
+
+                  <div className="space-y-2 text-left">
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-zinc-500 text-center">
+                      4-Digit Table Security Code
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={geoPinInput}
+                      onChange={(e) => {
+                        setGeoPinError('');
+                        setGeoPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                      }}
+                      placeholder="••••"
+                      className="w-full py-3 px-4 text-center text-2xl font-black font-mono tracking-[0.4em] bg-zinc-50 border border-zinc-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-zinc-900 text-zinc-900"
+                    />
+                    {geoPinError && (
+                      <p className="text-[11.5px] text-rose-600 font-semibold text-center">
+                        {geoPinError}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={geoPinInput.length !== 4 || geoModalBusy}
+                      onClick={() => void handleGeoModalSubmitPin()}
+                      className="w-full py-3.5 px-4 rounded-2xl text-white font-bold text-[14px] shadow-md disabled:opacity-45 cursor-pointer transition-all active:scale-[0.98] flex items-center justify-center gap-2"
+                      style={{ backgroundColor: accentHex }}
+                    >
+                      {geoModalBusy && <Loader2 size={15} className="animate-spin" />}
+                      <span>Confirm Code &amp; Send Order</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={geoModalBusy}
+                      onClick={() => void handleGeoModalRequestStaffConfirm()}
+                      className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 hover:bg-zinc-200/80 disabled:opacity-60 text-zinc-700 font-semibold text-xs cursor-pointer transition-colors"
+                    >
+                      Don&apos;t see code? Ask Captain to confirm
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {geoVerifyModal.step === 'BLOCKED' && (
+                <div className="text-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 mx-auto flex items-center justify-center border border-rose-200/70">
+                    <ShieldCheck size={22} />
+                  </div>
+                  <div>
+                    <h4 className="text-[17px] font-bold text-zinc-900 tracking-tight">
+                      Dine-In Location Required
+                    </h4>
+                    <p className="text-[13px] text-zinc-600 mt-1.5 leading-relaxed">
+                      {geoVerifyModal.message}
+                    </p>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleGeoModalVerifyLocation()}
+                      className="w-full py-3 px-4 rounded-2xl bg-zinc-900 hover:bg-black text-white font-bold text-[13.5px] cursor-pointer transition-all active:scale-[0.98]"
+                    >
+                      Try Location Check Again
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleCallWaiter('Location Verification Help');
+                        setGeoVerifyModal(null);
+                      }}
+                      className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 hover:bg-zinc-200/80 text-zinc-800 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Bell size={13} />
+                      <span>Call Captain to Order</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Guest Alert Popup Dialog */}
 

@@ -1,63 +1,88 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
-import { evaluateRestaurantAccount, isFounderEmail } from "@/utils/accountGate";
-import { patchRestaurantBgConfig } from "@/utils/adminConfig";
+import { isFounderEmail } from "@/utils/accountGate";
+import { enterFounderStoreContext } from "@/utils/adminConfig";
 import { BILLING_PLAN_LIST } from "@/lib/billingPlans";
 import { BillingPopupTarget, extractLiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
-  ShieldCheck,
-  ShieldAlert,
+  HorizontalBreakdown,
+  TrendBarChart,
+} from "@/components/founder/FounderCharts";
+import { FounderXrayModal } from "@/components/founder/FounderXrayModal";
+import { FounderExplorerTab } from "@/components/founder/FounderExplorerTab";
+import { CreateRestaurantModal } from "@/components/founder/CreateRestaurantModal";
+import {
+  ArrowLeft,
   Ban,
+  BarChart3,
+  Check,
   CheckCircle2,
   Clock,
-  Search,
-  RefreshCw,
+  Copy,
+  CreditCard,
+  Database,
+  ExternalLink,
+  LayoutDashboard,
+  Loader2,
   LogOut,
-  Users,
-  Store,
-  Phone,
   Mail,
   MapPin,
-  Loader2,
-  ExternalLink,
   MessageCircle,
-  ArrowLeft,
-  CreditCard,
-  Copy,
-  Check,
-  XCircle,
-  QrCode,
   Monitor,
+  Phone,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
   Sparkles,
+  Store,
+  Trash2,
+  Users,
   X,
+  XCircle,
 } from "lucide-react";
 
-export default function FounderConsolePage() {
+type FounderTab = "OVERVIEW" | "RESTAURANTS" | "LEADS" | "BILLING" | "EXPLORER";
+
+function FounderConsoleInner() {
   const supabase = createClient();
   const router = useRouter();
+  const searchParams = useSearchParams();
 
   const [authChecking, setAuthChecking] = useState(true);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [isAuthorized, setIsAuthorized] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<"RESTAURANTS" | "LEADS" | "BILLING">("RESTAURANTS");
+  const [activeTab, setActiveTab] = useState<FounderTab>("RESTAURANTS");
   const [restaurants, setRestaurants] = useState<any[]>([]);
   const [demoLeads, setDemoLeads] = useState<any[]>([]);
   const [leadsError, setLeadsError] = useState<string | null>(null);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [dailySeries, setDailySeries] = useState<any[]>([]);
+  const [platformStats, setPlatformStats] = useState<any>(null);
+  const [needsSqlMigration, setNeedsSqlMigration] = useState(false);
+
   const [loadingData, setLoadingData] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "TRIAL" | "ACTIVE" | "BLOCKED" | "EXPIRED">("ALL");
   const [actionId, setActionId] = useState<string | null>(null);
+  const [enteringStoreId, setEnteringStoreId] = useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+  const [xrayRestId, setXrayRestId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+
   const [blockModalRest, setBlockModalRest] = useState<any | null>(null);
   const [blockReasonInput, setBlockReasonInput] = useState<string>("");
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
-  // FamApp SaaS Billing Links State
+  // FamApp SaaS Billing State (supports Preset + Custom Amount & Days)
   const [selectedPlanByRest, setSelectedPlanByRest] = useState<Record<string, string>>({});
   const [creatingLinkFor, setCreatingLinkFor] = useState<string | null>(null);
   const [lastCreatedLink, setLastCreatedLink] = useState<{
@@ -67,14 +92,20 @@ export default function FounderConsolePage() {
     amount: number;
   } | null>(null);
   const [quickLinkRestId, setQuickLinkRestId] = useState<string>("");
-  const [quickLinkPlanId, setQuickLinkPlanId] = useState<string>("test_1");
+  const [quickLinkPlanId, setQuickLinkPlanId] = useState<string>("base_monthly");
+  const [quickCustomAmount, setQuickCustomAmount] = useState<string>("");
+  const [quickCustomDays, setQuickCustomDays] = useState<string>("");
   const [quickPushTarget, setQuickPushTarget] = useState<BillingPopupTarget>("ADMIN");
+
   const [qrModalRest, setQrModalRest] = useState<any | null>(null);
-  const [qrModalPlanId, setQrModalPlanId] = useState<string>("test_1");
+  const [qrModalPlanId, setQrModalPlanId] = useState<string>("base_monthly");
+  const [qrModalCustomAmount, setQrModalCustomAmount] = useState<string>("");
+  const [qrModalCustomDays, setQrModalCustomDays] = useState<string>("");
   const [qrModalTarget, setQrModalTarget] = useState<BillingPopupTarget>("ADMIN");
   const [pushingQr, setPushingQr] = useState(false);
   const [hidingQrFor, setHidingQrFor] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState<string>("");
+
   const [billingLoading, setBillingLoading] = useState(false);
   const [billingSyncing, setBillingSyncing] = useState(false);
   const [billingLinks, setBillingLinks] = useState<any[]>([]);
@@ -92,51 +123,25 @@ export default function FounderConsolePage() {
     setLoadingData(true);
     setLeadsError(null);
     try {
-      const { data: restRows, error: restErr } = await supabase
-        .from("restaurants")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (restErr) throw restErr;
-      setRestaurants(restRows || []);
-
-      const { data: leadRows, error: leadErr } = await supabase
-        .from("demo_requests")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (leadErr) {
-        setLeadsError(leadErr.message);
-      } else {
-        setDemoLeads(leadRows || []);
+      const res = await fetch("/api/founder/overview", { cache: "no-store" });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        showBanner(`Error loading console: ${json?.error || `HTTP ${res.status}`}`);
+        return;
       }
+      setRestaurants(json.restaurants || []);
+      setDemoLeads(json.demoLeads || []);
+      setLeadsError(json.leadsError || null);
+      setAuditLogs(json.auditLogs || []);
+      setDailySeries(json.dailySeries || []);
+      setPlatformStats(json.platformStats || null);
+      setNeedsSqlMigration(Boolean(json.needsSqlMigration));
     } catch (err: any) {
       showBanner(`Error loading data: ${err?.message || "Unknown error"}`);
     } finally {
       setLoadingData(false);
     }
   };
-
-  useEffect(() => {
-    const checkFounder = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) {
-        router.push("/login?next=/founder");
-        return;
-      }
-      setUserEmail(user.email || null);
-      const allowed = isFounderEmail(user.email);
-      setIsAuthorized(allowed);
-      setAuthChecking(false);
-      if (allowed) {
-        loadConsoleData();
-        loadBillingData(false);
-      }
-    };
-    checkFounder();
-    const tick = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(tick);
-  }, []);
 
   const loadBillingData = async (syncGmail = false) => {
     if (syncGmail) setBillingSyncing(true);
@@ -156,7 +161,7 @@ export default function FounderConsolePage() {
           showBanner(
             json.syncResult.error
               ? `Gmail sync notice: ${json.syncResult.error}`
-              : `Gmail synced: checked ${json.syncResult.checkedMessages} new email(s), matched ${json.syncResult.matchedCount} payment(s).`
+              : `Gmail synced: checked ${json.syncResult.checkedMessages} email(s), matched ${json.syncResult.matchedCount} payment(s).`
           );
           if (json.syncResult.matchedCount > 0) {
             void loadConsoleData();
@@ -171,15 +176,75 @@ export default function FounderConsolePage() {
     }
   };
 
-  const handleGeneratePayLink = async (rest: any, overridePlanId?: string) => {
-    const planId = overridePlanId || selectedPlanByRest[rest.id] || "test_1";
+  useEffect(() => {
+    const checkFounder = async () => {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user) {
+        router.push("/login?next=/founder");
+        return;
+      }
+      setUserEmail(user.email || null);
+      const allowed = isFounderEmail(user.email);
+      setIsAuthorized(allowed);
+      setAuthChecking(false);
+      if (allowed) {
+        void loadConsoleData();
+        void loadBillingData(false);
+      }
+    };
+    void checkFounder();
+    const tick = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
+
+  useEffect(() => {
+    const deepRest = searchParams.get("rest");
+    if (deepRest) {
+      setXrayRestId(deepRest);
+    }
+  }, [searchParams]);
+
+  const handleEnterStore = async (rest: any, destination: "/admin" | "/dashboard/pos") => {
+    setEnteringStoreId(rest.id);
+    try {
+      await enterFounderStoreContext(supabase, {
+        id: rest.id,
+        name: rest.name,
+        slug: rest.slug,
+      });
+      router.push(destination);
+      router.refresh();
+    } catch (err: any) {
+      showBanner(`Could not enter ${rest.name}: ${err?.message || "Failed"}`);
+    } finally {
+      setEnteringStoreId(null);
+    }
+  };
+
+  const handleGeneratePayLink = async (
+    rest: any,
+    overridePlanId?: string,
+    customAmount?: string,
+    customDays?: string
+  ) => {
+    const planId = overridePlanId || selectedPlanByRest[rest.id] || "base_monthly";
     setCreatingLinkFor(rest.id);
     setBillingErr(null);
     try {
+      const payload: Record<string, any> = { restaurantId: rest.id, planId };
+      if (customAmount && Number(customAmount) >= 1) {
+        payload.amount = Number(customAmount);
+        payload.planLabel = `Custom Plan (₹${Number(customAmount)})`;
+      }
+      if (customDays && Number(customDays) >= 1) {
+        payload.durationDays = Number(customDays);
+      }
       const res = await fetch("/api/billing/links", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ restaurantId: rest.id, planId }),
+        body: JSON.stringify(payload),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok || !json?.payPath) {
@@ -197,29 +262,39 @@ export default function FounderConsolePage() {
         url: fullUrl,
         amount: Number(json.link?.amount || 0),
       });
-      showBanner(`Payment link ready for ${rest.name} (₹${json.link?.amount}).`);
+      showBanner(`Payment link copied for ${rest.name} (₹${json.link?.amount}).`);
       void loadBillingData(false);
-    } catch (err: any) {
-      const errMsg = err?.message || "Failed generating payment link.";
-      setBillingErr(errMsg);
-      showBanner(`Error: ${errMsg}`);
     } finally {
       setCreatingLinkFor(null);
     }
   };
 
-  const handlePushQrLive = async (rest: any, planId: string, target: BillingPopupTarget) => {
+  const handlePushQrLive = async (
+    rest: any,
+    planId: string,
+    target: BillingPopupTarget,
+    customAmount?: string,
+    customDays?: string
+  ) => {
     setPushingQr(true);
     setBillingErr(null);
     try {
+      const payload: Record<string, any> = {
+        restaurantId: rest.id,
+        planId,
+        target,
+      };
+      if (customAmount && Number(customAmount) >= 1) {
+        payload.amount = Number(customAmount);
+        payload.planLabel = `Custom Plan (₹${Number(customAmount)})`;
+      }
+      if (customDays && Number(customDays) >= 1) {
+        payload.durationDays = Number(customDays);
+      }
       const res = await fetch("/api/billing/push", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          restaurantId: rest.id,
-          planId,
-          target,
-        }),
+        body: JSON.stringify(payload),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok || !json?.popup) {
@@ -228,32 +303,11 @@ export default function FounderConsolePage() {
         showBanner(`Error: ${errMsg}`);
         return;
       }
-
-      // Update local restaurant cache so Founder shows "Live QR active" badge immediately
-      setRestaurants((prev) =>
-        prev.map((r) => {
-          if (r.id !== rest.id) return r;
-          let bg: Record<string, any> = {};
-          try {
-            bg = typeof r.bg_image === "string" ? JSON.parse(r.bg_image) : r.bg_image || {};
-          } catch {
-            bg = {};
-          }
-          return {
-            ...r,
-            bg_image: JSON.stringify({ ...bg, liveBillingPopup: json.popup }),
-          };
-        })
-      );
-
       const targetLabel = target === "BOTH" ? "Admin & POS" : target;
       showBanner(`Live ₹${json.popup.amount.toFixed(2)} QR pushed to ${rest.name} (${targetLabel}) for 5 min!`);
       setQrModalRest(null);
+      void loadConsoleData();
       void loadBillingData(false);
-    } catch (err: any) {
-      const errMsg = err?.message || "Failed pushing live QR.";
-      setBillingErr(errMsg);
-      showBanner(`Error: ${errMsg}`);
     } finally {
       setPushingQr(false);
     }
@@ -272,22 +326,8 @@ export default function FounderConsolePage() {
         showBanner(json?.error || "Could not hide QR popup.");
         return;
       }
-      setRestaurants((prev) =>
-        prev.map((r) => {
-          if (r.id !== rest.id) return r;
-          let bg: Record<string, any> = {};
-          try {
-            bg = typeof r.bg_image === "string" ? JSON.parse(r.bg_image) : r.bg_image || {};
-          } catch {
-            bg = {};
-          }
-          return {
-            ...r,
-            bg_image: JSON.stringify({ ...bg, liveBillingPopup: null }),
-          };
-        })
-      );
       showBanner(`Live QR hidden for ${rest.name}.`);
+      void loadConsoleData();
     } finally {
       setHidingQrFor(null);
     }
@@ -313,7 +353,7 @@ export default function FounderConsolePage() {
     }
   };
 
-  const updateRestaurantAccount = async (
+  const quickUpdateRestaurant = async (
     rest: any,
     nextStatus: "ACTIVE" | "TRIAL" | "BLOCKED",
     extraDays: number = 0,
@@ -321,94 +361,70 @@ export default function FounderConsolePage() {
   ) => {
     setActionId(rest.id);
     try {
-      let existingBg: any = {};
-      if (rest.bg_image) {
-        try {
-          existingBg = typeof rest.bg_image === "string" ? JSON.parse(rest.bg_image) : rest.bg_image;
-        } catch {
-          existingBg = {};
-        }
-      }
-
       const nextTrialEndsAt =
         extraDays > 0
           ? new Date(
-              Math.max(Date.now(), rest.trial_ends_at ? new Date(rest.trial_ends_at).getTime() : Date.now()) +
+              Math.max(
+                Date.now(),
+                rest.trial_ends_at ? new Date(rest.trial_ends_at).getTime() : Date.now()
+              ) +
                 extraDays * 86400000
             ).toISOString()
-          : rest.trial_ends_at || existingBg?.saasAccount?.trialEndsAt || null;
-
-      const reason =
-        nextStatus === "BLOCKED"
-          ? (customReason || "").trim() || "Account paused by administrator. Contact TableTapy to reactivate."
-          : "";
+          : rest.trial_ends_at || null;
 
       const plan =
         nextStatus === "ACTIVE"
-          ? "Pro Active"
+          ? "Full Suite Monthly (₹999)"
           : nextStatus === "TRIAL"
           ? "14-Day Free Trial"
-          : rest.subscription_plan || existingBg?.saasAccount?.plan || "Paused";
+          : rest.subscription_plan || "Paused";
 
-      const nextSaasAccount = {
-        status: nextStatus,
-        plan,
-        trialEndsAt: nextTrialEndsAt,
-        reason,
-      };
-      const { error: colErr } = await supabase
-        .from("restaurants")
-        .update({
+      const res = await fetch("/api/founder/restaurant", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: rest.id,
           account_status: nextStatus,
           trial_ends_at: nextTrialEndsAt,
-          blocked_reason: reason || null,
           subscription_plan: plan,
-        })
-        .eq("id", rest.id);
-
-      const { error: bgErr, mergedConfig } = await patchRestaurantBgConfig(supabase, rest.id, {
-        saasAccount: nextSaasAccount,
+          blocked_reason:
+            nextStatus === "BLOCKED"
+              ? (customReason || "").trim() || "Paused by TableTapy administration."
+              : "",
+        }),
       });
-      if (colErr && bgErr) throw bgErr;
-      const nextBg = mergedConfig;
-
-      setRestaurants((prev) =>
-        prev.map((r) =>
-          r.id === rest.id
-            ? {
-                ...r,
-                account_status: nextStatus,
-                trial_ends_at: nextTrialEndsAt,
-                blocked_reason: reason || null,
-                subscription_plan: plan,
-                bg_image: JSON.stringify(nextBg),
-              }
-            : r
-        )
-      );
-
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        showBanner(`Update failed: ${json?.error || "Unknown error"}`);
+        return;
+      }
       showBanner(
         nextStatus === "BLOCKED"
-          ? `${rest.name} has been blocked across Admin, POS, Captain & QR.`
+          ? `${rest.name} paused across all surfaces.`
           : nextStatus === "ACTIVE"
-          ? `${rest.name} marked Active.`
+          ? `${rest.name} activated.`
           : `${rest.name} trial updated.`
       );
-    } catch (err: any) {
-      showBanner(`Failed to update ${rest.name}: ${err?.message || "Unknown error"}`);
+      void loadConsoleData();
     } finally {
       setActionId(null);
     }
   };
 
-  const updateLeadStatus = async (leadId: string, status: string) => {
+  const updateLead = async (leadId: string, payload: { status?: string; delete?: boolean }) => {
     setActionId(leadId);
     try {
-      const { error } = await supabase.from("demo_requests").update({ status }).eq("id", leadId);
-      if (error) throw error;
-      setDemoLeads((prev) => prev.map((l) => (l.id === leadId ? { ...l, status } : l)));
-    } catch (err: any) {
-      showBanner(`Could not update lead: ${err?.message}`);
+      const res = await fetch("/api/founder/restaurant", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadAction: { id: leadId, ...payload } }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        showBanner(`Lead action failed: ${json?.error || "Error"}`);
+        return;
+      }
+      void loadConsoleData();
     } finally {
       setActionId(null);
     }
@@ -446,7 +462,7 @@ export default function FounderConsolePage() {
             <code className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-800 text-[11px]">
               NEXT_PUBLIC_FOUNDER_EMAIL
             </code>{" "}
-            can access the TableTapy Founder Console.
+            can access the TableTapy Founder Command Center.
           </p>
           <div className="mt-6 flex items-center gap-2.5">
             <Link
@@ -467,28 +483,40 @@ export default function FounderConsolePage() {
     );
   }
 
-  const enriched = restaurants.map((r) => ({
-    ...r,
-    gate: evaluateRestaurantAccount(r),
-  }));
-
-  const filteredRestaurants = enriched.filter((r) => {
+  const filteredRestaurants = restaurants.filter((r) => {
     const q = searchQuery.trim().toLowerCase();
+    const ownerMatch = (r.owners || []).some((o: any) =>
+      String(o.email || "").toLowerCase().includes(q)
+    );
     const matchesSearch =
       !q ||
       (r.name || "").toLowerCase().includes(q) ||
       (r.slug || "").toLowerCase().includes(q) ||
-      (r.id || "").toLowerCase().includes(q);
-    const matchesStatus = statusFilter === "ALL" || r.gate.status === statusFilter;
+      (r.id || "").toLowerCase().includes(q) ||
+      ownerMatch;
+    const matchesStatus = statusFilter === "ALL" || r.gate?.status === statusFilter;
     return matchesSearch && matchesStatus;
   });
 
-  const stats = {
-    total: enriched.length,
-    trial: enriched.filter((r) => r.gate.status === "TRIAL").length,
-    active: enriched.filter((r) => r.gate.status === "ACTIVE").length,
-    locked: enriched.filter((r) => r.gate.isLocked).length,
-  };
+  const topByGmv = [...restaurants]
+    .sort((a, b) => (b.telemetry?.revenueTotal || 0) - (a.telemetry?.revenueTotal || 0))
+    .slice(0, 6)
+    .map((r) => ({
+      label: r.name,
+      subLabel: `${r.telemetry?.ordersTotal || 0} orders`,
+      valueText: `₹${Math.round(r.telemetry?.revenueTotal || 0).toLocaleString("en-IN")}`,
+      valueNum: r.telemetry?.revenueTotal || 0,
+    }));
+
+  const topByScans = [...restaurants]
+    .sort((a, b) => (b.telemetry?.scansTotal || 0) - (a.telemetry?.scansTotal || 0))
+    .slice(0, 6)
+    .map((r) => ({
+      label: r.name,
+      subLabel: `${r.telemetry?.conversionPct || 0}% order conv.`,
+      valueText: `${r.telemetry?.scansTotal || 0} scans`,
+      valueNum: r.telemetry?.scansTotal || 0,
+    }));
 
   return (
     <div className="min-h-screen bg-[#FBFBFC] text-zinc-900">
@@ -503,9 +531,11 @@ export default function FounderConsolePage() {
           </Link>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-[17px] font-bold tracking-tight text-zinc-950">TableTapy Founder Console</h1>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold uppercase tracking-wider">
-                SaaS Admin
+              <h1 className="text-[17px] font-bold tracking-tight text-zinc-950">
+                TableTapy Founder Command Center
+              </h1>
+              <span className="px-2 py-0.5 rounded-full bg-zinc-900 text-white text-[10px] font-bold uppercase tracking-wider">
+                God Mode
               </span>
             </div>
             <p className="text-[12px] text-zinc-500">{userEmail}</p>
@@ -514,14 +544,24 @@ export default function FounderConsolePage() {
 
         <div className="flex items-center gap-2">
           <button
-            onClick={loadConsoleData}
-            disabled={loadingData}
-            className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-[12px] font-semibold text-zinc-700 flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <RefreshCw size={13} className={loadingData ? "animate-spin" : ""} />
-            <span>Refresh</span>
+            <Plus size={14} />
+            <span className="hidden sm:inline">New Store</span>
           </button>
           <button
+            type="button"
+            onClick={() => void loadConsoleData()}
+            disabled={loadingData}
+            className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-[12px] font-semibold text-zinc-700 inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw size={13} className={loadingData ? "animate-spin" : ""} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
+          <button
+            type="button"
             onClick={handleSignOut}
             className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-500 hover:text-zinc-900 cursor-pointer"
             title="Sign Out"
@@ -531,74 +571,118 @@ export default function FounderConsolePage() {
         </div>
       </header>
 
-      <div className="max-w-6xl mx-auto px-5 sm:px-8 py-6 space-y-6">
-        {bannerMsg && (
-          <div className="p-3.5 rounded-2xl bg-zinc-900 text-white text-[13px] font-medium flex items-center justify-between shadow-lg">
-            <span>{bannerMsg}</span>
-            <button onClick={() => setBannerMsg(null)} className="text-zinc-400 hover:text-white text-xs cursor-pointer">
-              Dismiss
-            </button>
+      <div className="max-w-7xl mx-auto px-5 sm:px-8 py-6 space-y-5">
+        {needsSqlMigration && (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong>One-time DB Upgrade Recommended:</strong> Run{" "}
+              <code className="font-mono font-bold">supabase_founder_godmode.sql</code> in Supabase SQL Editor to enable persistent{" "}
+              <code className="font-mono">qr_scans</code> tracking and <code className="font-mono">founder_audit_logs</code>.
+            </div>
           </div>
         )}
 
-        {/* Summary Strip */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        {/* Global KPI Strip */}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="bg-white border border-zinc-200/80 rounded-2xl p-4">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Total Restaurants</span>
-            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">{stats.total}</p>
+            <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400">
+              Restaurants
+            </span>
+            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">
+              {platformStats?.totalRestaurants ?? restaurants.length}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {platformStats?.trialCount ?? 0} trial · {platformStats?.lockedCount ?? 0} paused
+            </p>
           </div>
           <div className="bg-white border border-zinc-200/80 rounded-2xl p-4">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-600">Active Trials</span>
-            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">{stats.trial}</p>
+            <span className="text-[10.5px] font-bold uppercase tracking-wider text-emerald-600">
+              Paid MRR
+            </span>
+            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">
+              ₹{Number(platformStats?.paidMrr || 0).toLocaleString("en-IN")}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {platformStats?.activeCount ?? 0} active · {platformStats?.expiring7d ?? 0} expiring ≤7d
+            </p>
           </div>
           <div className="bg-white border border-zinc-200/80 rounded-2xl p-4">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600">Paid Active</span>
-            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">{stats.active}</p>
+            <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#C86256]">
+              Platform GMV
+            </span>
+            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">
+              ₹{Math.round(platformStats?.totalRevenue || 0).toLocaleString("en-IN")}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {platformStats?.ordersToday ?? 0} orders today
+            </p>
           </div>
           <div className="bg-white border border-zinc-200/80 rounded-2xl p-4">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-rose-600">Blocked / Expired</span>
-            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">{stats.locked}</p>
+            <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-600">
+              QR Scans
+            </span>
+            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">
+              {platformStats?.scansTotal ?? 0}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {platformStats?.scansToday ?? 0} scanned today
+            </p>
+          </div>
+          <div className="bg-white border border-zinc-200/80 rounded-2xl p-4">
+            <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400">
+              Catalog & Floor
+            </span>
+            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">
+              {platformStats?.dishesCount ?? 0}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              dishes · {platformStats?.tablesCount ?? 0} tables
+            </p>
+          </div>
+          <div className="bg-white border border-zinc-200/80 rounded-2xl p-4">
+            <span className="text-[10.5px] font-bold uppercase tracking-wider text-zinc-400">
+              DB Volume Watch
+            </span>
+            <p className="text-2xl font-bold text-zinc-950 mt-1 tabular-nums">
+              {platformStats?.invoicesCount ?? 0}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              invoices · {platformStats?.customersCount ?? 0} CRM guests
+            </p>
           </div>
         </div>
 
-        {/* Tabs */}
-        <div className="flex items-center gap-2 border-b border-zinc-200/80 pb-3">
-          <button
-            onClick={() => setActiveTab("RESTAURANTS")}
-            className={`px-4 py-2 rounded-xl text-[13px] font-semibold flex items-center gap-2 cursor-pointer transition-colors ${
-              activeTab === "RESTAURANTS"
-                ? "bg-zinc-900 text-white"
-                : "bg-white border border-zinc-200 text-zinc-600 hover:text-zinc-950"
-            }`}
-          >
-            <Store size={15} />
-            <span>Client Accounts ({restaurants.length})</span>
-          </button>
-          <button
-            onClick={() => setActiveTab("LEADS")}
-            className={`px-4 py-2 rounded-xl text-[13px] font-semibold flex items-center gap-2 cursor-pointer transition-colors ${
-              activeTab === "LEADS"
-                ? "bg-zinc-900 text-white"
-                : "bg-white border border-zinc-200 text-zinc-600 hover:text-zinc-950"
-            }`}
-          >
-            <Users size={15} />
-            <span>Demo Requests ({demoLeads.length})</span>
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab("BILLING");
-              void loadBillingData(false);
-            }}
-            className={`px-4 py-2 rounded-xl text-[13px] font-semibold flex items-center gap-2 cursor-pointer transition-colors ${
-              activeTab === "BILLING"
-                ? "bg-zinc-900 text-white"
-                : "bg-white border border-zinc-200 text-zinc-600 hover:text-zinc-950"
-            }`}
-          >
-            <CreditCard size={15} />
-            <span>FamApp Pay Links ({billingLinks.length})</span>
-          </button>
+        {/* Navigation Tabs */}
+        <div className="flex items-center gap-2 border-b border-zinc-200/80 pb-3 overflow-x-auto">
+          {(
+            [
+              { id: "OVERVIEW", label: "Platform & Graphs", icon: BarChart3 },
+              { id: "RESTAURANTS", label: `Client Stores (${restaurants.length})`, icon: Store },
+              { id: "LEADS", label: `Demo Leads (${demoLeads.length})`, icon: Users },
+              { id: "BILLING", label: `SaaS Billing (${billingLinks.length})`, icon: CreditCard },
+              { id: "EXPLORER", label: "Data Explorer", icon: Database },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  if (item.id === "BILLING") void loadBillingData(false);
+                }}
+                className={`px-4 py-2 rounded-xl text-[13px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
+                  activeTab === item.id
+                    ? "bg-zinc-900 text-white"
+                    : "bg-white border border-zinc-200 text-zinc-600 hover:text-zinc-950"
+                }`}
+              >
+                <Icon size={15} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </div>
 
         {lastCreatedLink && (
@@ -613,7 +697,7 @@ export default function FounderConsolePage() {
               <button
                 type="button"
                 onClick={() => navigator.clipboard?.writeText(lastCreatedLink.url)}
-                className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 font-semibold text-emerald-900 hover:bg-emerald-100/60 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 font-semibold text-emerald-900 cursor-pointer"
               >
                 Copy Again
               </button>
@@ -630,7 +714,64 @@ export default function FounderConsolePage() {
           </div>
         )}
 
-        {activeTab === "RESTAURANTS" ? (
+        {activeTab === "OVERVIEW" && (
+          <div className="space-y-5">
+            <TrendBarChart
+              data={dailySeries}
+              title="Platform-Wide 14-Day Activity"
+              subtitle="Combined revenue, orders, QR scans, and signups across all restaurants (IST)"
+            />
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <HorizontalBreakdown
+                title="Top Restaurants by GMV"
+                emptyLabel="No revenue recorded yet."
+                rows={topByGmv}
+              />
+              <HorizontalBreakdown
+                title="Top Restaurants by QR Scans"
+                emptyLabel="No QR scans recorded yet (run supabase_founder_godmode.sql)."
+                rows={topByScans}
+              />
+            </div>
+
+            <div className="bg-white border border-zinc-200/80 rounded-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-zinc-100 flex items-center justify-between">
+                <h3 className="text-[13.5px] font-bold text-zinc-950">
+                  Recent Founder Audit Trail ({auditLogs.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("EXPLORER")}
+                  className="text-xs font-semibold text-[#C86256] hover:underline cursor-pointer"
+                >
+                  Open Data Explorer →
+                </button>
+              </div>
+              {auditLogs.length === 0 ? (
+                <p className="p-6 text-center text-xs text-zinc-500">No founder actions logged yet.</p>
+              ) : (
+                <div className="divide-y divide-zinc-100 max-h-72 overflow-y-auto">
+                  {auditLogs.map((log: any) => (
+                    <div key={log.id} className="px-5 py-3 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 font-bold text-[10px]">
+                          {log.action}
+                        </span>
+                        <span className="ml-2 font-medium text-zinc-800">{log.summary}</span>
+                      </div>
+                      <span className="text-[11px] text-zinc-400 shrink-0">
+                        {new Date(log.created_at).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "RESTAURANTS" && (
           <div className="space-y-4">
             <div className="flex flex-col sm:flex-row gap-3 justify-between">
               <div className="relative flex-1 max-w-md">
@@ -638,7 +779,7 @@ export default function FounderConsolePage() {
                 <input
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search restaurant name, slug, or ID..."
+                  placeholder="Search store name, slug, owner email, or ID..."
                   className="w-full bg-white border border-zinc-200 rounded-xl pl-9 pr-4 py-2.5 text-[13px] outline-none focus:border-[#E46254]"
                 />
               </div>
@@ -647,6 +788,7 @@ export default function FounderConsolePage() {
                 {(["ALL", "TRIAL", "ACTIVE", "BLOCKED", "EXPIRED"] as const).map((st) => (
                   <button
                     key={st}
+                    type="button"
                     onClick={() => setStatusFilter(st)}
                     className={`px-3 py-1.5 rounded-xl text-[12px] font-semibold cursor-pointer transition-colors ${
                       statusFilter === st
@@ -662,8 +804,8 @@ export default function FounderConsolePage() {
 
             <div className="space-y-3">
               {filteredRestaurants.map((rest) => {
-                const { gate } = rest;
-                const isBusy = actionId === rest.id;
+                const { gate, telemetry } = rest;
+                const isBusy = actionId === rest.id || enteringStoreId === rest.id;
                 const livePopup =
                   extractLiveBillingPopup(rest, "ADMIN", nowTick) ||
                   extractLiveBillingPopup(rest, "POS", nowTick);
@@ -672,185 +814,193 @@ export default function FounderConsolePage() {
                   : 0;
                 const liveMins = String(Math.floor(liveRemSec / 60)).padStart(2, "0");
                 const liveSecs = String(liveRemSec % 60).padStart(2, "0");
+                const ownerEmail = rest.owners?.[0]?.email || null;
+
                 return (
                   <div
                     key={rest.id}
-                    className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-2xs"
+                    className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 shadow-2xs"
                   >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2.5 flex-wrap">
-                        <h3 className="text-[15.5px] font-bold text-zinc-950 truncate">{rest.name}</h3>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold uppercase tracking-wider border ${
-                            gate.status === "ACTIVE"
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                              : gate.status === "TRIAL"
-                              ? "bg-amber-50 text-amber-700 border-amber-200"
-                              : "bg-rose-50 text-rose-700 border-rose-200"
-                          }`}
-                        >
-                          {gate.status}
-                          {gate.status === "TRIAL" && gate.daysLeft !== null ? ` · ${gate.daysLeft}d left` : ""}
-                        </span>
-
-                        {livePopup && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E46254]/10 text-[#C86256] border border-[#E46254]/30 text-[10.5px] font-bold">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
-                            <span>
-                              QR Live ({livePopup.target}) · ₹{livePopup.amount.toFixed(2)} · {liveMins}:{liveSecs}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={billingSyncing}
-                              onClick={() => void loadBillingData(true)}
-                              className="ml-1 underline hover:text-zinc-900 cursor-pointer"
-                            >
-                              {billingSyncing ? "..." : "Verify"}
-                            </button>
-                            <span>·</span>
-                            <button
-                              type="button"
-                              disabled={hidingQrFor === rest.id}
-                              onClick={() => void handleHideLiveQr(rest)}
-                              className="underline hover:text-zinc-900 cursor-pointer"
-                            >
-                              {hidingQrFor === rest.id ? "Hiding..." : "Hide"}
-                            </button>
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-3 text-[12px] text-zinc-500 flex-wrap">
-                        <span className="font-mono text-zinc-700">{rest.slug}.tabletapy.online</span>
-                        <span>·</span>
-                        <span>{gate.plan}</span>
-                        {gate.trialEndsAt && (
-                          <>
-                            <span>·</span>
-                            <span>Trial ends {new Date(gate.trialEndsAt).toLocaleDateString()}</span>
-                          </>
-                        )}
-                      </div>
-
-                      {gate.isLocked && gate.reason && (
-                        <p className="text-[12px] text-rose-600 font-medium">{gate.reason}</p>
-                      )}
-
-                      {lastCreatedLink && lastCreatedLink.restaurantId === rest.id && (
-                        <div className="mt-2 inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11.5px] text-emerald-950">
-                          <span className="font-semibold">₹{lastCreatedLink.amount} link ready:</span>
-                          <a
-                            href={lastCreatedLink.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="font-mono underline text-emerald-800 truncate max-w-[220px]"
-                          >
-                            {lastCreatedLink.url}
-                          </a>
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <button
                             type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(lastCreatedLink.url)?.catch?.(() => {});
-                              setCopiedToken(rest.id);
-                              setTimeout(() => setCopiedToken(""), 1800);
-                            }}
-                            className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold text-emerald-900 cursor-pointer"
+                            onClick={() => setXrayRestId(rest.id)}
+                            className="text-[16px] font-bold text-zinc-950 hover:text-[#C86256] truncate cursor-pointer text-left"
                           >
-                            {copiedToken === rest.id ? "Copied!" : "Copy"}
+                            {rest.name}
                           </button>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold uppercase tracking-wider border ${
+                              gate?.status === "ACTIVE"
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                : gate?.status === "TRIAL"
+                                ? "bg-amber-50 text-amber-700 border-amber-200"
+                                : "bg-rose-50 text-rose-700 border-rose-200"
+                            }`}
+                          >
+                            {gate?.status}
+                            {gate?.status === "TRIAL" && gate?.daysLeft !== null ? ` · ${gate.daysLeft}d left` : ""}
+                          </span>
+
+                          {livePopup && (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E46254]/10 text-[#C86256] border border-[#E46254]/30 text-[10.5px] font-bold">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#E46254] animate-pulse" />
+                              <span>
+                                QR Live ({livePopup.target}) · ₹{livePopup.amount.toFixed(2)} · {liveMins}:{liveSecs}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={hidingQrFor === rest.id}
+                                onClick={() => void handleHideLiveQr(rest)}
+                                className="underline hover:text-zinc-900 cursor-pointer"
+                              >
+                                {hidingQrFor === rest.id ? "Hiding..." : "Hide"}
+                              </button>
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <select
-                        value={selectedPlanByRest[rest.id] || "test_1"}
-                        onChange={(e) =>
-                          setSelectedPlanByRest((prev) => ({ ...prev, [rest.id]: e.target.value }))
-                        }
-                        className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-zinc-50 text-[12px] font-semibold text-zinc-800 outline-none cursor-pointer"
-                      >
-                        {BILLING_PLAN_LIST.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label} · ₹{p.amount}
-                          </option>
-                        ))}
-                      </select>
+                        <div className="flex items-center gap-2.5 text-[12px] text-zinc-500 flex-wrap">
+                          <a
+                            href={`https://${rest.slug}.tabletapy.online`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-mono text-[#C86256] hover:underline inline-flex items-center gap-1"
+                          >
+                            {rest.slug}.tabletapy.online
+                            <ExternalLink size={10} />
+                          </a>
+                          <span>·</span>
+                          <span>{gate?.plan}</span>
+                          {ownerEmail && (
+                            <>
+                              <span>·</span>
+                              <span className="font-medium text-zinc-700">{ownerEmail}</span>
+                            </>
+                          )}
+                          {gate?.trialEndsAt && (
+                            <>
+                              <span>·</span>
+                              <span>Ends {new Date(gate.trialEndsAt).toLocaleDateString()}</span>
+                            </>
+                          )}
+                        </div>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQrModalRest(rest);
-                          setQrModalPlanId(selectedPlanByRest[rest.id] || "test_1");
-                          setQrModalTarget("ADMIN");
-                        }}
-                        className="px-3 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
-                        title="Push live 5-min payment QR popup to Admin, POS, or Both"
-                      >
-                        <QrCode size={13} />
-                        <span>Show QR</span>
-                      </button>
+                        {/* Live Store Telemetry Pills */}
+                        <div className="flex items-center gap-2 pt-1 flex-wrap text-[11px] font-semibold">
+                          <span className="px-2 py-0.5 rounded-lg bg-zinc-100 text-zinc-800">
+                            {telemetry?.ordersToday || 0} today · {telemetry?.ordersTotal || 0} orders
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200/80">
+                            ₹{Math.round(telemetry?.revenueTotal || 0).toLocaleString("en-IN")} GMV
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200/80">
+                            {telemetry?.scansTotal || 0} QR scans ({telemetry?.scansToday || 0} today)
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-zinc-50 text-zinc-600 border border-zinc-200/80">
+                            {telemetry?.dishesCount || 0} dishes · {telemetry?.tablesCount || 0} tables · {telemetry?.staffCount || 0} staff
+                          </span>
+                        </div>
+                      </div>
 
-                      <button
-                        type="button"
-                        disabled={creatingLinkFor === rest.id}
-                        onClick={() => handleGeneratePayLink(rest)}
-                        className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        title="Copy shareable hosted link (/pay/...)"
-                      >
-                        {creatingLinkFor === rest.id ? (
-                          <Loader2 size={13} className="animate-spin" />
-                        ) : (
-                          <CreditCard size={13} />
-                        )}
-                        <span>Link</span>
-                      </button>
-
-                      <span className="hidden sm:inline-block w-px h-5 bg-zinc-200 mx-0.5" />
-
-                      <button
-                        disabled={isBusy}
-                        onClick={() => updateRestaurantAccount(rest, "TRIAL", 7)}
-                        className="px-3 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        title="Add 7 days to trial"
-                      >
-                        <Clock size={13} />
-                        <span>+7d Trial</span>
-                      </button>
-
-                      {gate.status !== "ACTIVE" && (
+                      {/* Full Control Buttons */}
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                         <button
-                          disabled={isBusy}
-                          onClick={() => updateRestaurantAccount(rest, "ACTIVE")}
-                          className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          type="button"
+                          onClick={() => setXrayRestId(rest.id)}
+                          className="px-3 py-2 rounded-xl bg-zinc-950 hover:bg-black text-white text-[12px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                          title="Inspect all data, reports, scans, menu, tables & raw config"
                         >
-                          <CheckCircle2 size={13} />
-                          <span>Activate</span>
+                          <Sliders size={13} />
+                          <span>X-Ray & Edit</span>
                         </button>
-                      )}
 
-                      {!gate.isLocked ? (
                         <button
+                          type="button"
                           disabled={isBusy}
+                          onClick={() => void handleEnterStore(rest, "/admin")}
+                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800 text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          title="Open Owner Admin for this store in Founder Mode"
+                        >
+                          <Store size={13} />
+                          <span>Admin</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleEnterStore(rest, "/dashboard/pos")}
+                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800 text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          title="Open Live Floor POS & Dashboard for this store"
+                        >
+                          <LayoutDashboard size={13} />
+                          <span>POS</span>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => {
-                            setBlockModalRest(rest);
-                            setBlockReasonInput(rest.blocked_reason || "");
+                            setQrModalRest(rest);
+                            setQrModalPlanId(selectedPlanByRest[rest.id] || "base_monthly");
+                            setQrModalCustomAmount("");
+                            setQrModalCustomDays("");
+                            setQrModalTarget("ADMIN");
                           }}
-                          className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          className="px-2.5 py-2 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <Ban size={13} />
-                          <span>Pause</span>
+                          <QrCode size={13} />
+                          <span>Pay QR</span>
                         </button>
-                      ) : (
+
                         <button
+                          type="button"
                           disabled={isBusy}
-                          onClick={() => updateRestaurantAccount(rest, "TRIAL", 7)}
-                          className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-black text-white text-[12px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          onClick={() => void quickUpdateRestaurant(rest, "TRIAL", 7)}
+                          className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <ShieldCheck size={13} />
-                          <span>Unblock</span>
+                          <Clock size={12} />
+                          <span>+7d</span>
                         </button>
-                      )}
+
+                        {gate?.status !== "ACTIVE" && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void quickUpdateRestaurant(rest, "ACTIVE")}
+                            className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <CheckCircle2 size={12} />
+                            <span>Activate</span>
+                          </button>
+                        )}
+
+                        {!gate?.isLocked ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setBlockModalRest(rest);
+                              setBlockReasonInput(rest.blocked_reason || "");
+                            }}
+                            className="px-2.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Ban size={12} />
+                            <span>Pause</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void quickUpdateRestaurant(rest, "TRIAL", 7)}
+                            className="px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-black text-white text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <ShieldCheck size={12} />
+                            <span>Unblock</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -863,12 +1013,13 @@ export default function FounderConsolePage() {
               )}
             </div>
           </div>
-        ) : activeTab === "LEADS" ? (
+        )}
+
+        {activeTab === "LEADS" && (
           <div className="space-y-3">
             {leadsError && (
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-[13px] text-amber-900">
-                Could not load <code className="font-mono">demo_requests</code> ({leadsError}). Run{" "}
-                <code className="font-mono">supabase_saas_setup.sql</code> in Supabase SQL Editor to create the table and founder policy.
+                Could not load <code className="font-mono">demo_requests</code> ({leadsError}).
               </div>
             )}
 
@@ -915,13 +1066,12 @@ export default function FounderConsolePage() {
                   >
                     <MessageCircle size={13} />
                     <span>WhatsApp</span>
-                    <ExternalLink size={11} />
                   </a>
 
                   <select
                     value={lead.status || "NEW"}
                     disabled={actionId === lead.id}
-                    onChange={(e) => updateLeadStatus(lead.id, e.target.value)}
+                    onChange={(e) => void updateLead(lead.id, { status: e.target.value })}
                     className="px-2.5 py-2 rounded-xl border border-zinc-200 bg-zinc-50 text-[12px] font-semibold text-zinc-800 outline-none cursor-pointer"
                   >
                     <option value="NEW">NEW</option>
@@ -929,30 +1079,46 @@ export default function FounderConsolePage() {
                     <option value="DEMO_DONE">DEMO_DONE</option>
                     <option value="CONVERTED">CONVERTED</option>
                   </select>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm(`Delete demo request from ${lead.restaurant_name}?`)) {
+                        void updateLead(lead.id, { delete: true });
+                      }
+                    }}
+                    className="p-2 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 cursor-pointer"
+                  >
+                    <Trash2 size={13} />
+                  </button>
                 </div>
               </div>
             ))}
 
             {!leadsError && demoLeads.length === 0 && (
               <div className="bg-white border border-zinc-200 rounded-2xl p-10 text-center text-zinc-500 text-sm">
-                No demo requests yet. Leads submitted from the homepage founder demo form appear here.
+                No demo requests yet.
               </div>
             )}
           </div>
-        ) : (
+        )}
+
+        {activeTab === "BILLING" && (
           <div className="space-y-5">
             <div className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 space-y-3">
               <div>
-                <h2 className="text-[15px] font-bold text-zinc-950">Push Live QR or Generate Link</h2>
+                <h2 className="text-[15px] font-bold text-zinc-950">
+                  Push Live QR or Generate Custom Link
+                </h2>
                 <p className="text-[12px] text-zinc-500 mt-0.5">
-                  Pop up a 5-minute payment QR directly on the owner&apos;s Admin/POS screen in real time, or generate a link.
+                  Pick Base ₹699 / Full ₹999 or enter any custom rupee amount &amp; days.
                 </p>
               </div>
-              <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-6 gap-2.5">
                 <select
                   value={quickLinkRestId || restaurants[0]?.id || ""}
                   onChange={(e) => setQuickLinkRestId(e.target.value)}
-                  className="flex-1 px-3 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-[13px] font-semibold text-zinc-800 outline-none"
+                  className="md:col-span-2 px-3 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-[13px] font-semibold text-zinc-800 outline-none"
                 >
                   {restaurants.length === 0 ? (
                     <option value="">No restaurants found</option>
@@ -975,31 +1141,56 @@ export default function FounderConsolePage() {
                     </option>
                   ))}
                 </select>
-                <div className="inline-flex items-center p-1 rounded-xl bg-zinc-100 border border-zinc-200 shrink-0">
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Custom ₹ (opt)"
+                  value={quickCustomAmount}
+                  onChange={(e) => setQuickCustomAmount(e.target.value)}
+                  className="px-3 py-2.5 rounded-xl border border-zinc-200 bg-white text-[13px] outline-none"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Custom days (opt)"
+                  value={quickCustomDays}
+                  onChange={(e) => setQuickCustomDays(e.target.value)}
+                  className="px-3 py-2.5 rounded-xl border border-zinc-200 bg-white text-[13px] outline-none"
+                />
+                <div className="inline-flex items-center p-1 rounded-xl bg-zinc-100 border border-zinc-200">
                   {(["ADMIN", "POS", "BOTH"] as const).map((t) => (
                     <button
                       key={t}
                       type="button"
                       onClick={() => setQuickPushTarget(t)}
-                      className={`px-2.5 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer transition-colors ${
-                        quickPushTarget === t
-                          ? "bg-white text-zinc-950 shadow-2xs"
-                          : "text-zinc-500 hover:text-zinc-800"
+                      className={`flex-1 py-1.5 rounded-lg text-[11.5px] font-semibold cursor-pointer ${
+                        quickPushTarget === t ? "bg-white text-zinc-950 shadow-2xs" : "text-zinc-500"
                       }`}
                     >
                       {t === "ADMIN" ? "Admin" : t === "POS" ? "POS" : "Both"}
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   disabled={!restaurants.length || pushingQr}
                   onClick={() => {
                     const targetId = quickLinkRestId || restaurants[0]?.id;
                     const targetRest = restaurants.find((r) => r.id === targetId);
-                    if (targetRest) void handlePushQrLive(targetRest, quickLinkPlanId, quickPushTarget);
+                    if (targetRest) {
+                      void handlePushQrLive(
+                        targetRest,
+                        quickLinkPlanId,
+                        quickPushTarget,
+                        quickCustomAmount,
+                        quickCustomDays
+                      );
+                    }
                   }}
-                  className="px-4 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2.5 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {pushingQr ? <Loader2 size={14} className="animate-spin" /> : <QrCode size={14} />}
                   <span>Push QR Live</span>
@@ -1010,23 +1201,30 @@ export default function FounderConsolePage() {
                   onClick={() => {
                     const targetId = quickLinkRestId || restaurants[0]?.id;
                     const targetRest = restaurants.find((r) => r.id === targetId);
-                    if (targetRest) void handleGeneratePayLink(targetRest, quickLinkPlanId);
+                    if (targetRest) {
+                      void handleGeneratePayLink(
+                        targetRest,
+                        quickLinkPlanId,
+                        quickCustomAmount,
+                        quickCustomDays
+                      );
+                    }
                   }}
-                  className="px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {creatingLinkFor ? <Loader2 size={14} className="animate-spin" /> : <CreditCard size={14} />}
-                  <span>Copy Link</span>
+                  <span>Copy Pay Link</span>
                 </button>
               </div>
             </div>
 
             <div className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-[15px] font-bold text-zinc-950">FamApp Hosted Payment Links &amp; Gmail Sync</h2>
+                <h2 className="text-[15px] font-bold text-zinc-950">FamApp Gmail Auto-Sync</h2>
                 <p className="text-[12px] text-zinc-500 mt-0.5">
                   {gatewayState?.last_polled_at
                     ? `Last Gmail check: ${new Date(gatewayState.last_polled_at).toLocaleString()}`
-                    : "Gmail REST poller runs automatically while an owner checkout is open."}
+                    : "Polls automatically during active checkouts."}
                 </p>
                 {gatewayState?.last_poll_error && (
                   <p className="text-[11.5px] text-rose-600 font-medium mt-1">
@@ -1047,20 +1245,19 @@ export default function FounderConsolePage() {
 
             {billingErr && (
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-[13px] text-amber-900">
-                {billingErr} — make sure you ran <code className="font-mono">supabase_famapp_billing.sql</code> and set{" "}
-                <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code>.
+                {billingErr}
               </div>
             )}
 
             <div className="bg-white border border-zinc-200/80 rounded-2xl overflow-hidden">
               <div className="px-5 py-3.5 border-b border-zinc-100 flex items-center justify-between">
-                <h3 className="text-[13.5px] font-bold text-zinc-950">Generated Payment Links ({billingLinks.length})</h3>
+                <h3 className="text-[13.5px] font-bold text-zinc-950">
+                  Generated Payment Links ({billingLinks.length})
+                </h3>
                 {billingLoading && <Loader2 size={14} className="animate-spin text-zinc-400" />}
               </div>
               {billingLinks.length === 0 ? (
-                <p className="p-6 text-center text-xs text-zinc-500">
-                  No payment links generated yet. Pick a plan on any restaurant card and click Pay Link.
-                </p>
+                <p className="p-6 text-center text-xs text-zinc-500">No payment links generated yet.</p>
               ) : (
                 <div className="divide-y divide-zinc-100">
                   {billingLinks.map((lnk) => {
@@ -1091,7 +1288,6 @@ export default function FounderConsolePage() {
                             </span>
                             <span className="text-[11.5px] text-zinc-500">{lnk.plan_label}</span>
                           </div>
-                          <p className="text-[11px] font-mono text-zinc-400 truncate mt-0.5">/pay/{lnk.token}</p>
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
@@ -1121,7 +1317,7 @@ export default function FounderConsolePage() {
                               type="button"
                               disabled={actionId === lnk.id}
                               onClick={() => void handleCancelBillingLink(lnk.id)}
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                             >
                               <XCircle size={12} />
                               <span>Cancel</span>
@@ -1149,11 +1345,6 @@ export default function FounderConsolePage() {
                         <div>
                           <span className="font-mono font-bold text-zinc-900">{ord.order_id}</span>
                           <span className="ml-2 text-zinc-500">₹{Number(ord.amount).toFixed(2)}</span>
-                          {ord.late_payment && (
-                            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-bold">
-                              Late Recovery
-                            </span>
-                          )}
                         </div>
                         <span className="font-bold text-[11px] text-zinc-600">{ord.status}</span>
                       </div>
@@ -1188,34 +1379,60 @@ export default function FounderConsolePage() {
             </div>
           </div>
         )}
+
+        {activeTab === "EXPLORER" && (
+          <FounderExplorerTab restaurants={restaurants} onBanner={showBanner} />
+        )}
       </div>
 
+      {/* Per-Restaurant Full X-Ray & God Mode Workspace */}
+      <FounderXrayModal
+        restaurantId={xrayRestId}
+        onClose={() => {
+          setXrayRestId(null);
+          if (searchParams.get("rest")) {
+            router.replace("/founder");
+          }
+        }}
+        onEnterStore={handleEnterStore}
+        onMutated={() => void loadConsoleData()}
+        onBanner={showBanner}
+      />
+
+      {/* Create Restaurant Modal */}
+      <CreateRestaurantModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onCreated={() => void loadConsoleData()}
+      />
+
+      {/* Live Payment QR Modal */}
       {qrModalRest && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-white rounded-3xl border border-zinc-200 shadow-2xl overflow-hidden text-zinc-900">
             <div className="px-6 py-4 bg-[#FCFBFA] border-b border-zinc-100 flex items-center justify-between gap-3">
               <div>
                 <p className="text-[11px] font-bold uppercase tracking-wider text-[#C86256]">
-                  Live 5-Minute QR Popup
+                  Live 5-Minute QR / Pay Link
                 </p>
                 <h3 className="text-base font-bold text-zinc-950 truncate">{qrModalRest.name}</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setQrModalRest(null)}
-                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 cursor-pointer"
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
 
-            <div className="p-6 space-y-5">
+            <div className="p-6 space-y-4 text-xs">
               <div>
-                <label className="block text-xs font-bold text-zinc-700 mb-1.5">1. Select Plan</label>
+                <label className="block font-bold text-zinc-700 mb-1.5">1. Select Preset Plan</label>
                 <select
                   value={qrModalPlanId}
                   onChange={(e) => setQrModalPlanId(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-[#FCFBFA] text-[13px] font-semibold text-zinc-900 outline-none focus:border-[#E46254]"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-[#FCFBFA] text-[13px] font-semibold"
                 >
                   {BILLING_PLAN_LIST.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -1225,15 +1442,38 @@ export default function FounderConsolePage() {
                 </select>
               </div>
 
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-zinc-700 mb-1">Custom ₹ (optional)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    placeholder="Override ₹"
+                    value={qrModalCustomAmount}
+                    onChange={(e) => setQrModalCustomAmount(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-zinc-200 bg-[#FCFBFA]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-zinc-700 mb-1">Custom Days (optional)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    placeholder="Override days"
+                    value={qrModalCustomDays}
+                    onChange={(e) => setQrModalCustomDays(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-zinc-200 bg-[#FCFBFA]"
+                  />
+                </div>
+              </div>
+
               <div>
-                <label className="block text-xs font-bold text-zinc-700 mb-2">
-                  2. Choose Where to Pop Up QR
-                </label>
-                <div className="grid grid-cols-3 gap-2.5">
+                <label className="block font-bold text-zinc-700 mb-2">2. Pop Up Target</label>
+                <div className="grid grid-cols-3 gap-2">
                   {[
-                    { id: "ADMIN" as const, label: "Admin", desc: "Owner Portal", icon: ShieldCheck },
-                    { id: "POS" as const, label: "POS App", desc: "Counter Screen", icon: Monitor },
-                    { id: "BOTH" as const, label: "Both", desc: "Admin + POS", icon: Sparkles },
+                    { id: "ADMIN" as const, label: "Admin", icon: ShieldCheck },
+                    { id: "POS" as const, label: "POS App", icon: Monitor },
+                    { id: "BOTH" as const, label: "Both", icon: Sparkles },
                   ].map((opt) => {
                     const selected = qrModalTarget === opt.id;
                     const Icon = opt.icon;
@@ -1242,44 +1482,53 @@ export default function FounderConsolePage() {
                         key={opt.id}
                         type="button"
                         onClick={() => setQrModalTarget(opt.id)}
-                        className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                        className={`p-2.5 rounded-xl border text-left cursor-pointer ${
                           selected
-                            ? "border-[#E46254] bg-[#E46254]/[0.07] ring-2 ring-[#E46254]/20"
+                            ? "border-[#E46254] bg-[#E46254]/[0.08]"
                             : "border-zinc-200 bg-white hover:bg-zinc-50"
                         }`}
                       >
-                        <Icon
-                          size={16}
-                          className={selected ? "text-[#E46254]" : "text-zinc-400"}
-                        />
-                        <p className="mt-2 text-xs font-bold text-zinc-950">{opt.label}</p>
-                        <p className="text-[10.5px] text-zinc-500 mt-0.5">{opt.desc}</p>
+                        <Icon size={14} className={selected ? "text-[#E46254]" : "text-zinc-400"} />
+                        <p className="mt-1 font-bold text-zinc-950">{opt.label}</p>
                       </button>
                     );
                   })}
                 </div>
               </div>
 
-              <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 px-3.5 py-2.5 text-[11.5px] text-zinc-600 leading-relaxed">
-                Pops up immediately on the selected screen(s) for <strong>5 minutes</strong>, listens for FamApp payment automatically, and removes the popup once verified.
-              </div>
-
-              <div className="flex items-center gap-2.5 pt-1">
+              <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setQrModalRest(null)}
-                  className="px-4 py-2.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                  onClick={() => {
+                    const target = qrModalRest;
+                    setQrModalRest(null);
+                    void handleGeneratePayLink(
+                      target,
+                      qrModalPlanId,
+                      qrModalCustomAmount,
+                      qrModalCustomDays
+                    );
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl border border-zinc-200 font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
                 >
-                  Cancel
+                  Copy Link Instead
                 </button>
                 <button
                   type="button"
                   disabled={pushingQr}
-                  onClick={() => void handlePushQrLive(qrModalRest, qrModalPlanId, qrModalTarget)}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  onClick={() =>
+                    void handlePushQrLive(
+                      qrModalRest,
+                      qrModalPlanId,
+                      qrModalTarget,
+                      qrModalCustomAmount,
+                      qrModalCustomDays
+                    )
+                  }
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-[#E46254] hover:bg-[#d55446] text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {pushingQr ? <Loader2 size={14} className="animate-spin" /> : <QrCode size={14} />}
-                  <span>{pushingQr ? "Pushing Live..." : "Push QR Live (5 min)"}</span>
+                  <span>{pushingQr ? "Pushing..." : "Push QR Live"}</span>
                 </button>
               </div>
             </div>
@@ -1287,6 +1536,7 @@ export default function FounderConsolePage() {
         </div>
       )}
 
+      {/* Pause Modal */}
       {blockModalRest && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-white rounded-3xl border border-zinc-200 shadow-2xl overflow-hidden text-zinc-900">
@@ -1300,7 +1550,7 @@ export default function FounderConsolePage() {
               <button
                 type="button"
                 onClick={() => setBlockModalRest(null)}
-                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 cursor-pointer"
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 cursor-pointer"
               >
                 <X size={16} />
               </button>
@@ -1322,7 +1572,7 @@ export default function FounderConsolePage() {
                 <button
                   type="button"
                   onClick={() => setBlockModalRest(null)}
-                  className="px-4 py-2.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                  className="px-4 py-2.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -1333,9 +1583,9 @@ export default function FounderConsolePage() {
                     const target = blockModalRest;
                     const reason = blockReasonInput;
                     setBlockModalRest(null);
-                    await updateRestaurantAccount(target, "BLOCKED", 0, reason);
+                    await quickUpdateRestaurant(target, "BLOCKED", 0, reason);
                   }}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Ban size={14} />
                   <span>Confirm Pause</span>
@@ -1359,5 +1609,19 @@ export default function FounderConsolePage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function FounderConsolePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#FBFBFC] flex items-center justify-center text-zinc-500">
+          <Loader2 className="animate-spin" size={28} />
+        </div>
+      }
+    >
+      <FounderConsoleInner />
+    </Suspense>
   );
 }

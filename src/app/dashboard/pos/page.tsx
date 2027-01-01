@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
-import { Search, Plus, Minus, Trash2, Receipt, Printer, ShoppingBag, Send, RotateCcw, CheckCircle2, ChevronRight, ChevronLeft, ArrowRightLeft, Copy, Tag, Pencil, X, Check, UtensilsCrossed, User, Phone, Clock, Users, Sparkles, CreditCard, ArrowUpRight } from "lucide-react";
+import { Search, Plus, Minus, Trash2, Receipt, Printer, ShoppingBag, Send, RotateCcw, CheckCircle2, ChevronRight, ChevronLeft, ArrowRightLeft, Copy, Tag, Pencil, X, Check, UtensilsCrossed, User, Phone, Clock, Users, Sparkles, CreditCard, ArrowUpRight, MapPin } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import {
   ItemVariantsConfig,
@@ -24,6 +24,7 @@ import {
   BillTaxCalculation,
 } from "@/utils/tax";
 import { playNewOrderChime, playBillRequestChime, playUpiNotificationChime } from "@/utils/audioAlerts";
+import { formatGeoBadgeForStaff, GeoFenceRadiusMeters, normalizeGeoRadiusMeters } from "@/utils/venueGeolocation";
 import {
   printThermalChit,
   hasConfiguredKotPrinter,
@@ -44,6 +45,7 @@ import {
   parsePromotionsFromBgImage,
   evaluateCouponDiscount,
   formatPromoTag,
+  isFreeRewardCartEntry,
 } from "@/utils/promotionsEngine";
 import {
   ActiveShiftSession,
@@ -70,6 +72,8 @@ import {
   validateGstin,
 } from "@/utils/gstCompliance";
 import {
+  allocateGrandTotalAcrossOrders,
+  computeSingleRoundTotal,
   computeTablePayableSummary,
   extractDiscountFromNotes,
   extractGuestUtrFromNotes,
@@ -131,6 +135,7 @@ interface TableRound {
   status: string;
   source: "QR" | "STAFF" | "CAPTAIN";
   createdAt: string;
+  note?: string;
   items: Array<{
     itemIndex: number;
     name: string;
@@ -158,6 +163,7 @@ interface TableSessionData {
     orderId: string;
   }>;
   totalBill: number;
+  payableBill: number;
   customerName?: string;
   customerPhone?: string;
   b2bGstin?: string;
@@ -403,6 +409,7 @@ export default function PosPage() {
   // Restaurant Configuration State (Synced via Supabase + localStorage)
   const [taxSettings, setTaxSettings] = useState<TaxSettings>(DEFAULT_TAX_SETTINGS);
   const [qrOrderMode, setQrOrderMode] = useState<'PIN_DIRECT_FIRE' | 'OPEN_STAFF_APPROVAL'>('PIN_DIRECT_FIRE');
+  const [geoFenceRadiusMeters, setGeoFenceRadiusMeters] = useState<GeoFenceRadiusMeters>(80);
   const [paperWidth, setPaperWidth] = useState<'80MM' | '58MM'>('80MM');
   const [printCopies, setPrintCopies] = useState<1 | 2>(1);
   const [autoPrintOnSettle, setAutoPrintOnSettle] = useState(false);
@@ -539,6 +546,7 @@ export default function PosPage() {
     if (applyFullTax) {
       setTaxSettings(cfg.taxSettings);
       setQrOrderMode(cfg.qrOrderMode);
+      setGeoFenceRadiusMeters(normalizeGeoRadiusMeters(cfg.geoFenceRadiusMeters));
       setPaperWidth(cfg.paperWidth);
       setPrintCopies(cfg.printCopies);
       setAutoPrintOnSettle(cfg.autoPrintOnSettle);
@@ -1434,6 +1442,7 @@ export default function PosPage() {
         (payload: any) => {
           if (payload.new?.bg_image) {
             applyRealtimeConfig(parseConfigFromRestaurant(payload.new));
+            setPromotionsConfig(parsePromotionsFromBgImage(payload.new.bg_image));
             try {
               const parsedBg = typeof payload.new.bg_image === "string"
                 ? JSON.parse(payload.new.bg_image)
@@ -1551,6 +1560,7 @@ export default function PosPage() {
       rounds: [],
       allItems: [],
       totalBill: 0,
+      payableBill: 0,
       hasNewRound: false,
       hasBillRequest: false,
       hasUpiVerifyRequest: false,
@@ -1700,7 +1710,9 @@ export default function PosPage() {
           const parsedItem = {
             itemIndex: idx,
             name: itemObj.name || "Custom Item",
-            price: Number(raw.price || itemObj.basePrice || itemObj.base_price || 0),
+            price: isFreeRewardCartEntry(raw)
+              ? 0
+              : Number(raw.price || itemObj.basePrice || itemObj.base_price || 0),
             quantity: Number(raw.quantity || 1),
             isVeg: itemObj.isVeg ?? itemObj.is_veg ?? true,
             notes: raw.notes || raw.specialInstructions || "",
@@ -1725,6 +1737,7 @@ export default function PosPage() {
         status: order.status,
         source: orderSource,
         createdAt: order.created_at,
+        note: order.note,
         items: roundItems,
       });
 
@@ -1746,15 +1759,20 @@ export default function PosPage() {
       }
       if (session.orders.length > 0) {
         session.isPaid = session.orders.every((o) => o.payment_status === "PAID");
-        const guestDisc = extractDiscountFromNotes(session.orders);
-        if (guestDisc > 0) session.guestDiscountAmount = guestDisc;
+        const payable = computeTablePayableSummary(session.orders, taxSettings, undefined, {
+          promotionsConfig,
+          menuItems,
+          isDineIn: true,
+        });
+        session.payableBill = payable.grandTotal;
+        if (payable.discountAmount > 0) session.guestDiscountAmount = payable.discountAmount;
         const guestUtr = extractGuestUtrFromNotes(session.orders);
         if (guestUtr) session.guestUtr = guestUtr;
       }
     });
 
     return map;
-  }, [locations, activeOrders, acknowledgedOrderIds]);
+  }, [locations, activeOrders, acknowledgedOrderIds, taxSettings, promotionsConfig, menuItems]);
 
   // Floor Stats
   const floorStats = useMemo(() => {
@@ -1769,7 +1787,7 @@ export default function PosPage() {
         vacant += 1;
       } else {
         occupied += 1;
-        totalRevenue += session.totalBill;
+        totalRevenue += session.payableBill;
         if (session.status === "BILLED") billed += 1;
       }
     });
@@ -1879,6 +1897,8 @@ export default function PosPage() {
     }
   };
 
+  const lastAutoGuestDiscountRef = useRef<string>("");
+
   // Synchronize customer name, phone & B2B GSTIN into edit inputs when table changes
   useEffect(() => {
     if (activeSession && activeSession.status !== "VACANT") {
@@ -1896,15 +1916,29 @@ export default function PosPage() {
     setBatchNote("");
     setShowDiscountControls(false);
     setDiscountPercent(0);
-    setCustomDiscountRupees(
+    const nextGuestDiscStr =
       activeSession && activeSession.status !== "VACANT" && activeSession.guestDiscountAmount && activeSession.guestDiscountAmount > 0
         ? String(activeSession.guestDiscountAmount)
-        : ""
-    );
+        : "";
+    lastAutoGuestDiscountRef.current = nextGuestDiscStr;
+    setCustomDiscountRupees(nextGuestDiscStr);
     setDineInAppliedPromo("");
     setSelectedDrawerCat("ALL");
     setDishSearchQuery("");
   }, [activeTableModal]);
+
+  // Keep POS discount synced if guest submits a promo / VIP booster / coin discount while table panel is open
+  useEffect(() => {
+    if (!activeTableModal || isComplimentaryNC || discountPercent > 0 || dineInAppliedPromo) return;
+    const liveGuestDiscStr =
+      activeSession && activeSession.status !== "VACANT" && activeSession.guestDiscountAmount && activeSession.guestDiscountAmount > 0
+        ? String(activeSession.guestDiscountAmount)
+        : "";
+    if (liveGuestDiscStr !== lastAutoGuestDiscountRef.current && customDiscountRupees === lastAutoGuestDiscountRef.current) {
+      lastAutoGuestDiscountRef.current = liveGuestDiscStr;
+      setCustomDiscountRupees(liveGuestDiscStr);
+    }
+  }, [activeTableModal, activeSession?.status, activeSession?.guestDiscountAmount, isComplimentaryNC, discountPercent, dineInAppliedPromo, customDiscountRupees]);
 
   /* ─── 3. Menu Categories, Short Codes & Filter ───────────────────── */
   const drawerCategories = useMemo(() => {
@@ -2443,10 +2477,10 @@ export default function PosPage() {
         },
       };
 
-      const newTotal = updatedItems.reduce(
-        (sum: number, it: any) => sum + Number(it.price || it.basePrice || 0) * Number(it.quantity || 1),
-        0
-      );
+      const newTotal = computeSingleRoundTotal(updatedItems, effectiveDineInTaxSettings, {
+        menuItems,
+        isDineIn: true,
+      });
 
       const qtyReduced = Math.max(0, Number(editingRoundItem.quantity || 0) - Number(editItemQty || 0));
       let nextNote = order.note || null;
@@ -2562,10 +2596,10 @@ export default function PosPage() {
         setActiveOrders((prev) => prev.filter((o) => o.id !== orderId));
         showToast(`Removed ${itemName} & cancelled empty Round #${roundNumber}`);
       } else {
-        const newTotal = updatedItems.reduce(
-          (sum: number, it: any) => sum + Number(it.price || it.basePrice || 0) * Number(it.quantity || 1),
-          0
-        );
+        const newTotal = computeSingleRoundTotal(updatedItems, effectiveDineInTaxSettings, {
+          menuItems,
+          isDineIn: true,
+        });
         const nextNote = [order.note, voidTag].filter(Boolean).join(" ").trim();
 
         const { error } = await supabase
@@ -2642,13 +2676,18 @@ export default function PosPage() {
   }, [taxSettings, waiveServiceCharge]);
 
   const dineInBillCalc: BillTaxCalculation = useMemo(() => {
-    return calculateBillTaxes({
-      subtotal,
-      discountAmount: effectiveDiscount,
-      isDineIn: true,
-      settings: effectiveDineInTaxSettings,
-    });
-  }, [subtotal, effectiveDiscount, effectiveDineInTaxSettings]);
+    return computeTablePayableSummary(
+      activeSession?.orders || [],
+      effectiveDineInTaxSettings,
+      effectiveDiscount,
+      {
+        promotionsConfig,
+        menuItems,
+        extraItems: manualCart,
+        isDineIn: true,
+      }
+    ).billCalc;
+  }, [activeSession, effectiveDiscount, effectiveDineInTaxSettings, promotionsConfig, menuItems, manualCart]);
 
   const dineInCashChangeDue = useMemo(() => {
     if (dineInPaymentMethod !== "CASH") return null;
@@ -2733,7 +2772,10 @@ export default function PosPage() {
         table_no: activeTableModal,
         customer_name: manualCustomerName.trim() || activeSession?.customerName || "Dine-in Guest",
         customer_phone: manualCustomerPhone.trim() || activeSession?.customerPhone || undefined,
-        total: manualCart.reduce((s, it) => s + it.price * it.quantity, 0),
+        total: computeSingleRoundTotal(itemsPayload, effectiveDineInTaxSettings, {
+          menuItems,
+          isDineIn: true,
+        }),
         items_json: itemsPayload,
         status: 'PREPARING',
         payment_status: 'PENDING',
@@ -2916,7 +2958,11 @@ export default function PosPage() {
     const restIdSnap = restaurantId;
     const shouldKeepSeated = keepTableSeatedAfterPay;
     const nextStatus = shouldKeepSeated ? ("SERVED" as const) : ("COMPLETED" as const);
-    const payable = computeTablePayableSummary(nonCancelled, taxSettings);
+    const payable = computeTablePayableSummary(nonCancelled, taxSettings, undefined, {
+      promotionsConfig,
+      menuItems,
+      isDineIn: true,
+    });
     const b2bInfo = nonCancelled.map(extractB2BFromOrder).find((b) => Boolean(b.gstin)) || { gstin: "", company: "" };
     const leadId = nonCancelled[0]?.id;
     const orderIds = nonCancelled.map((o) => o.id);
@@ -3258,10 +3304,13 @@ export default function PosPage() {
           isReady: true,
         };
       });
-      const manualTotal = stagedCartSnapshot.reduce((s, it) => s + it.price * it.quantity, 0);
-      const discTag = discSnap > 0 && nonCancelledOrders.length === 0 ? ` [Discount: ₹${discSnap.toFixed(0)}]` : "";
-      const netManualTotal =
-        discSnap > 0 && nonCancelledOrders.length === 0 ? Math.max(0, manualTotal - discSnap) : manualTotal;
+      const manualDisc = discSnap > 0 && nonCancelledOrders.length === 0 ? discSnap : 0;
+      const discTag = manualDisc > 0 ? ` [Discount: ₹${manualDisc.toFixed(0)}]` : "";
+      const netManualTotal = computeSingleRoundTotal(unsavedPayload, effectiveDineInTaxSettings, {
+        discountAmount: manualDisc,
+        menuItems,
+        isDineIn: true,
+      });
       localManualOrder = {
         id: generateUUID(),
         restaurant_id: restIdSnapshot || "",
@@ -3504,24 +3553,46 @@ export default function PosPage() {
               updErr = res.error;
             }
 
-            // Persist Dine-In discount / split / comp / B2B GSTIN metadata on lead order
-            if (!updErr && (discSnap > 0 || extraTagsStr || b2bTagSnapshot || manualCustomerName.trim() || manualCustomerPhone.trim()) && nonCancelledOrders[0]?.id) {
-              const leadOrd = nonCancelledOrders[0];
-              const nextLeadNote = buildSettledLeadNote(leadOrd.note);
-              const existingLeadDisc = extractDiscountFromNotes([leadOrd]);
-              const nextLeadTotal =
-                discSnap > 0 && existingLeadDisc !== discSnap
-                  ? Math.max(0, Number(leadOrd.total || 0) - discSnap)
-                  : Number(leadOrd.total || 0);
-              await supabase
-                .from("orders")
-                .update({
-                  note: nextLeadNote,
-                  total: nextLeadTotal,
-                  customer_name: custNameSnapshot,
-                  customer_phone: custPhoneSnapshot || leadOrd.customer_phone || null,
+            // Persist Dine-In discount / split / comp / B2B GSTIN metadata & allocate settled totals cleanly across rounds
+            const settledTargetTotal = localManualOrder
+              ? Math.max(0, grandTotalSnap - Number(localManualOrder.total || 0))
+              : grandTotalSnap;
+            const allocatedTotals = allocateGrandTotalAcrossOrders(nonCancelledOrders, settledTargetTotal);
+            const allocatedMap = new Map(allocatedTotals.map((a) => [a.id, a.nextTotal]));
+            const leadOrd = nonCancelledOrders[0];
+            if (!updErr && leadOrd?.id) {
+              const leadAllocatedTotal = allocatedMap.get(leadOrd.id) ?? Number(leadOrd.total || 0);
+              const needsLeadUpdate =
+                discSnap > 0 ||
+                Boolean(extraTagsStr) ||
+                Boolean(b2bTagSnapshot) ||
+                Boolean(manualCustomerName.trim()) ||
+                Boolean(manualCustomerPhone.trim()) ||
+                Math.abs(leadAllocatedTotal - Number(leadOrd.total || 0)) >= 1;
+              if (needsLeadUpdate) {
+                const nextLeadNote = buildSettledLeadNote(leadOrd.note);
+                await supabase
+                  .from("orders")
+                  .update({
+                    note: nextLeadNote,
+                    total: leadAllocatedTotal,
+                    customer_name: custNameSnapshot,
+                    customer_phone: custPhoneSnapshot || leadOrd.customer_phone || null,
+                  })
+                  .eq("id", leadOrd.id);
+              }
+              const siblingUpdates = nonCancelledOrders
+                .slice(1)
+                .filter((o) => {
+                  const nextAmt = allocatedMap.get(o.id);
+                  return nextAmt !== undefined && Math.abs(nextAmt - Number(o.total || 0)) >= 1;
                 })
-                .eq("id", leadOrd.id);
+                .map((o) =>
+                  supabase.from("orders").update({ total: allocatedMap.get(o.id)! }).eq("id", o.id)
+                );
+              if (siblingUpdates.length > 0) {
+                await Promise.all(siblingUpdates);
+              }
             }
 
             if (!updErr) {
@@ -4432,14 +4503,18 @@ export default function PosPage() {
   }, [takeawayPackagingTier, takeawayPackagingMode, takeawayBagPrice, takeawayBoxPrice, takeawayItemCount]);
 
   const takeawayBillCalc: BillTaxCalculation = useMemo(() => {
-    return calculateBillTaxes({
-      subtotal: takeawaySubtotal,
-      discountAmount: takeawayDiscountAmount,
-      packagingAmount: takeawayPackagingAmount,
-      isDineIn: false,
-      settings: taxSettings,
-    });
-  }, [takeawaySubtotal, takeawayDiscountAmount, takeawayPackagingAmount, taxSettings]);
+    return computeTablePayableSummary(
+      [],
+      taxSettings,
+      takeawayDiscountAmount,
+      {
+        extraItems: takeawayCart,
+        menuItems,
+        packagingAmount: takeawayPackagingAmount,
+        isDineIn: false,
+      }
+    ).billCalc;
+  }, [takeawayCart, takeawayDiscountAmount, takeawayPackagingAmount, taxSettings, menuItems]);
 
   const takeawayTotal = takeawayBillCalc.grandTotal;
 
@@ -5138,12 +5213,11 @@ export default function PosPage() {
         const tokenNumberParsed = parseInt(ord.table_no.replace(/\D/g, ""), 10) || 1;
         const queueDisc = extractDiscountFromNotes([ord]);
         const queueSub = queueItems.reduce((s, it) => s + it.price * it.quantity, 0);
-        const queueCalc = calculateBillTaxes({
-          subtotal: queueSub,
-          discountAmount: queueDisc,
+        const queuePayable = computeTablePayableSummary([ord], taxSettings, queueDisc, {
+          menuItems,
           isDineIn: false,
-          settings: taxSettings,
         });
+        const queueCalc = queuePayable.billCalc;
         const queueB2b = extractB2BFromOrder(ord);
         void printThermalChit({
           restaurantName,
@@ -5359,13 +5433,11 @@ export default function PosPage() {
           ? Number(Math.max(0, (order.total - parsedPackaging + parsedDiscount) / (1 + gstPct / 100)).toFixed(2))
           : Math.max(0, order.total - parsedPackaging + parsedDiscount);
 
-    const reprintCalc = calculateBillTaxes({
-      subtotal: safeSubtotal,
-      discountAmount: parsedDiscount,
+    const reprintCalc = computeTablePayableSummary([order], taxSettings, parsedDiscount, {
+      menuItems,
       packagingAmount: parsedPackaging,
       isDineIn: false,
-      settings: taxSettings,
-    });
+    }).billCalc;
 
     const takeawayB2b = extractB2BFromOrder(order);
     const reprintTakeawayChit = {
@@ -5449,8 +5521,8 @@ export default function PosPage() {
     const elapsedMinutes = session?.firstOrderAt
       ? Math.max(0, Math.floor((currentTimeTick - new Date(session.firstOrderAt).getTime()) / 60000))
       : 0;
-    const totalFormatted = session?.totalBill
-      ? `₹${Math.round(session.totalBill).toLocaleString("en-IN")}`
+    const totalFormatted = session?.payableBill
+      ? `₹${Math.round(session.payableBill).toLocaleString("en-IN")}`
       : "₹0";
     const capacityCount = table.capacity || 4;
     const isCompact = floorCardScale === "compact";
@@ -5552,26 +5624,46 @@ export default function PosPage() {
 
         {/* 2. Middle: Guest / Round Summary */}
         <div className={isCompact ? "my-1" : isMedium ? "my-1.5" : "my-2"}>
-          {isOccupied ? (
-            <div className="space-y-0.5">
-              <div className="flex items-center justify-between gap-2 text-zinc-800">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <User size={11} className="text-zinc-400 shrink-0" />
-                  <span className={`${isCompact ? "text-[11px]" : "text-[12px]"} font-bold truncate`}>
-                    {session?.customerName || `Seated Guest`}
-                  </span>
-                </div>
-                {pendingNewRound && (
-                  <span className={`${isCompact ? "text-[11px]" : "text-[12px]"} font-extrabold font-mono text-zinc-900 tabular-nums shrink-0`}>
-                    {totalFormatted}
-                  </span>
+          {isOccupied ? (() => {
+            const pendingGeoBadge = pendingNewRound
+              ? formatGeoBadgeForStaff(pendingNewRound.note, geoFenceRadiusMeters)
+              : null;
+            return (
+              <div className="space-y-0.5">
+                {pendingGeoBadge && (
+                  <div
+                    title={pendingGeoBadge.detailText}
+                    className={`mb-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold flex items-center gap-1 w-fit max-w-full ${
+                      pendingGeoBadge.tone === "rose"
+                        ? "bg-rose-50 text-rose-700 border-rose-200"
+                        : pendingGeoBadge.tone === "amber"
+                        ? "bg-amber-50 text-amber-800 border-amber-200"
+                        : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    }`}
+                  >
+                    <MapPin size={10} className="shrink-0" />
+                    <span className="truncate">{pendingGeoBadge.shortLabel}</span>
+                  </div>
                 )}
+                <div className="flex items-center justify-between gap-2 text-zinc-800">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <User size={11} className="text-zinc-400 shrink-0" />
+                    <span className={`${isCompact ? "text-[11px]" : "text-[12px]"} font-bold truncate`}>
+                      {session?.customerName || `Seated Guest`}
+                    </span>
+                  </div>
+                  {pendingNewRound && (
+                    <span className={`${isCompact ? "text-[11px]" : "text-[12px]"} font-extrabold font-mono text-zinc-900 tabular-nums shrink-0`}>
+                      {totalFormatted}
+                    </span>
+                  )}
+                </div>
+                <p className={`${isCompact ? "text-[10px]" : "text-[11px]"} font-medium text-zinc-400 pl-4`}>
+                  {session?.rounds?.length || 0} {(session?.rounds?.length || 0) === 1 ? "round" : "rounds"} · {session?.allItems?.length || 0} items
+                </p>
               </div>
-              <p className={`${isCompact ? "text-[10px]" : "text-[11px]"} font-medium text-zinc-400 pl-4`}>
-                {session?.rounds?.length || 0} {(session?.rounds?.length || 0) === 1 ? "round" : "rounds"} · {session?.allItems?.length || 0} items
-              </p>
-            </div>
-          ) : (
+            );
+          })() : (
             <div className="py-1">
               <span className={`${isCompact ? "text-[10.5px]" : "text-[11.5px]"} font-medium text-zinc-400 group-hover:text-zinc-700 transition-colors flex items-center gap-1`}>
                 <Plus size={12} className="text-zinc-300 group-hover:text-[#E46254] transition-colors" />
@@ -5764,7 +5856,11 @@ export default function PosPage() {
                 pendingUpiList.push({
                   loc,
                   session: s,
-                  payable: computeTablePayableSummary(s.orders, taxSettings, s.guestDiscountAmount).grandTotal,
+                  payable: computeTablePayableSummary(s.orders, taxSettings, s.guestDiscountAmount, {
+                    promotionsConfig,
+                    menuItems,
+                    isDineIn: true,
+                  }).grandTotal,
                 });
               });
               if (pendingUpiList.length === 0) return null;
@@ -5822,6 +5918,133 @@ export default function PosPage() {
                       </div>
                     </div>
                   ))}
+                </div>
+              );
+            })()}
+
+            {/* ── Floating Location & QR Order Confirmation Queue ── */}
+            {(() => {
+              const seenVerifyOrders = new Set<string>();
+              const pendingVerifyQueue: Array<{
+                loc: (typeof locations)[number];
+                session: TableSessionData;
+                round: TableRound;
+                order: OrderRecord;
+                geoBadge: ReturnType<typeof formatGeoBadgeForStaff>;
+              }> = [];
+
+              locations.forEach((loc) => {
+                const s = tableSessionMap.get(loc.id) || tableSessionMap.get(loc.name);
+                if (!s) return;
+                const newRound = s.rounds.find((r) => r.status === "NEW");
+                if (!newRound || seenVerifyOrders.has(newRound.orderId)) return;
+                const matchedOrder = s.orders.find((o) => o.id === newRound.orderId);
+                if (!matchedOrder) return;
+                seenVerifyOrders.add(newRound.orderId);
+                pendingVerifyQueue.push({
+                  loc,
+                  session: s,
+                  round: newRound,
+                  order: matchedOrder,
+                  geoBadge: formatGeoBadgeForStaff(matchedOrder.note, geoFenceRadiusMeters),
+                });
+              });
+
+              if (pendingVerifyQueue.length === 0) return null;
+
+              return (
+                <div className="space-y-2">
+                  {pendingVerifyQueue.map(({ loc, session, round, order, geoBadge }) => {
+                    const isGeoAlert = Boolean(geoBadge?.needsCaution);
+                    const totalDishQty = (round.items || []).reduce((acc, it) => acc + (it.quantity || 1), 0);
+                    return (
+                      <div
+                        key={`pending_confirm_${order.id}`}
+                        className={`rounded-2xl px-4 py-3 shadow-sm border flex flex-wrap items-center justify-between gap-3 animate-in fade-in duration-150 ${
+                          isGeoAlert && geoBadge?.tone === "rose"
+                            ? "bg-rose-50/90 border-rose-300 text-rose-950"
+                            : isGeoAlert
+                            ? "bg-amber-50/90 border-amber-300 text-amber-950"
+                            : "bg-white border-[#E46254]/40 text-zinc-900"
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <span
+                            className={`mt-1.5 w-2.5 h-2.5 rounded-full animate-pulse shrink-0 ${
+                              isGeoAlert && geoBadge?.tone === "rose"
+                                ? "bg-rose-600"
+                                : isGeoAlert
+                                ? "bg-amber-500"
+                                : "bg-[#E46254]"
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-bold">
+                              <span>{loc.name}</span>
+                              {session.customerName && (
+                                <span className="font-semibold opacity-75">· {session.customerName}</span>
+                              )}
+                              <span className="font-mono text-[12px] px-2 py-0.5 rounded-lg bg-black/5">
+                                {totalDishQty} {totalDishQty === 1 ? "item" : "items"} · ₹{Number(order.total || 0).toFixed(0)}
+                              </span>
+                              {geoBadge && (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                                    geoBadge.tone === "rose"
+                                      ? "bg-rose-100 text-rose-800 border-rose-200"
+                                      : geoBadge.tone === "amber"
+                                      ? "bg-amber-100 text-amber-900 border-amber-200"
+                                      : "bg-emerald-100 text-emerald-800 border-emerald-200"
+                                  }`}
+                                >
+                                  <MapPin size={11} />
+                                  <span>{geoBadge.shortLabel}</span>
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11.5px] opacity-80 mt-0.5">
+                              {geoBadge
+                                ? geoBadge.detailText
+                                : "Guest order waiting for staff confirmation before firing to kitchen."}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={() => handleApproveOrder(round.orderId, round.roundNumber)}
+                            className="px-3.5 py-1.5 rounded-xl bg-zinc-900 hover:bg-black text-white text-[12px] font-bold flex items-center gap-1.5 cursor-pointer shadow-xs active:scale-95 transition-all"
+                          >
+                            <Check size={13} strokeWidth={2.8} />
+                            <span>
+                              {kitchenRoutingMode === "KDS_ONLY" ? "Confirm & Send KDS" : "Confirm & Print KOT"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={() => {
+                              setRejectOrderReason("Wrong table / unverified");
+                              setRejectOrderModal(order);
+                            }}
+                            className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 text-[11.5px] font-bold flex items-center gap-1 cursor-pointer active:scale-95 transition-colors"
+                          >
+                            <X size={13} strokeWidth={2.5} />
+                            <span>Decline</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenTableCommand(loc.name, loc.id)}
+                            className="px-2.5 py-1.5 rounded-xl bg-black/5 hover:bg-black/10 text-[11.5px] font-semibold cursor-pointer"
+                          >
+                            Open
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })()}
@@ -7971,6 +8194,25 @@ export default function PosPage() {
                                 <span>NEW ROUND</span>
                               </span>
                             ) : null}
+                            {(() => {
+                              const roundGeoBadge = formatGeoBadgeForStaff(round.note, geoFenceRadiusMeters);
+                              if (!roundGeoBadge) return null;
+                              return (
+                                <span
+                                  title={roundGeoBadge.detailText}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                    roundGeoBadge.tone === "rose"
+                                      ? "bg-rose-50 text-rose-700 border-rose-200"
+                                      : roundGeoBadge.tone === "amber"
+                                      ? "bg-amber-50 text-amber-800 border-amber-200"
+                                      : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  }`}
+                                >
+                                  <MapPin size={10} />
+                                  <span>{roundGeoBadge.shortLabel}</span>
+                                </span>
+                              );
+                            })()}
                             <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border flex items-center gap-1 ${
                               round.source === "STAFF"
                                 ? "bg-blue-50 text-blue-700 border-blue-200"
@@ -9310,12 +9552,11 @@ export default function PosPage() {
                 ];
                 const chosenItems = allTableItems.filter((it) => splitSelectedItemKeys.has(it.key));
                 const chosenSub = chosenItems.reduce((s, it) => s + it.price * it.quantity, 0);
-                const chosenCalc = calculateBillTaxes({
-                  subtotal: chosenSub,
-                  discountAmount: 0,
+                const chosenCalc = computeTablePayableSummary([], effectiveDineInTaxSettings, 0, {
+                  extraItems: chosenItems,
+                  menuItems,
                   isDineIn: true,
-                  settings: effectiveDineInTaxSettings,
-                });
+                }).billCalc;
 
                 return (
                   <div className="space-y-3 overflow-y-auto flex-1 slim-scrollbar pr-1">
@@ -9450,9 +9691,13 @@ export default function PosPage() {
                                 .eq("id", c.id);
                             }
                             for (const s of splitPlan.ordersToShrink) {
+                              const shrunkTotal = computeSingleRoundTotal(s.remainingItems, effectiveDineInTaxSettings, {
+                                menuItems,
+                                isDineIn: true,
+                              });
                               await supabase
                                 .from("orders")
-                                .update({ items_json: s.remainingItems, total: s.nextTotal })
+                                .update({ items_json: s.remainingItems, total: shrunkTotal })
                                 .eq("id", s.id);
                             }
 

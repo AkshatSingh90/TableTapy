@@ -7,6 +7,8 @@ import { createClient } from "@/utils/supabase/client";
 import { evaluateRestaurantAccount, isFounderEmail, AccountGateInfo } from "@/utils/accountGate";
 import { resolveOwnerSessionAndRestaurant, loadOwnerRestaurants, switchActiveOutlet, createBranchOutlet } from "@/utils/adminConfig";
 import { AccountLockedScreen } from "@/components/AccountLockedScreen";
+import { FounderSupportBanner } from "@/components/FounderSupportBanner";
+import { FOUNDER_SUPPORT_REST_ID_KEY } from "@/utils/adminConfig";
 import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
 import { extractLiveBillingPopup, getBillingPopupTopic, LiveBillingPopup } from "@/lib/liveBillingPopup";
 import {
@@ -239,7 +241,14 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     }
   };
 
-  if (accountGate?.isLocked) {
+  const isFounderSupportView = Boolean(
+    isFounderEmail(userEmail) &&
+      typeof window !== "undefined" &&
+      restaurant?.id &&
+      localStorage.getItem(FOUNDER_SUPPORT_REST_ID_KEY) === restaurant.id
+  );
+
+  if (accountGate?.isLocked && !isFounderSupportView) {
     return (
       <>
         <AccountLockedScreen
@@ -420,6 +429,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
+        <FounderSupportBanner activeRestaurantId={restaurant?.id} surface="ADMIN" />
         {/* Clean Top Navbar */}
         <header className="sticky top-0 z-30 h-16 bg-white/95 backdrop-blur-md border-b border-zinc-200/80 px-4 sm:px-7 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">

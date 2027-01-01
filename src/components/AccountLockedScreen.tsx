@@ -7,6 +7,7 @@ import { AccountGateInfo } from "@/utils/accountGate";
 import { LiveBillingPopup } from "@/lib/liveBillingPopup";
 import { LiveBillingQrModal } from "@/components/LiveBillingQrModal";
 import { getCloudApiUrl } from "@/utils/appRuntime";
+import { TABLETAPY_SUPPORT_EMAIL } from "@/lib/brandContact";
 
 interface AccountLockedScreenProps {
   restaurantId?: string;
@@ -77,7 +78,7 @@ export function AccountLockedScreen({
   };
 
   const isExpired = gate.status === "EXPIRED";
-  const supportEmail = process.env.NEXT_PUBLIC_SUPPORT_EMAIL || "support@tabletapy.online";
+  const supportEmail = TABLETAPY_SUPPORT_EMAIL;
   const supportWhatsapp = process.env.NEXT_PUBLIC_FOUNDER_WHATSAPP || "";
   const waHref = supportWhatsapp
     ? `https://wa.me/${supportWhatsapp.replace(/[^0-9]/g, "")}?text=${encodeURIComponent(
